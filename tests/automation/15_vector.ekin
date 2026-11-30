@@ -1,0 +1,9 @@
+# Sample 15 paused at a fixed time: the gallery, zoomed in on the SVG badge, then with antialiasing off.
+2 key SPACE
+10 screenshot SHOT_a.png
+11 mouse_move 85 415
+12 wheel 0 7
+14 screenshot SHOT_z.png
+15 key A
+17 screenshot SHOT_x.png
+18 quit

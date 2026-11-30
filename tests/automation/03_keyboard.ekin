@@ -1,0 +1,17 @@
+# Typing into sample 03: a tap, a shifted key, three taps inside one frame, Caps Lock, then Shift+Esc quits.
+10 key A
++4 key_down LEFT_SHIFT
++2 key B mods shift
++4 key_up LEFT_SHIFT mods shift
++4 key_down D
++0 key_up D
++0 key_down D
++0 key_up D
++0 key_down D
++0 key_up D
++4 key CAPS_LOCK
++4 key E mods caps
++2 text "é"
++4 key CAPS_LOCK mods caps
++4 key_down LEFT_SHIFT
++1 key ESCAPE mods shift

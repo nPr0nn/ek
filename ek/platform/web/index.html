@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ek</title>
+  <link rel="icon" href="data:,">
+  <style>
+    html, body { margin: 0; height: 100%; background: #000; color: #ddd; font: 14px system-ui, sans-serif; }
+    canvas { display: block; width: 100vw; height: 100vh; outline: none; }
+    #panel { position: fixed; inset: 0; display: none; padding: 32px; overflow: auto; background: #111; }
+    #panel.shown { display: block; }
+    #panel h1 { font-size: 18px; margin: 0 0 16px; }
+    #panel a { display: block; padding: 6px 0; color: #8cf; }
+    #panel pre { white-space: pre-wrap; color: #f88; }
+  </style>
+</head>
+<body>
+  <canvas id="ek" tabindex="0"></canvas>
+  <div id="panel"></div>
+  <script type="module">
+    // ?sample=02_triangle loads out/web/02_triangle.wasm; no sample lists them.
+    // Other query parameters act as environment variables (?EK_GPU=...,
+    // ?EK_LANES=4). Cross-origin isolated pages (COOP/COEP headers, as
+    // ek_serve sends) get the threaded build, lanes on workers; others get
+    // <sample>-st.wasm, one lane.
+    import { createPlatform, wasiStub } from './js/ek_platform.js';
+    import { createGpu } from './js/ek_gpu_webgpu.js';
+    import { threadsAvailable, createSharedMemory, initMainThread, startThreadPool } from './js/ek_threads.js';
+    import { BUILD } from './js/ek_build.js';
+
+    const canvas = /** @type {HTMLCanvasElement} */ (document.getElementById('ek'));
+    const panel = /** @type {HTMLDivElement} */ (document.getElementById('panel'));
+    const sample = new URLSearchParams(location.search).get('sample');
+
+    /** @param {string} html */
+    function show(html) {
+      panel.innerHTML = html;
+      panel.classList.add('shown');
+    }
+
+    async function listSamples() {
+      const response = await fetch('samples.txt');
+      const names = response.ok ? (await response.text()).split('\n').filter(Boolean) : [];
+      show(`<h1>ek samples</h1>${names.map((n) => `<a href="?sample=${n}">${n}</a>`).join('')}`);
+    }
+
+    async function run(name) {
+      let gpuWhy = '';
+      const platform = createPlatform(canvas, {
+        onStop(error) {
+          error ??= gpuWhy && new Error(gpuWhy);
+          if (error) show(`<h1>${name} stopped</h1><pre>${String(error)}</pre><a href="./">samples</a>`);
+          else show(`<h1>${name} finished</h1><a href="./">samples</a> <a href="">run again</a>`);
+        },
+      });
+      const threaded = threadsAvailable();
+      const [gpu, module] = await Promise.all([
+        createGpu(canvas),
+        WebAssembly.compileStreaming(fetch(threaded ? `${name}.wasm` : `${name}-st.wasm`)),
+        platform.preload('./'),
+      ]);
+      gpuWhy = gpu.why;
+      const shared = threaded ? createSharedMemory(BUILD.memoryPages) : null;
+      const instance = await WebAssembly.instantiate(module, {
+        env: { ...platform.imports, ...gpu.imports, ...(shared ? { memory: shared } : {}) },
+        wasi_snapshot_preview1: wasiStub,
+      });
+      const memory = shared ?? /** @type {WebAssembly.Memory} */ (instance.exports.memory);
+      if (shared) {
+        // One worker per lane after lane 0, and one for audio: the engine runs
+        // one lane per core minus one (the IO thread's), or EK_LANES.
+        const forced = Number(new URLSearchParams(location.search).get('EK_LANES'));
+        const lanes = forced >= 1 ? forced : Math.max(1, (navigator.hardwareConcurrency || 1) - 1);
+        initMainThread(instance.exports);
+        const pool = await startThreadPool({
+          module, memory, exports: instance.exports, count: lanes,
+          workerUrl: new URL('./js/ek_worker.js', import.meta.url), query: location.search,
+        });
+        console.info(`[info] threads: ${pool.count} workers ready`);
+      } else {
+        console.info('[info] threads: page not cross-origin isolated; single-threaded build, one lane');
+      }
+      gpu.bind(memory);
+      canvas.focus();
+      platform.start(instance, memory);
+    }
+
+    if (sample) run(sample).catch((e) => { console.error(e); show(`<h1>could not start ${sample}</h1><pre>${e}</pre>`); });
+    else listSamples();
+  </script>
+</body>
+</html>

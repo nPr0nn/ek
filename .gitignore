@@ -1,0 +1,23 @@
+# build output
+out/
+/build
+/build.exe
+/build.old
+/build.new
+compile_commands.json
+
+# prebuilt tool binaries (slangc)
+tools/bin/*
+!tools/bin/.gitkeep
+
+# recordings
+*.mp4
+*.mov
+*.y4m
+
+# editor / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+.cache/

@@ -1,0 +1,15 @@
+# Sample 22 (motion) at fixed moments of its timeline: Write half done and filling, the square on its way to the
+# star, the word half way to "morph", the dots arriving, the easing gallery; then Space pauses and Home goes back
+# to the start. The scene is a function of time only: the same pixels on 1 and all lanes. Used by run.sh.
+0 resize 1280 720
+0 scale 1
+60 screenshot "SHOT_a.png"
+150 screenshot "SHOT_b.png"
+450 screenshot "SHOT_c.png"
+770 screenshot "SHOT_d.png"
+1000 screenshot "SHOT_e.png"
+1150 screenshot "SHOT_f.png"
+1151 key SPACE
+1152 key HOME
+1160 screenshot "SHOT_g.png"
+1161 quit

@@ -1,0 +1,6 @@
+# A fixed run of sample 05: 120 frames at 60 Hz in a 1280x720 window, a screenshot halfway.
+# Used by tests/automation/run.sh; frame times come from here, so every run draws the same frames.
+0 resize 1280 720
+0 scale 1
+60 screenshot "SHOT"
+119 quit

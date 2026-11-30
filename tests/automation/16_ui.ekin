@@ -1,0 +1,42 @@
+# Sample 16 driven like a person would: open the File menu and its Recent submenu, a dropdown and a choice in it,
+# the colour picker, navigate with the keyboard, drag the Notes window onto the console to dock it, and drag a tab
+# out to float it. Screenshots along the way.
+5 mouse_move 25 14
+6 click left 25 14
+9 mouse_move 58 122
+16 screenshot SHOT_menu.png
+17 key ESCAPE
+18 key ESCAPE
+20 mouse_move 628 277
+21 click left 628 277
+26 screenshot SHOT_dropdown.png
+27 mouse_move 628 352
+28 click left 628 352
+32 mouse_move 289 442
+33 click left 289 442
+38 screenshot SHOT_color.png
+39 key ESCAPE
+41 key TAB
+43 key DOWN
+44 key DOWN
+45 key RIGHT
+47 screenshot SHOT_nav.png
+48 key ESCAPE
+50 mouse_move 840 485
+51 mouse_down left 840 485
+52 mouse_move 700 560
+54 mouse_move 610 660
+56 mouse_move 608 663
+57 screenshot SHOT_drop.png
+58 mouse_up left 608 663
+62 screenshot SHOT_docked.png
+64 mouse_move 420 79
+65 mouse_down left 420 79
+67 mouse_move 430 200
+69 mouse_move 380 190
+70 mouse_up left 380 190
+74 screenshot SHOT_floated.png
+76 mouse_move 560 582
+77 click left 560 582
+84 screenshot SHOT_table.png
+90 quit

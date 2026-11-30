@@ -1,0 +1,12 @@
+# A fixed run of sample 10 (text): every method's glyphs, scripts, wrapping and a formatted line that
+# changes each frame; then the zoom page, zoomed in at the mouse (Slug under a camera). Used by
+# tests/automation/run.sh.
+0 resize 1280 720
+0 scale 1
+0 mouse_enter 640 360
+30 screenshot "SHOT1"
+32 key TAB
+34 mouse_move 600 300
+36 wheel 0 9
+40 screenshot "SHOT2"
+41 quit

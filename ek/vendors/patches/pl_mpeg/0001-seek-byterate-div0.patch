@@ -1,0 +1,39 @@
+--- /tmp/pl_mpeg.h.orig	2026-11-27 03:04:57.884769895 -0300
++++ vendors/pl_mpeg/pl_mpeg.h	2026-11-27 03:05:17.204477564 -0300
+@@ -2052,7 +2052,8 @@
+ 
+ 	double duration = plm_demux_get_duration(self, type);
+ 	long file_size = plm_buffer_get_size(self->buffer);
+-	long byterate = file_size / duration;
++	long byterate = duration > 1e-4 ? (long)((double)file_size / duration) : 1; // ek patch 0001
++	if (byterate < 1) byterate = 1; // ek patch 0001
+ 
+ 	double cur_time = self->last_decoded_pts;
+ 	double scan_span = 1;
+@@ -2074,7 +2075,10 @@
+ 		long cur_pos = plm_buffer_tell(self->buffer);
+ 
+ 		// Estimate byte offset and jump to it.
+-		long offset = (seek_time - cur_time - scan_span) * byterate;
++		double raw_offset = (seek_time - cur_time - scan_span) * (double)byterate; // ek patch 0001
++		if (raw_offset < -(double)file_size) raw_offset = -(double)file_size; // ek patch 0001
++		else if (raw_offset > (double)file_size) raw_offset = (double)file_size; // ek patch 0001
++		long offset = (long)raw_offset; // ek patch 0001
+ 		long seek_pos = cur_pos + offset;
+ 		if (seek_pos < 0) {
+ 			seek_pos = 0;
+@@ -2102,7 +2106,13 @@
+ 			// iteration can be a bit more precise.
+ 			if (packet->pts > seek_time || packet->pts < seek_time - scan_span) {
+ 				found_packet_with_pts = TRUE;
+-				byterate = (seek_pos - cur_pos) / (packet->pts - cur_time);
++				double dt = packet->pts - cur_time; // ek patch 0001
++				if (dt > 1e-4 || dt < -1e-4) { // ek patch 0001
++					double rate = (double)(seek_pos - cur_pos) / dt; // ek patch 0001
++					if (rate > 1.0 && rate < (double)file_size * 100.0) { // ek patch 0001
++						byterate = (long)rate; // ek patch 0001
++					} // ek patch 0001
++				} // ek patch 0001
+ 				cur_time = packet->pts;
+ 				break;
+ 			}

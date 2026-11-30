@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- ek's own test image: gradients (bounding box and user space, a transformed one, more than 4 stops), groups with
+     transforms, <use>, strokes with every join and cap, dashes, even-odd, arcs, opacity, style="" properties. -->
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="200" height="200" viewBox="0 0 100 100">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2b5cff"/>
+      <stop offset="0.6" stop-color="#8f5bff"/>
+      <stop offset="1" stop-color="#ff7ab8"/>
+    </linearGradient>
+    <radialGradient id="sun" cx="50" cy="58" r="22" gradientUnits="userSpaceOnUse">
+      <stop offset="0" style="stop-color:#fff6b0"/>
+      <stop offset="0.5" stop-color="#ffcc33"/>
+      <stop offset="1" stop-color="#ff8a00" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rainbow" gradientTransform="rotate(90)">
+      <stop offset="0" stop-color="red"/><stop offset="0.2" stop-color="orange"/><stop offset="0.4" stop-color="yellow"/>
+      <stop offset="0.6" stop-color="lime"/><stop offset="0.8" stop-color="blue"/><stop offset="1" stop-color="violet"/>
+    </linearGradient>
+    <linearGradient id="sky2" xlink:href="#sky" x1="0" y1="0" x2="1" y2="0"/>
+    <path id="ray" d="M50 30 l3 -10 l-6 0 z"/>
+  </defs>
+  <rect x="4" y="4" width="92" height="92" rx="18" fill="url(#sky)" stroke="#1b1f33" stroke-width="2"/>
+  <circle cx="50" cy="58" r="22" fill="url(#sun)"/>
+  <g fill="#ffe27a" opacity="0.9">
+    <use xlink:href="#ray"/>
+    <use href="#ray" transform="rotate(30 50 58)"/>
+    <use href="#ray" transform="rotate(-30 50 58)"/>
+    <use href="#ray" transform="rotate(60 50 58)"/>
+    <use href="#ray" transform="rotate(-60 50 58)"/>
+  </g>
+  <circle cx="50" cy="58" r="11" fill="#fff3c4"/>
+  <!-- hills: even-odd ring and arcs -->
+  <path d="M4 80 Q 25 62 50 78 T 96 74 L 96 78 A 18 18 0 0 1 78 96 L 22 96 A 18 18 0 0 1 4 78 Z" fill="#2f9e6e"/>
+  <path fill-rule="evenodd" fill="#174a3a" d="M70 84 a6 6 0 1 0 12 0 a6 6 0 1 0 -12 0 z M73 84 a3 3 0 1 0 6 0 a3 3 0 1 0 -6 0 z"/>
+  <!-- joins and caps -->
+  <g fill="none" stroke="#ffffff" stroke-width="3" transform="translate(10 12)">
+    <polyline points="0,8 6,0 12,8" stroke-linejoin="miter" stroke-linecap="butt"/>
+    <polyline points="16,8 22,0 28,8" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="32,8 38,0 44,8" style="stroke-linejoin:bevel;stroke-linecap:square"/>
+  </g>
+  <line x1="58" y1="16" x2="90" y2="16" stroke="url(#rainbow)" stroke-width="4" stroke-dasharray="4 2"/>
+  <rect x="58" y="22" width="32" height="5" rx="2.5" fill="url(#rainbow)"/>
+  <ellipse cx="22" cy="40" rx="9" ry="4" fill="#ffffff" fill-opacity="0.8"/>
+  <polygon points="74,34 78,42 86,42 80,47 82,55 74,50 66,55 68,47 62,42 70,42" fill="url(#sky2)" stroke="#ffffff" stroke-width="1.2"/>
+</svg>

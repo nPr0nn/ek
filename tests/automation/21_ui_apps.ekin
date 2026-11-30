@@ -1,0 +1,33 @@
+# Sample 21 (the UI for apps) driven by mouse and keys: the overview's chart under the mouse (its tooltip), the
+# range switched to 12 months, Ctrl+K and "go comp" in the command palette (Enter goes to Components), a day
+# picked in the calendar (a toast), the bell (a second toast) and the light theme, the inbox with a message
+# opened, compose with an address typed, Escape out of the field and the modal, and the toasts gone after
+# their four seconds of game time. Used by tests/automation/run.sh.
+0 resize 1440 900
+0 scale 1
+0 mouse_enter 700 560
+20 screenshot "SHOT_a.png"
+21 click left 1246 129
+35 screenshot "SHOT_b.png"
+36 key_down LEFT_CTRL
+37 key K
+38 key_up LEFT_CTRL
+40 text "go comp"
+48 screenshot "SHOT_c.png"
+49 key ENTER
+60 click left 673 604
+70 screenshot "SHOT_d.png"
+71 click left 1343 32
+73 click left 1302 32
+85 screenshot "SHOT_e.png"
+86 click left 110 142
+90 click left 470 375
+95 click left 612 107
+100 click left 750 282
+101 text "rafael@hollowpine.games"
+110 screenshot "SHOT_f.png"
+111 key ESCAPE
+113 key ESCAPE
+120 screenshot "SHOT_g.png"
+400 screenshot "SHOT_h.png"
+401 quit

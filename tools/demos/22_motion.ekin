@@ -1,0 +1,7 @@
+# Sample 22's whole timeline once, at 1080p, without its bar.
+# Rendered to a video by tools/demos/render.sh.
+0 resize 1920 1080
+0 scale 1.5
+0 key H
+0 key HOME
+1804 quit

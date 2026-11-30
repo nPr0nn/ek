@@ -1,0 +1,7 @@
+# A scripted DualSense in slot 2 for sample 06: connect, press Cross, tilt the stick, disconnect, quit.
+5 pad_connect 2 PS5 caps rumble+light+motion+touchpad
++5 pad_press 2 SOUTH
++2 pad_axis 2 LEFT_X 0.8
++2 pad_down 2 RIGHT_SHOULDER
++5 pad_disconnect 2
++2 quit

@@ -1,0 +1,12 @@
+--- a/minih264/minih264e.h
++++ b/minih264/minih264e.h
+@@ -10588,7 +10588,8 @@
+     if (enc->mb.type >= 5)
+     {
+         pix_t *pred = enc->ptest;
+-        h264e_intra_predict_chroma(pred, left + 16, top + 16, enc->mb.i16.pred_mode_luma);
++        // ek patch 0001: no offset on a missing neighbour (NULL + 16 is undefined; UBSan stops on it)
++        h264e_intra_predict_chroma(pred, left ? left + 16 : NULL, top ? top + 16 : NULL, enc->mb.i16.pred_mode_luma);
+     } else
+     {
+         interpolate_chroma(enc, mb_abs_mv(enc, enc->mb.mv[0]));

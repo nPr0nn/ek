@@ -1,0 +1,37 @@
+--- a/sp/sp.h
++++ b/sp/sp.h
+@@ -9226,6 +9226,14 @@
+   s32 status = __ulock_wait2(SP_SYS_ULOCK_COMPARE_AND_WAIT | SP_SYS_ULOCK_NO_ERRNO, addr, expected, timeout_ns, 0);
+   return status != -SP_ETIMEDOUT;
+ 
++#elif defined(SP_WASM) && defined(__wasm_atomics__)
++  // ek patch 0002: wasm threads (-matomics, shared memory). memory.atomic.wait32
++  // returns 0 woken, 1 value differed, 2 timed out. Browsers trap it on the
++  // main thread: callers there must spin instead.
++  s64 timeout_ns = -1;
++  if (timeout) timeout_ns = (s64)timeout->tv_sec * 1000000000 + (s64)timeout->tv_nsec;
++  return __builtin_wasm_memory_atomic_wait32((s32*)addr, (s32)expected, timeout_ns) != 2;
++
+ #else
+   (void)addr;
+   (void)expected;
+@@ -9248,6 +9256,9 @@
+     return;
+   }
+ 
++#elif defined(SP_WASM) && defined(__wasm_atomics__)
++  __builtin_wasm_memory_atomic_notify((s32*)addr, 1); // ek patch 0002
++
+ #else
+   (void)addr;
+ #endif
+@@ -9267,6 +9278,9 @@
+     return;
+   }
+ 
++#elif defined(SP_WASM) && defined(__wasm_atomics__)
++  __builtin_wasm_memory_atomic_notify((s32*)addr, (u32)SP_LIMIT_S32_MAX); // ek patch 0002
++
+ #else
+   (void)addr;
+ #endif

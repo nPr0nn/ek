@@ -1,0 +1,51 @@
+--- a/sp/sp.h
++++ b/sp/sp.h
+@@ -4546,7 +4546,13 @@
+   void* data;
+ } sp_tls_block_t;
+ 
+-extern sp_tls_block_t sp_tls_block;
++// ek patch 0003: on wasm the block is the TLS, so each thread needs its own
++// (with -matomics; without threads SP_THREAD_LOCAL is an ordinary global).
++#if defined(SP_WASM)
++  extern SP_THREAD_LOCAL sp_tls_block_t sp_tls_block;
++#else
++  extern sp_tls_block_t sp_tls_block;
++#endif
+ 
+ SP_TYPEDEF_FN(void, sp_tls_once_fn_t);
+ SP_TYPEDEF_FN(void, sp_tls_deinit_fn_t, void*);
+@@ -6032,7 +6038,11 @@
+   }
+   return sp_str_lit("");
+ }
+-sp_tls_block_t sp_tls_block;
++#if defined(SP_WASM)
++  SP_THREAD_LOCAL sp_tls_block_t sp_tls_block; // ek patch 0003
++#else
++  sp_tls_block_t sp_tls_block;
++#endif
+ 
+ sp_err_t sp_sys_is_supported(u32 what) {
+   return sp_atomic_s32_load(&sp_rt.unsupported[what], SP_ATOMIC_RELAXED) ? SP_ERR_SYS_UNSUPPORTED : SP_OK;
+@@ -12954,10 +12964,17 @@
+   sp_tls_block.data = data;
+ }
+ 
++// ek patch 0003: threads may race here. 0 not run, 1 running, 2 done; the
++// losers spin (the wasm main thread can't wait) until the winner finishes.
+ void sp_tls_once(sp_tls_once_t* once, sp_tls_once_fn_t fn) {
+-  if (*once) return;
+-  fn();
+-  *once = 1;
++  if (__atomic_load_n(once, __ATOMIC_ACQUIRE) == 2) return;
++  u8 expected = 0;
++  if (__atomic_compare_exchange_n(once, &expected, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++    fn();
++    __atomic_store_n(once, 2, __ATOMIC_RELEASE);
++    return;
++  }
++  while (__atomic_load_n(once, __ATOMIC_ACQUIRE) != 2) sp_spin_pause();
+ }
+ 
+ #elif defined(SP_WIN32)

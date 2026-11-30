@@ -1,0 +1,43 @@
+# Sample 17 driven by a gamepad only: one down skips the disabled Continue to Settings, south opens it, the right
+# shoulder switches to the Audio tab (the focus was on Back, beside the tabs), down enters the Music slider and
+# the d-pad lowers it, east goes back to the main screen, two downs and south open the credits; then the Profile
+# tab's name field: south opens the on-screen keyboard, west deletes, the d-pad and south type, east closes it.
+5 pad_connect 0 XBOX
+10 screenshot SHOT_main.png
+12 pad_press 0 DPAD_DOWN
+18 screenshot SHOT_down.png
+20 pad_press 0 SOUTH
+30 screenshot SHOT_settings.png
+32 pad_press 0 RIGHT_SHOULDER
+40 screenshot SHOT_audio.png
+42 pad_press 0 DPAD_DOWN
+46 pad_press 0 DPAD_LEFT
+48 pad_press 0 DPAD_LEFT
+50 pad_press 0 DPAD_LEFT
+58 screenshot SHOT_slider.png
+60 pad_press 0 EAST
+66 pad_press 0 DPAD_DOWN
+70 pad_press 0 DPAD_DOWN
+74 pad_press 0 SOUTH
+84 screenshot SHOT_credits.png
+86 pad_press 0 EAST
+92 pad_press 0 DPAD_DOWN
+96 pad_press 0 SOUTH
+104 pad_press 0 RIGHT_SHOULDER
+108 pad_press 0 RIGHT_SHOULDER
+112 pad_press 0 RIGHT_SHOULDER
+118 pad_press 0 DPAD_DOWN
+124 pad_press 0 SOUTH
+132 screenshot SHOT_keyboard.png
+134 pad_press 0 WEST
+136 pad_press 0 WEST
+138 pad_press 0 WEST
+140 pad_press 0 DPAD_RIGHT
+142 pad_press 0 DPAD_RIGHT
+144 pad_press 0 SOUTH
+146 pad_press 0 DPAD_DOWN
+148 pad_press 0 SOUTH
+156 screenshot SHOT_typed.png
+158 pad_press 0 EAST
+166 screenshot SHOT_closed.png
+168 quit

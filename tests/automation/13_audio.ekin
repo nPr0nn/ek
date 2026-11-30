@@ -1,0 +1,22 @@
+# Sample 13 mixed offline (EK_AUDIO_DUMP): effects, a scheduled arpeggio, streamed music with a
+# low-pass and a pause, the echo, the synth and the theremin. The dump must be the same every run.
+10 key 1
++10 key 2
++10 key 3
++10 key Q
++20 key M
++60 key E
++5 key 1
++30 key L
++30 key P
++20 key P
++10 key_down Z
++30 key_up Z
++5 key_down G
++20 key_up G
++5 mouse_move 900 300
++1 key T
++40 mouse_move 100 300
++40 key T
++10 key M
++70 key ESCAPE

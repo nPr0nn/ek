@@ -1,0 +1,190 @@
+// The unity root: the whole engine is this one translation unit, included in
+// layer order. The build script picks backends with EK_PLATFORM_*, EK_WSI_*
+// and EK_GPU_* defines.
+//
+// EK_BASE_ONLY stops after the base layer, the OS side of the platform and
+// the pure services (input, images); tests use it and bring their own main.
+//
+// Parts a game can leave out (./build -DEK_NO_VIDEO ...), and then delete:
+//   EK_NO_VIDEO  capture and playback: ek/video, api/ek_capture_api.c, api/ek_video_api.c,
+//                gpu/vulkan/ek_gpu_vulkan_video.c, vendors/minih264, vendors/pl_mpeg
+//   EK_NO_MATH   LaTeX math: ek/math/*.c, api/ek_math_api.c, vendors/fonts/latinmodern-math.otf
+
+// L1 base and the L0 interface
+#include "base/ek_base.h"
+#include "base/ek_arena.h"
+#include "base/ek_handle.h"
+#include "base/ek_log.h"
+#include "base/ek_math.h"
+#include "base/ek_lane.h"
+#include "base/ek_hash.h"
+#include "base/ek_base64.h"
+#include "base/ek_random.h"
+#include "base/ek_deflate.h"
+#include "base/ek_sort.h"
+#include "base/ek_path.h"
+#include "platform/ek_platform.h"
+#include "platform/ek_platform_pads.h"
+#include "platform/ek_platform_io.h"
+#include "platform/ek_platform_audio.h"
+
+#include "base/ek_base.c"
+#include "base/ek_arena.c"
+#include "base/ek_handle.c"
+#include "base/ek_log.c"
+#include "base/ek_lane.c"
+#include "base/ek_hash.c"
+#include "base/ek_base64.c"
+#include "base/ek_random.c"
+#include "base/ek_deflate.c"
+#include "base/ek_sort.c"
+#include "base/ek_path.c"
+
+// L0 platform backend
+#include "platform/ek_platform_common.c"
+#include "platform/ek_platform_pads.c"
+#include "platform/ek_platform_playstation.c"
+#if defined(EK_PLATFORM_LINUX)
+  #include "platform/linux/ek_platform_linux.c"
+#elif defined(EK_PLATFORM_WIN32)
+  #if defined(EK_WIN32_NOCRT)
+    #include "platform/win32/ek_win32_nocrt.c"
+  #endif
+  #include "platform/win32/ek_platform_win32.c"
+#elif defined(EK_PLATFORM_WEB)
+  #include "platform/web/ek_libc_shim.c"
+  #include "platform/web/ek_platform_web.c"
+#else
+  #error "no platform: build with -DEK_PLATFORM_LINUX, -DEK_PLATFORM_WIN32 or -DEK_PLATFORM_WEB"
+#endif
+
+// L2 services with no OS calls, so they build with the base layer for tests:
+// input, images (the stb adapter), text (fonts, shaping, layout), vector
+// shapes and SVG, and audio (the mixer and decoders).
+#include "asset/ek_image.h"
+#include "asset/ek_image.c"
+#include "text/ek_text.h"
+#include "text/ek_truetype.c"
+#include "text/ek_kb.c"
+#include "text/ek_text.c"
+#include "text/ek_raster.c"
+#include "text/ek_field.c"
+#include "text/ek_atlas.c"
+#include "text/ek_slug.c"
+#include "vector/ek_vector.h"
+#include "vector/ek_shape.c"
+#include "vector/ek_morph.c"
+#include "vector/ek_svg.c"
+#include "math/ek_math_typeset.h"
+#if !defined(EK_NO_MATH)
+  #include "math/ek_math_parse.c"
+  #include "math/ek_math_layout.c"
+#endif
+#include "anim/ek_anim.h"
+#include "anim/ek_anim.c"
+#if !defined(EK_NO_VIDEO)
+  #include "video/ek_video.h"
+  #include "video/ek_yuv.c"
+  #include "video/ek_aac.c"
+  #include "video/ek_mp4.c"
+  #include "video/ek_mpeg1.c"
+  #if defined(EK_VIDEO_H264) // the build program's: desktop builds encode H.264 (minih264e needs a C library)
+    #include "video/ek_h264.c"
+  #endif
+#endif
+#include "render/ek_mesh.h"
+#include "render/ek_mesh.c"
+#include "render/ek_environment.h"
+#include "render/ek_environment.c"
+#include "asset/ek_model.h"
+#include "asset/ek_model.c"
+#include "input/ek_input.h"
+#include "input/ek_input.c"
+#include "input/ek_input_script.h"
+#include "input/ek_input_script.c"
+#include "audio/ek_audio.h"
+#include "audio/ek_wav.c"
+#include "audio/ek_qoa.c"
+#include "audio/ek_vorbis.c"
+#include "audio/ek_audio_decoder.c"
+#include "audio/ek_mixer.c"
+// The UI's core and widgets are pure too (L4, but no engine calls): tests
+// drive them without a window. ek_ui_engine.c, below, connects them to ek.h.
+#include "ek.h"
+#include "ui/ek_ui_core.c"
+#include "ui/ek_ui_widgets.c"
+#include "ui/ek_ui_text.c"
+#include "ui/ek_ui_popup.c"
+#include "ui/ek_ui_window.c"
+#include "ui/ek_ui_table.c"
+#include "ui/ek_ui_controls.c"
+#include "ui/ek_ui_keyboard.c"
+
+#if !defined(EK_BASE_ONLY)
+
+  #include "platform/ek_platform_io.c"
+  #if defined(EK_PLATFORM_LINUX)
+    #include "platform/linux/ek_platform_linux_pads.c"
+    #if defined(EK_WSI_X11)
+      #include "platform/linux/ek_platform_x11.c"
+    #else
+      #error "Linux needs a window system: build with -DEK_WSI_X11"
+    #endif
+  #elif defined(EK_PLATFORM_WIN32)
+    #include "platform/win32/ek_platform_win32_window.c"
+    #include "platform/win32/ek_platform_win32_pads.c"
+  #endif
+  // Audio devices: the build script defines EK_AUDIO_* for the backends it found headers for.
+  #if defined(EK_AUDIO_PIPEWIRE)
+    #include "platform/linux/ek_audio_pipewire.c"
+  #endif
+  #if defined(EK_AUDIO_ALSA)
+    #include "platform/linux/ek_audio_alsa.c"
+  #endif
+  #if defined(EK_AUDIO_WASAPI)
+    #include "platform/win32/ek_audio_wasapi.c"
+  #endif
+  #if defined(EK_AUDIO_WEB)
+    #include "platform/web/ek_audio_web.c"
+  #endif
+  #include "platform/ek_platform_audio.c"
+
+  // L2 services
+  #include "gpu/ek_gpu.h"
+  #if defined(EK_GPU_VULKAN)
+    #include "gpu/vulkan/ek_gpu_vulkan.c"
+  #elif defined(EK_GPU_WEBGPU)
+    #include "gpu/webgpu/ek_gpu_webgpu.c"
+  #else
+    #error "no GPU backend: build with -DEK_GPU_VULKAN or -DEK_GPU_WEBGPU"
+  #endif
+  #include "render/ek_render.h"
+  #include "render/ek_render.c"
+  #include "render/ek_render_mesh.c"
+
+  // L4 API
+  #include "ek.h"
+  #include "api/ek_automation.c"
+  #include "text/ek_pixel_font.h"
+  #include "api/ek_api.c"
+  #include "api/ek_text_api.c"
+  #include "api/ek_shapes_api.c"
+  #include "api/ek_svg_api.c"
+  #include "ui/ek_ui_engine.c"
+  #include "ui/ek_ui_files.c"
+  #include "ui/ek_ui_charts.c"
+  #include "api/ek_files_api.c"
+  #include "api/ek_audio_api.c"
+  #if defined(EK_NO_VIDEO)
+    #include "api/ek_no_video.c"
+  #else
+    #include "api/ek_capture_api.c"
+    #include "api/ek_video_api.c"
+  #endif
+  #include "api/ek_3d_api.c"
+  #if !defined(EK_NO_MATH)
+    #include "api/ek_math_api.c"
+  #endif
+  #include "api/ek_model_api.c"
+
+#endif

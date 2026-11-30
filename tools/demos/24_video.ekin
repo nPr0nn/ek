@@ -1,0 +1,6 @@
+# Sample 24's clip played once, with its sound, at 1080p: MPEG-1 in, H.264 and AAC out.
+# Rendered to a video by tools/demos/render.sh.
+0 resize 1920 1080
+0 scale 1.5
+0 key H
+360 quit

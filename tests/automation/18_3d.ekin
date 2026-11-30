@@ -1,0 +1,29 @@
+# A fixed run of sample 18 (3D): the scene, then an orbit drag, a picked shape, shadows off, the fly
+# camera moving, then shadows back on and a 10k spiral (past EK_R3D_NARROW: sorting into draws goes
+# wide), then the render scale at 0.75 (the image stretched over the window). Instances come from every lane (the spiral): the pixels must not depend on the lane count.
+# Used by tests/automation/run.sh.
+0 resize 1280 720
+# The dev panel off: it shows wall-clock numbers, which replays don't repeat.
+0 key H
+0 scale 1
+0 mouse_enter 100 600
+20 screenshot "SHOT_a.png"
+21 mouse_down LEFT 640 360
+22 mouse_move 600 350
+23 mouse_move 560 340
+24 mouse_move 520 330
+25 mouse_up LEFT 520 330
+30 mouse_move 640 330
+34 screenshot "SHOT_b.png"
+35 key 1
+40 screenshot "SHOT_c.png"
+41 key F
+42 key_down W
+60 key_up W
+62 screenshot "SHOT_d.png"
+63 key 1
+64 key 6
+70 screenshot "SHOT_e.png"
+71 key 7
+76 screenshot "SHOT_f.png"
+77 quit

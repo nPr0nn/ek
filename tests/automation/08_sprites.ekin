@@ -1,0 +1,16 @@
+# A fixed run of sample 08: walk the player right and down (the camera follows), point the mouse
+# at a tile and switch to fit scaling in a window of another shape. Used by tests/automation/run.sh.
+0 resize 1280 720
+0 scale 1
+0 mouse_enter 640 360
+10 key_down D
+40 key_down S
+70 key_up D
+90 key_up S
+95 mouse_move 700 300
+100 screenshot "SHOT1"
+101 resize 1000 700
+102 key 2
+130 mouse_move 300 200
+140 screenshot "SHOT2"
+149 quit

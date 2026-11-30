@@ -1,0 +1,10 @@
+# Sample 12 on a fresh save directory: three notes, two clicks, a fresh listing, then the oldest note deleted.
+10 key N
++2 key N
++2 key N
++4 key SPACE
++2 key SPACE
++10 key L
++10 key D
++20 key L
++10 key ESCAPE

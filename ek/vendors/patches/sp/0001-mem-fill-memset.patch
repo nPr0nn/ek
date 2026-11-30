@@ -1,0 +1,40 @@
+--- a/sp/sp.h
++++ b/sp/sp.h
+@@ -13391,19 +13391,29 @@
+   sp_sys_memmove(dest, source, num_bytes);
+ }
+ 
++// ek patch 0001: one memset for byte fills, and a doubling copy for longer
++// patterns, instead of one memcpy call per repetition (a 48 KB zero was
++// 49152 indirect calls). Same results: whole repetitions only.
+ void sp_mem_fill(void* buffer, u64 buffer_size, void* fill, u64 fill_size) {
+-  u8* current_byte = (u8*)buffer;
+-
+-  u64 i = 0;
+-  while (true) {
+-    if (i + fill_size > buffer_size) return;
+-    sp_mem_copy(current_byte + i, (u8*)fill, fill_size);
+-    i += fill_size;
++  if (!buffer || !fill || !fill_size || fill_size > buffer_size) return;
++  if (fill_size == 1) {
++    sp_sys_memset(buffer, *(u8*)fill, buffer_size);
++    return;
++  }
++  u8* bytes = (u8*)buffer;
++  u64 total = buffer_size - buffer_size % fill_size;
++  sp_mem_copy(bytes, fill, fill_size);
++  u64 done = fill_size;
++  while (done < total) {
++    u64 n = sp_min(done, total - done);
++    sp_mem_copy(bytes + done, bytes, n);
++    done += n;
+   }
+ }
+ 
+ void sp_mem_fill_u8(void* buffer, u64 buffer_size, u8 fill) {
+-  sp_mem_fill(buffer, buffer_size, &fill, sizeof(u8));
++  if (!buffer || !buffer_size) return;
++  sp_sys_memset(buffer, fill, buffer_size);
+ }
+ 
+ void sp_mem_zero(void* buffer, u64 buffer_size) {

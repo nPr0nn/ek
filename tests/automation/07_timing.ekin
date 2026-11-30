@@ -1,0 +1,10 @@
+# Sample 07 for 150 frames at 60 Hz: sparks from the engine's generator (Space and every 90 frames), the fixed-step
+# boxes, the star field. Two replays must draw the same pixels: time, steps and random numbers all repeat.
+0 resize 1280 720
+# The dev panel off: it shows wall-clock numbers, which replays don't repeat.
+0 key H
+0 scale 1
+40 key SPACE
++3 key SPACE
+120 screenshot "SHOT"
+149 quit

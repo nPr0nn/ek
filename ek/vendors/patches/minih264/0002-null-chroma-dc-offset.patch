@@ -1,0 +1,68 @@
+--- a/minih264/minih264e.h
++++ b/minih264/minih264e.h
+@@ -2141,8 +2141,9 @@
+         cloop = 2;
+         do
+         {
++            // ek patch 0002: no pointer arithmetic on NULL neighbours (UBSan pointer-overflow)
+             d[0] = d[1] = d[16] = intra_predict_dc_sse(left, top, 2);
+-            d[17] = intra_predict_dc_sse(left + 4, top + 4, 2);
++            d[17] = intra_predict_dc_sse(left ? left + 4 : NULL, top ? top + 4 : NULL, 2);
+             if (!IS_NULL(top))
+             {
+                 d[1] = intra_predict_dc_sse(NULL, top + 4, 2);
+@@ -2152,8 +2153,8 @@
+                 d[16] = intra_predict_dc_sse(NULL, left + 4, 2);
+             }
+             d += 2;
+-            left += 8;
+-            top += 8;
++            if (left) left += 8;
++            if (top) top += 8;
+         } while(--cloop);
+         tmp = _mm_load_si128(d128++);
+         _mm_store_si128(d128++, tmp);
+@@ -4482,8 +4483,9 @@
+         cloop = 2;
+         do
+         {
++            // ek patch 0002: no pointer arithmetic on NULL neighbours (UBSan pointer-overflow)
+             d[0] = d[1] = d[16] = intra_predict_dc4_neon(left, top);
+-            d[17] = intra_predict_dc4_neon(left + 4, top + 4);
++            d[17] = intra_predict_dc4_neon(left ? left + 4 : NULL, top ? top + 4 : NULL);
+             if (!IS_NULL(top))
+             {
+                 d[1] = intra_predict_dc4_neon(NULL, top + 4);
+@@ -4493,8 +4495,8 @@
+                 d[16] = intra_predict_dc4_neon(NULL, left + 4);
+             }
+             d += 2;
+-            left += 8;
+-            top += 8;
++            if (left) left += 8;
++            if (top) top += 8;
+         } while(--cloop);
+ 
+         do
+@@ -6297,8 +6299,9 @@
+         cloop = 2;
+         do
+         {
++            // ek patch 0002: no pointer arithmetic on NULL neighbours (UBSan pointer-overflow)
+             d[0] = d[1] = d[16] = intra_predict_dc(left, top, 2);
+-            d[17] = intra_predict_dc(left + 4, top + 4, 2);
++            d[17] = intra_predict_dc(left ? left + 4 : NULL, top ? top + 4 : NULL, 2);
+             if (!IS_NULL(top))
+             {
+                 d[1] = intra_predict_dc(NULL, top + 4, 2);
+@@ -6308,8 +6311,8 @@
+                 d[16] = intra_predict_dc(NULL, left + 4, 2);
+             }
+             d += 2;
+-            left += 8;
+-            top += 8;
++            if (left) left += 8;
++            if (top) top += 8;
+         } while(--cloop);
+ 
+         do

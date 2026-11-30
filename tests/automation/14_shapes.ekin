@@ -1,0 +1,9 @@
+# Sample 14 paused at a fixed time: the gallery, zoomed in on the polylines, then with antialiasing off.
+2 key SPACE
+10 screenshot SHOT_a.png
+11 mouse_move 820 400
+12 wheel 0 8
+14 screenshot SHOT_z.png
+15 key A
+17 screenshot SHOT_x.png
+18 quit

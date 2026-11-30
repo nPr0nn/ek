@@ -1,0 +1,210 @@
+// The stb_image / stb_image_write adapter (ek_image.h): the only file that
+// includes them.
+//
+// stb allocates through malloc-style macros with no context argument, so the
+// arena they use is reached through ek_image_arena, a _Thread_local set only
+// for the length of one call (one of the documented exceptions to "no
+// mutable globals"). Frees are no-ops: everything lives in the call's
+// scratch scope, and results are copied out to the caller's arena.
+
+
+static _Thread_local ek_arena_t *ek_image_arena;
+
+// Each block starts with its size, so realloc knows how much to copy.
+#define EK_IMAGE_HEADER 16u
+
+static void *ek_image_malloc(u64 size) {
+  EK_ASSERT(ek_image_arena && "stb called outside ek_image_*");
+  u8 *block = ek_arena_push(ek_image_arena, size + EK_IMAGE_HEADER, 16);
+  EK_MEM_COPY(block, &size, sizeof(size));
+  return block + EK_IMAGE_HEADER;
+}
+
+static void *ek_image_realloc(void *p, u64 size) {
+  if (!p) return ek_image_malloc(size);
+  u64 old = 0;
+  EK_MEM_COPY(&old, (u8 *)p - EK_IMAGE_HEADER, sizeof(old));
+  if (size <= old) return p;
+  void *grown = ek_image_malloc(size);
+  EK_MEM_COPY(grown, p, old);
+  return grown;
+}
+
+#define STBI_MALLOC(sz)        ek_image_malloc((u64)(sz))
+#define STBI_REALLOC(p, newsz) ek_image_realloc((p), (u64)(newsz))
+#define STBI_FREE(p)           ((void)(p))
+#define STBI_ASSERT(x)         EK_ASSERT(x)
+#define STBI_NO_STDIO
+#define STBI_NO_HDR
+#define STBI_NO_LINEAR
+#define STB_IMAGE_STATIC
+#define STB_IMAGE_IMPLEMENTATION
+#include "stb/stb_image.h"
+
+#define STBIW_MALLOC(sz)        ek_image_malloc((u64)(sz))
+#define STBIW_REALLOC(p, newsz) ek_image_realloc((p), (u64)(newsz))
+#define STBIW_FREE(p)           ((void)(p))
+#define STBIW_ASSERT(x)         EK_ASSERT(x)
+#define STBI_WRITE_NO_STDIO
+#define STB_IMAGE_WRITE_STATIC
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#include "stb/stb_image_write.h"
+
+ek_err_t ek_image_decode(ek_arena_t *arena, ek_arena_t *scratch, sp_mem_slice_t file, ek_image_t *out) {
+  EK_ASSERT(arena != scratch);
+  *out = (ek_image_t){0};
+  if (!file.len || file.len > 0x7FFFFFFFu) return EK_ERR_INVALID_DATA;
+  ek_temp_t temp = ek_temp_begin(scratch);
+  ek_image_arena = scratch;
+  int w = 0, h = 0, channels = 0;
+  stbi_uc *px = stbi_load_from_memory(file.data, (int)file.len, &w, &h, &channels, 4);
+  ek_image_arena = NULL;
+  if (!px || w <= 0 || h <= 0) {
+    EK_LOG(EK_LOG_WARN, "image", "can't decode {} bytes: {}", sp_fmt_uint(file.len), sp_fmt_cstr(stbi_failure_reason()));
+    ek_temp_end(temp);
+    return EK_ERR_INVALID_DATA;
+  }
+  u64 size = (u64)w * (u64)h * 4u;
+  u8 *rgba = ek_arena_push(arena, size, 16);
+  EK_MEM_COPY(rgba, px, size);
+  ek_temp_end(temp);
+  *out = (ek_image_t){ .rgba = rgba, .width = (u32)w, .height = (u32)h };
+  return EK_OK;
+}
+
+// ---------------------------------------------------------------------------
+// Radiance RGBE (.hdr): a text header ("#?RADIANCE", lines of variables, a
+// blank line, then "-Y H +X W"), then H scanlines of W pixels: R, G, B
+// mantissas and a shared exponent. Scanlines from 8 to 32767 wide may be
+// run-length coded per channel ("2 2 hi lo", then for each channel runs:
+// a count over 128 repeats the next byte count - 128 times, else that many
+// literal bytes).
+
+static ek_err_t ek_image_hdr_fail(const char *why) {
+  EK_LOG(EK_LOG_WARN, "image", "not a Radiance HDR file: {}", sp_fmt_cstr(why));
+  return EK_ERR_INVALID_DATA;
+}
+
+// mantissa * 2^(e - 136), as stb_image reads it; e 0 is black.
+static f32 ek_image_rgbe(u8 m, u8 e) {
+  if (e < 10u) return 0.0f; // below 2^-126: nothing the eye or a half float keeps
+  u32 bits = (u32)(e - 9u) << 23;
+  f32 scale;
+  EK_MEM_COPY(&scale, &bits, 4);
+  return (f32)m * scale;
+}
+
+ek_err_t ek_image_decode_hdr(ek_arena_t *arena, sp_mem_slice_t file, ek_image_hdr_t *out) {
+  *out = (ek_image_hdr_t){0};
+  const u8 *p = file.data, *end = file.data + file.len;
+  if (file.len < 11 || (!EK_MEM_EQ(p, "#?RADIANCE", 10) && !EK_MEM_EQ(p, "#?RGBE", 6))) return ek_image_hdr_fail("no #?RADIANCE line");
+  // Header lines until a blank one (files without a FORMAT line are RGBE).
+  for (;;) {
+    const u8 *line = p;
+    while (p < end && *p != '\n') p++;
+    if (p >= end) return ek_image_hdr_fail("the header has no end");
+    u64 len = (u64)(p - line);
+    if (len && line[len - 1u] == '\r') len--;
+    p++;
+    if (len == 0) break;
+    if (len >= 22 && EK_MEM_EQ(line, "FORMAT=32-bit_rle_xyze", 22)) return ek_image_hdr_fail("XYZE colours");
+  }
+  // "-Y height +X width": rows top first, pixels left to right (the only orientation read).
+  u32 w = 0, h = 0;
+  if (end - p < 3 || !EK_MEM_EQ(p, "-Y ", 3)) return ek_image_hdr_fail("only -Y H +X W images");
+  p += 3;
+  while (p < end && *p >= '0' && *p <= '9') {
+    if (h > 32768u) return ek_image_hdr_fail("bad size");
+    h = h * 10u + (u32)(*p++ - '0');
+  }
+  if (end - p < 4 || !EK_MEM_EQ(p, " +X ", 4)) return ek_image_hdr_fail("only -Y H +X W images");
+  p += 4;
+  while (p < end && *p >= '0' && *p <= '9') {
+    if (w > 32768u) return ek_image_hdr_fail("bad size");
+    w = w * 10u + (u32)(*p++ - '0');
+  }
+  while (p < end && *p != '\n') p++;
+  if (p >= end) return ek_image_hdr_fail("scanline data cut short or corrupt");
+  p++;
+  if (w == 0 || h == 0 || w > 32768u || h > 32768u) return ek_image_hdr_fail("bad size");
+  ek_temp_t undo = ek_temp_begin(arena);
+  f32 *rgb = EK_PUSH_ARRAY(arena, f32, (u64)w * h * 3u);
+  ek_temp_t row_temp = ek_temp_begin(arena);
+  u8 *row = EK_PUSH_ARRAY(arena, u8, (u64)w * 4u);
+  for (u32 y = 0; y < h; y++) {
+    if (w >= 8u && w < 32768u && end - p >= 4 && p[0] == 2 && p[1] == 2 && (p[2] & 0x80u) == 0) {
+      if ((((u32)p[2] << 8) | p[3]) != w) goto bad;
+      p += 4;
+      for (u32 c = 0; c < 4; c++) { // the channels one after another
+        u32 x = 0;
+        while (x < w) {
+          if (p >= end) goto bad;
+          u32 count = *p++;
+          if (count > 128u) {
+            count -= 128u;
+            if (p >= end || x + count > w) goto bad;
+            for (u32 i = 0; i < count; i++) row[(x + i) * 4u + c] = *p;
+            p++;
+          } else {
+            if (count == 0 || x + count > w || (u64)(end - p) < count) goto bad;
+            for (u32 i = 0; i < count; i++) row[(x + i) * 4u + c] = p[i];
+            p += count;
+          }
+          x += count;
+        }
+      }
+    } else { // flat
+      if ((u64)(end - p) < (u64)w * 4u) goto bad;
+      EK_MEM_COPY(row, p, (u64)w * 4u);
+      p += (u64)w * 4u;
+    }
+    for (u32 x = 0; x < w; x++) {
+      const u8 *px = row + x * 4u;
+      f32 *o = rgb + ((u64)y * w + x) * 3u;
+      o[0] = ek_image_rgbe(px[0], px[3]);
+      o[1] = ek_image_rgbe(px[1], px[3]);
+      o[2] = ek_image_rgbe(px[2], px[3]);
+    }
+  }
+  ek_temp_end(row_temp);
+  *out = (ek_image_hdr_t){ .rgb = rgb, .width = w, .height = h };
+  return EK_OK;
+bad:
+  ek_temp_end(undo);
+  return ek_image_hdr_fail("scanline data cut short or corrupt");
+}
+
+sp_mem_slice_t ek_image_encode_png(ek_arena_t *arena, ek_arena_t *scratch, ek_image_t image) {
+  EK_ASSERT(arena != scratch);
+  if (!image.width || !image.height || image.width > 0x7FFFu * 2u || image.height > 0x7FFFu * 2u) return (sp_mem_slice_t){0};
+  u64 count = (u64)image.width * image.height;
+  bool opaque = true;
+  for (u64 i = 0; i < count && opaque; i++) opaque = image.rgba[i * 4u + 3u] == 255;
+
+  ek_temp_t temp = ek_temp_begin(scratch);
+  const u8 *pixels = image.rgba;
+  int channels = 4;
+  if (opaque) { // a quarter smaller, and the usual case for screenshots
+    u8 *rgb = ek_arena_push(scratch, count * 3u, 16);
+    for (u64 i = 0; i < count; i++) {
+      rgb[i * 3u + 0] = image.rgba[i * 4u + 0];
+      rgb[i * 3u + 1] = image.rgba[i * 4u + 1];
+      rgb[i * 3u + 2] = image.rgba[i * 4u + 2];
+    }
+    pixels = rgb;
+    channels = 3;
+  }
+  ek_image_arena = scratch;
+  int len = 0;
+  u8 *png = stbi_write_png_to_mem(pixels, (ptrdiff_t)image.width * channels, (int)image.width, (int)image.height,
+                                  channels, &len);
+  ek_image_arena = NULL;
+  sp_mem_slice_t out = {0};
+  if (png && len > 0) {
+    out.data = ek_arena_push(arena, (u64)len, 16);
+    out.len = (u64)len;
+    EK_MEM_COPY(out.data, png, (u64)len);
+  }
+  ek_temp_end(temp);
+  return out;
+}

@@ -1,0 +1,80 @@
+# Sample 25 at 1080p, 43 s: the formula tab's cycle (zoomed into the glyphs while Pythagoras morphs), the shape
+# tab's, the 3D tab's, and the studio's presets. Rendered to a video by tools/demos/render.sh.
+0 resize 1920 1080
+0 scale 1.5
+0 key H
+# zoom in on the morph (t = 4 to 6.2 s), out again before the quadratic
+230 mouse_move 960 480
+232 wheel 0 0.25
+233 wheel 0 0.25
+234 wheel 0 0.25
+235 wheel 0 0.25
+236 wheel 0 0.25
+237 wheel 0 0.25
+238 wheel 0 0.25
+239 wheel 0 0.25
+240 wheel 0 0.25
+241 wheel 0 0.25
+242 wheel 0 0.25
+243 wheel 0 0.25
+244 wheel 0 0.25
+245 wheel 0 0.25
+246 wheel 0 0.25
+247 wheel 0 0.25
+248 wheel 0 0.25
+249 wheel 0 0.25
+250 wheel 0 0.25
+251 wheel 0 0.25
+252 wheel 0 0.25
+253 wheel 0 0.25
+254 wheel 0 0.25
+255 wheel 0 0.25
+256 wheel 0 0.25
+257 wheel 0 0.25
+258 wheel 0 0.25
+259 wheel 0 0.25
+260 wheel 0 0.25
+261 wheel 0 0.25
+262 wheel 0 0.25
+263 wheel 0 0.25
+430 wheel 0 -0.25
+431 wheel 0 -0.25
+432 wheel 0 -0.25
+433 wheel 0 -0.25
+434 wheel 0 -0.25
+435 wheel 0 -0.25
+436 wheel 0 -0.25
+437 wheel 0 -0.25
+438 wheel 0 -0.25
+439 wheel 0 -0.25
+440 wheel 0 -0.25
+441 wheel 0 -0.25
+442 wheel 0 -0.25
+443 wheel 0 -0.25
+444 wheel 0 -0.25
+445 wheel 0 -0.25
+446 wheel 0 -0.25
+447 wheel 0 -0.25
+448 wheel 0 -0.25
+449 wheel 0 -0.25
+450 wheel 0 -0.25
+451 wheel 0 -0.25
+452 wheel 0 -0.25
+453 wheel 0 -0.25
+454 wheel 0 -0.25
+455 wheel 0 -0.25
+456 wheel 0 -0.25
+457 wheel 0 -0.25
+458 wheel 0 -0.25
+459 wheel 0 -0.25
+460 wheel 0 -0.25
+461 wheel 0 -0.25
+960 key 2
+960 key HOME
+1680 key 3
+1680 key HOME
+2280 key 4
+2280 key H
+2280 mouse_move 1800 600
+2340 click left 866 876
+2460 quit

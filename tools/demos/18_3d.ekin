@@ -1,0 +1,16 @@
+# Sample 18 at 1080p, 14 s: the scene, the fly camera going in and round, shadows off and on, the 10k spiral.
+# Rendered to a video by tools/demos/render.sh.
+0 resize 1920 1080
+0 scale 1.5
+0 key H
+180 key F
+190 key_down W
+250 key_up W
+250 key_down D
+340 key_up D
+400 key 1
+460 key 1
+520 key 6
+600 key_down S
+720 key_up S
+840 quit
