@@ -749,6 +749,21 @@ static bool ek_ui_engine_rect_eq(ek_rect_t a, ek_rect_t b) {
   return a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height;
 }
 
+// Nothing of the default look can show inside the item's clip: most of a long
+// scrolled list. (Skins and draw callbacks may draw anywhere: never skipped.)
+// Text may run past its box, down and to its right.
+static bool ek_ui_engine_unseen(const ek_ui_draw_item_t *it) {
+  const ek_ui_box_desc_t *d = it->desc;
+  const ek_rect_t *r = &it->rect, *c = &it->clip;
+  if (d->draw || it->theme->skin) return false;
+  f32 around = EK_MAX(d->shadow, 8.0f * it->scale) * 4.0f; // the shadow's, or the lift's when hot
+  f32 bottom = r->y + r->height;
+  if (it->text.len) bottom = EK_MAX(bottom, r->y + d->padding.top + it->box->text_h);
+  if (r->y > c->y + c->height + around || bottom < c->y - around) return true;
+  if (it->text.len) return it->text_style.align == EK_ALIGN_START && r->x > c->x + c->width + around;
+  return r->x > c->x + c->width + around || r->x + r->width < c->x - around;
+}
+
 static void ek_ui_engine_draw_chunk(void *ctx, u64 index) {
   ek_ui_engine_job_t *job = ctx;
   ek_t *e = job->e;
@@ -757,7 +772,7 @@ static void ek_ui_engine_draw_chunk(void *ctx, u64 index) {
   ek_draw_clip(e, (ek_clip_t){0});
   for (u32 i = first; i < last; i++) {
     const ek_ui_draw_item_t *it = &job->items[i];
-    if (it->clip.width <= 0.0f || it->clip.height <= 0.0f) continue;
+    if (it->clip.width <= 0.0f || it->clip.height <= 0.0f || ek_ui_engine_unseen(it)) continue;
     if (!ek_ui_engine_rect_eq(it->clip, clip)) {
       clip = it->clip;
       ek_draw_clip(e, (ek_clip_t){ !ek_ui_engine_rect_eq(clip, job->screen), clip });

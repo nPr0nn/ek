@@ -1,6 +1,7 @@
 // The UI core (ek_ui.h): keys and the box cache, the frame's tree, scopes,
-// layout, signals, animation, navigation, popups' state, the draw list and the
-// hit list. Pure: no ek_t, text is measured through the host. Unity fragment.
+// signals, animation, navigation, popups' state; layout and the draw and hit
+// lists are ek_ui_layout.c's. Pure: no ek_t, text is measured through the
+// host. Unity fragment.
 //
 // Boxes live in one fixed pool, linked by index (0 is a sink for overflow:
 // built into, never laid out). Keyed boxes are found again through a hash of
@@ -39,44 +40,55 @@
 #define EK_UI_HIT_SCROLL_X (1u << 30)
 #define EK_UI_HIT_SCROLL_Y (1u << 31)
 
+// What the layout reads of a box, and its results before they are rounded (ek_ui_layout.c).
+typedef struct {
+  u32 first, last, next; // its flow children (0: none; the root is nobody's child)
+  u32 parent;
+  f32 size[2], pref[2], min[2], at[2];
+  f32 value[2], lo[2], hi[2]; // the sizes asked for
+  f32 pad[2], pad0[2];        // padding: both sides', the first side's
+  f32 gap, text_h;
+  u8 kind[2], along, bits;
+  u16 count, growers; // flow children; those that grow along
+  u8 align[2];
+} ek_ui_node_t;
+
 struct ek_ui_box {
-  // This frame's tree and layout first: the layout passes walk every box and
-  // read only these and the description's layout half (a box is ~460 bytes).
-  u32 parent, first, last, next;
-  u32 order;
+  // What the layout and the draw list read and write of every box comes first, in two cache lines, and then the
+  // description's layout half (a box is ~460 bytes).
+  u32 parent, first, last, next; // this frame's tree
+  u32 order;       // its place in the frame's building: its node is order + 1 (the root's is 0)
   s32 z;           // floating: its z plus its floating ancestors'
-  f32 pref[2], min[2], size_px[2], at[2];
-  f32 text_h;      // wrapped text height at the final width
-  f32 wrap;        // the width it wrapped at; 0: one line
-  bool is_text;
-  bool text_breaks; // has a space to wrap at
+  u32 theme;       // the theme scope it was built under
+  f32 wrap;        // text: the width it wrapped at; 0: one line
   u64 text_hash;   // its text's, for the measure cache (hashed once, at build)
   ek_vec2_t text_line; // its size on one line
-  ek_vec2_t scroll; // kept: its children's offset (scrolling boxes)
-  ek_ui_box_desc_t desc; // lengths in pixels
-  sp_str_t text;
-  ek_ui_text_style_t text_style; // resolved at begin (pixels)
-  u32 theme;       // the theme scope it was built under
-  // Kept across frames (keyed boxes).
+  f32 text_h;      // its height, wrapped
+  ek_rect_t rect;  // kept: the last layout, pixels
+  ek_vec2_t scroll, scroll_target, content; // kept: its children's offset (scrolling boxes)
   ek_ui_key_t key;
-  u32 hash_next;
-  bool used;
   u64 last_frame;  // the frame it was last built in
+  f32 hot, active, focus, open_t; // kept; open_t: EK_UI_POP_IN, 0..1 since it appeared
+  sp_str_t text;
+  bool is_text;
+  bool text_breaks; // has a space to wrap at
+  bool used;
+  bool warned;     // a duplicate key was reported
+  u32 hash_next;
+  ek_ui_text_style_t text_style; // resolved at begin (pixels)
+  ek_ui_box_desc_t desc; // lengths in pixels
+  // Kept across frames (keyed boxes).
   u64 frames;      // consecutive frames built
-  ek_rect_t rect;  // the last layout, pixels
-  f32 hot, active, focus, anim;
-  f32 open_t;      // EK_UI_POP_IN: 0..1 since it appeared
+  f32 anim;
   f32 lift_t;      // a window being dragged: lifted (fainter, a little smaller)
   f32 bar_t, bar_idle; // scrolling boxes: the scrollbar's visibility, seconds without activity
   f32 fade_t[2];   // scrolling boxes: the shade at the start and end edges (more content that way)
-  f32 anim_at[2];  // EK_UI_ANIMATE_X/Y: where it is drawn on the way to at
-  ek_vec2_t scroll_target, content;
+  f32 anim_at[2];  // EK_UI_ANIMATE_X/Y: where it is drawn on the way to its place
   ek_vec2_t pos, size; // windows: where the user put them and how big (logical pixels)
   bool placed, sized, open, open_set;
   s32 raise;       // windows: brought to the front
   u64 value;       // widgets' own (a tab bar's selected tab)
   f32 fvalue;      // (a colour picker's hue, a drag's remainder)
-  bool warned;     // a duplicate key was reported
 };
 
 typedef struct {
@@ -215,7 +227,12 @@ struct ek_ui {
   u32 depth;
   u32 order;
   u32 *built;  // this frame's boxes, in build order
+  u32 *floats; // the floating ones' nodes
+  u32 float_count;
+  ek_ui_node_t *nodes; // and their layout, in the same order
   u32 built_count;
+  u32 *built_before; // last frame's
+  u32 built_before_count;
   u32 last_box;
   // Interaction.
   ek_ui_key_t hot, active, focus; // focus: the text field being edited
@@ -352,6 +369,9 @@ ek_ui_t *ek_ui_create(ek_arena_t *arena, const ek_ui_host_t *host) {
     ui->free_head = i;
   }
   ui->built = EK_PUSH_ARRAY(arena, u32, EK_UI_MAX_BOXES);
+  ui->built_before = EK_PUSH_ARRAY(arena, u32, EK_UI_MAX_BOXES);
+  ui->floats = EK_PUSH_ARRAY(arena, u32, EK_UI_MAX_BOXES);
+  ui->nodes = EK_PUSH_ARRAY(arena, ek_ui_node_t, EK_UI_MAX_BOXES);
   ui->hits[0] = EK_PUSH_ARRAY(arena, ek_ui_hit_t, EK_UI_MAX_BOXES);
   ui->hits[1] = EK_PUSH_ARRAY(arena, ek_ui_hit_t, EK_UI_MAX_BOXES);
   ui->navs[0] = EK_PUSH_ARRAY(arena, ek_ui_nav_t, EK_UI_MAX_BOXES);
@@ -477,7 +497,9 @@ static void ek_ui_free(ek_ui_t *ui, u32 i) {
     while (*link && *link != i) link = &ui->boxes[*link].hash_next;
     if (*link) *link = b->hash_next;
   }
-  *b = (ek_ui_box_t){ .hash_next = ui->free_head };
+  b->key = (ek_ui_key_t){0}; // the rest is cleared when it is taken again
+  b->used = false;
+  b->hash_next = ui->free_head;
   ui->free_head = i;
 }
 
@@ -485,10 +507,16 @@ static u32 ek_ui_alloc(ek_ui_t *ui, ek_ui_key_t key) {
   u32 i = ui->free_head;
   if (!i) return 0; // full: the sink
   ui->free_head = ui->boxes[i].hash_next;
-  ui->boxes[i] = (ek_ui_box_t){ .key = key, .used = true };
+  // All zero but the description: the caller writes all of it.
+  ek_ui_box_t *b = &ui->boxes[i];
+  const u64 at = offsetof(ek_ui_box_t, desc), after = at + sizeof(b->desc);
+  EK_MEM_ZERO(b, at);
+  EK_MEM_ZERO((u8 *)b + after, sizeof(*b) - after);
+  b->key = key;
+  b->used = true;
   if (key.v) {
     u32 *head = &ui->hash[key.v & (EK_UI_HASH_SLOTS - 1u)];
-    ui->boxes[i].hash_next = *head;
+    b->hash_next = *head;
     *head = i;
   }
   return i;
@@ -518,10 +546,21 @@ static void ek_ui_popup_close_from(ek_ui_t *ui, u32 index);
 
 void ek_ui_frame_begin(ek_ui_t *ui, const ek_ui_input_t *input) {
   // Last frame's boxes: unkeyed ones and keyed ones not built go.
-  for (u32 i = 1; i <= EK_UI_MAX_BOXES; i++) {
-    ek_ui_box_t *b = &ui->boxes[i];
-    if (b->used && (!b->key.v || b->last_frame != ui->frame_index)) ek_ui_free(ui, i);
+  // (Whatever is in use was built in the last frame or the one before it.)
+  for (u32 n = 0; n < ui->built_before_count; n++) {
+    if (n + 8u < ui->built_before_count) EK_PREFETCH((const c8 *)&ui->boxes[ui->built_before[n + 8u]] + 64);
+    ek_ui_box_t *b = &ui->boxes[ui->built_before[n]];
+    if (b->used && b->last_frame != ui->frame_index) ek_ui_free(ui, ui->built_before[n]);
   }
+  for (u32 n = 0; n < ui->built_count; n++) {
+    if (n + 8u < ui->built_count) EK_PREFETCH((const c8 *)&ui->boxes[ui->built[n + 8u]] + 64);
+    ek_ui_box_t *b = &ui->boxes[ui->built[n]];
+    if (b->used && !b->key.v) ek_ui_free(ui, ui->built[n]);
+  }
+  u32 *before = ui->built_before;
+  ui->built_before = ui->built;
+  ui->built_before_count = ui->built_count;
+  ui->built = before;
   ui->frame_index++;
   ek_arena_clear(ui->frame);
   ui->prev_mouse = ui->in.mouse;
@@ -1026,579 +1065,7 @@ static void ek_ui_popups_press(ek_ui_t *ui, ek_ui_key_t pressed_on) {
   ek_ui_popup_close_from(ui, keep);
 }
 
-// ---------------------------------------------------------------------------
-// Layout (per axis: 0 is x, 1 is y)
-
-static ek_vec2_t ek_ui_measure_hashed(ek_ui_t *ui, u64 h, sp_str_t text, ek_font_t font, f32 size, f32 wrap) {
-  if (!ui->host.measure || !text.len) {
-    f32 lh = ui->host.line_height ? ui->host.line_height(ui->host.user, font, size) : size * 1.3f;
-    return (ek_vec2_t){ 0.0f, lh };
-  }
-  u64 slot_key = h ^ ((u64)font.v * 0x9E3779B97F4A7C15ull);
-  u32 slot = (u32)((slot_key ^ (u64)(u32)(size * 64.0f) ^ ((u64)(u32)(wrap * 4.0f) << 20)) & (EK_UI_MEASURE_SLOTS - 1u));
-  ek_ui_measure_entry_t *m = &ui->measures[slot];
-  if (m->frame && m->hash == h && m->font == font.v && m->size == size && m->wrap == wrap) {
-    m->frame = ui->frame_index;
-    return m->result;
-  }
-  ek_vec2_t r = ui->host.measure(ui->host.user, text, font, size, wrap);
-  *m = (ek_ui_measure_entry_t){ .hash = h, .font = font.v, .size = size, .wrap = wrap, .result = r, .frame = ui->frame_index };
-  return r;
-}
-
-static ek_vec2_t ek_ui_measure(ek_ui_t *ui, sp_str_t text, ek_font_t font, f32 size, f32 wrap) {
-  return ek_ui_measure_hashed(ui, ek_ui_hash(0, text), text, font, size, wrap);
-}
-
-// A text box's size, wrapped at wrap (0: one line, kept from the fit pass).
-static ek_vec2_t ek_ui_measure_box(ek_ui_t *ui, const ek_ui_box_t *b, f32 wrap) {
-  return ek_ui_measure_hashed(ui, b->text_hash, b->text, b->text_style.font, b->text_style.size, wrap);
-}
-
-static f32 ek_ui_line_height(ek_ui_t *ui, ek_font_t font, f32 size) {
-  return ui->host.line_height ? ui->host.line_height(ui->host.user, font, size) : size * 1.3f;
-}
-
-static f32 ek_ui_pad_along(const ek_ui_pad_t *p, u32 axis) {
-  return axis ? p->top + p->bottom : p->left + p->right;
-}
-
-static f32 ek_ui_clamp_size(const ek_ui_size_t *s, f32 v) {
-  v = EK_MAX(v, s->min);
-  if (s->max > 0.0f) v = EK_MIN(v, s->max);
-  return EK_MAX(v, 0.0f);
-}
-
-static bool ek_ui_floating(const ek_ui_box_t *b) {
-  return b->desc.floating.kind != EK_UI_FLOAT_NONE;
-}
-
-static const ek_ui_size_t *ek_ui_size_of(const ek_ui_box_t *b, u32 axis) {
-  return axis ? &b->desc.height : &b->desc.width;
-}
-
-// Bottom up: what each box would like (pref) and the least it can take (min).
-// The tree is built parents first, so walking the build list backwards visits
-// children before parents.
-static void ek_ui_fit(ek_ui_t *ui, u32 axis) {
-  for (u32 n = ui->built_count; n-- > 0;) {
-    ek_ui_box_t *b = ek_ui_at(ui, ui->built[n]);
-    const ek_ui_size_t *s = ek_ui_size_of(b, axis);
-    f32 pad = ek_ui_pad_along(&b->desc.padding, axis);
-    f32 pref, min;
-    if (b->is_text) {
-      if (axis == 0) {
-        b->text_line = ek_ui_measure_box(ui, b, 0.0f);
-        pref = b->text_line.x;
-        // The least: its longest word (wrapped at 1 pixel), unless it can't wrap.
-        min = (b->desc.flags & EK_UI_ELLIPSIS) ? 0.0f
-            : (b->desc.flags & EK_UI_NO_WRAP) || !b->text_breaks ? pref : ek_ui_measure_box(ui, b, 1.0f).x;
-      } else {
-        pref = min = b->text_h;
-      }
-      pref += pad;
-      min += pad;
-      for (u32 g = 0; b->desc.same_width && axis == 0 && g < ui->same_count; g++) {
-        if (ui->same_id[g] == b->desc.same_width) pref = min = ui->same_w[g];
-      }
-    } else {
-      bool along = (u32)b->desc.direction == axis;
-      f32 sum = 0.0f, sum_min = 0.0f, most = 0.0f, most_min = 0.0f;
-      u32 count = 0;
-      for (u32 c = b->first; c; c = ek_ui_at(ui, c)->next) {
-        ek_ui_box_t *k = ek_ui_at(ui, c);
-        if (ek_ui_floating(k)) continue;
-        sum += k->pref[axis];
-        sum_min += k->min[axis];
-        most = EK_MAX(most, k->pref[axis]);
-        most_min = EK_MAX(most_min, k->min[axis]);
-        count++;
-      }
-      f32 gaps = count > 1 ? b->desc.gap * (f32)(count - 1u) : 0.0f;
-      pref = (along ? sum + gaps : most) + pad;
-      min = (along ? sum_min + gaps : most_min) + pad;
-      // Scrolling boxes don't grow with what they scroll, and clipping boxes
-      // (panels, windows' content) may get smaller than what's in them: it is
-      // cut at their edge, never pushed out over their neighbours (raddebugger's
-      // panels shrink to 50 px whatever they hold).
-      if ((axis == 0 && b->desc.scroll_x) || (axis == 1 && b->desc.scroll_y) || b->desc.clip) min = pad;
-    }
-    switch (s->kind) {
-      case EK_UI_SIZE_FIXED: pref = min = s->value; break;
-      case EK_UI_SIZE_PERCENT: pref = min = 0.0f; break; // the parent decides
-      case EK_UI_SIZE_FIT:
-      case EK_UI_SIZE_GROW: break;
-    }
-    b->pref[axis] = ek_ui_clamp_size(s, pref);
-    b->min[axis] = EK_MIN(ek_ui_clamp_size(s, min), b->pref[axis]);
-  }
-}
-
-static bool ek_ui_can_change(ek_ui_box_t *k, u32 axis, bool grow) {
-  const ek_ui_size_t *s = ek_ui_size_of(k, axis);
-  return grow ? s->kind == EK_UI_SIZE_GROW && (s->max <= 0.0f || k->size_px[axis] < s->max - 0.01f)
-              : s->kind != EK_UI_SIZE_FIXED && k->size_px[axis] > k->min[axis] + 0.01f;
-}
-
-// Top down: sizes for b's children along axis, from b's own size.
-static void ek_ui_distribute(ek_ui_t *ui, ek_ui_box_t *b, u32 axis) {
-  f32 content = EK_MAX(b->size_px[axis] - ek_ui_pad_along(&b->desc.padding, axis), 0.0f);
-  bool along = (u32)b->desc.direction == axis;
-  bool scrolls = axis ? b->desc.scroll_y : b->desc.scroll_x;
-  if (along) {
-    f32 used = 0.0f;
-    u32 count = 0;
-    for (u32 c = b->first; c; c = ek_ui_at(ui, c)->next) {
-      ek_ui_box_t *k = ek_ui_at(ui, c);
-      if (ek_ui_floating(k)) continue;
-      const ek_ui_size_t *s = ek_ui_size_of(k, axis);
-      k->size_px[axis] = s->kind == EK_UI_SIZE_PERCENT ? ek_ui_clamp_size(s, content * s->value) : k->pref[axis];
-      used += k->size_px[axis];
-      count++;
-    }
-    used += count > 1 ? b->desc.gap * (f32)(count - 1u) : 0.0f;
-    f32 left = content - used;
-    // Growing: the smallest growers first, until they are even (clay's rule),
-    // never past a max. Shrinking: the largest shrinkable first, never below a
-    // min. A scrolling box never squeezes its children.
-    for (u32 round = 0; round < 32 && ek_absf(left) > 0.01f; round++) {
-      bool grow = left > 0.0f;
-      if (!grow && scrolls) break;
-      f32 first = grow ? 1e30f : -1e30f, second = first;
-      u32 n = 0;
-      for (u32 c = b->first; c; c = ek_ui_at(ui, c)->next) {
-        ek_ui_box_t *k = ek_ui_at(ui, c);
-        if (ek_ui_floating(k) || !ek_ui_can_change(k, axis, grow)) continue;
-        f32 v = k->size_px[axis];
-        if (grow ? v < first : v > first) {
-          second = first;
-          first = v;
-        } else if (grow ? (v > first && v < second) : (v < first && v > second)) {
-          second = v;
-        }
-      }
-      for (u32 c = b->first; c; c = ek_ui_at(ui, c)->next) {
-        ek_ui_box_t *k = ek_ui_at(ui, c);
-        if (!ek_ui_floating(k) && ek_ui_can_change(k, axis, grow) && ek_absf(k->size_px[axis] - first) < 0.01f) n++;
-      }
-      if (!n) break;
-      // Move the extreme ones toward the next size (or by an even share of what's left).
-      f32 step = left / (f32)n;
-      if (second < 1e29f && second > -1e29f) step = grow ? EK_MIN(step, second - first) : EK_MAX(step, second - first);
-      for (u32 c = b->first; c; c = ek_ui_at(ui, c)->next) {
-        ek_ui_box_t *k = ek_ui_at(ui, c);
-        const ek_ui_size_t *s = ek_ui_size_of(k, axis);
-        if (ek_ui_floating(k) || !ek_ui_can_change(k, axis, grow) || ek_absf(k->size_px[axis] - first) >= 0.01f) continue;
-        f32 before = k->size_px[axis];
-        f32 v = before + step;
-        v = grow ? (s->max > 0.0f ? EK_MIN(v, s->max) : v) : EK_MAX(v, k->min[axis]);
-        k->size_px[axis] = v;
-        left -= v - before;
-      }
-    }
-  } else {
-    for (u32 c = b->first; c; c = ek_ui_at(ui, c)->next) {
-      ek_ui_box_t *k = ek_ui_at(ui, c);
-      if (ek_ui_floating(k)) continue;
-      const ek_ui_size_t *s = ek_ui_size_of(k, axis);
-      f32 v;
-      switch (s->kind) {
-        case EK_UI_SIZE_GROW: v = ek_ui_clamp_size(s, content); break;
-        case EK_UI_SIZE_PERCENT: v = ek_ui_clamp_size(s, content * s->value); break;
-        case EK_UI_SIZE_FIXED: v = k->pref[axis]; break;
-        case EK_UI_SIZE_FIT:
-        default: v = scrolls ? k->pref[axis] : EK_MAX(EK_MIN(k->pref[axis], content), k->min[axis]); break;
-      }
-      k->size_px[axis] = v;
-    }
-  }
-  for (u32 c = b->first; c; c = ek_ui_at(ui, c)->next) {
-    ek_ui_box_t *k = ek_ui_at(ui, c);
-    if (!ek_ui_floating(k)) ek_ui_distribute(ui, k, axis);
-  }
-}
-
-// A floating box's size along axis: its own (grow is fit), or a share of its target's.
-static void ek_ui_float_size(ek_ui_t *ui, ek_ui_box_t *b, u32 axis) {
-  const ek_ui_size_t *s = ek_ui_size_of(b, axis);
-  ek_ui_box_t *target = b->desc.floating.kind == EK_UI_FLOAT_SCREEN ? ek_ui_at(ui, ui->root) : ek_ui_at(ui, b->parent);
-  b->size_px[axis] = s->kind == EK_UI_SIZE_PERCENT ? ek_ui_clamp_size(s, target->size_px[axis] * s->value) : b->pref[axis];
-  ek_ui_distribute(ui, b, axis);
-}
-
-static ek_vec2_t ek_ui_point(ek_ui_point_t p, f32 x, f32 y, f32 w, f32 h) {
-  u32 i = (u32)p;
-  return (ek_vec2_t){ x + w * 0.5f * (f32)(i % 3u), y + h * 0.5f * (f32)(i / 3u) };
-}
-
-// A box that slides: drawn on its way to its place (from it, the first frame).
-static void ek_ui_place_animated(ek_ui_t *ui, ek_ui_box_t *k) {
-  for (u32 a = 0; a < 2; a++) {
-    if (!(k->desc.flags & (a ? EK_UI_ANIMATE_Y : EK_UI_ANIMATE_X)) || k->frames <= 1) {
-      k->anim_at[a] = k->at[a];
-      continue;
-    }
-    k->anim_at[a] += (k->at[a] - k->anim_at[a]) * ui->rate;
-    if (ek_absf(k->anim_at[a] - k->at[a]) < 1.0f) k->anim_at[a] = k->at[a];
-    k->at[a] = k->anim_at[a];
-  }
-}
-
-// Positions b's children (b->at is set), and theirs.
-static void ek_ui_place(ek_ui_t *ui, ek_ui_box_t *b) {
-  const ek_ui_pad_t *pad = &b->desc.padding;
-  f32 cx = b->at[0] + pad->left, cy = b->at[1] + pad->top;
-  f32 cw = EK_MAX(b->size_px[0] - pad->left - pad->right, 0.0f), ch = EK_MAX(b->size_px[1] - pad->top - pad->bottom, 0.0f);
-  u32 along = (u32)b->desc.direction;
-  f32 extent = 0.0f, most = 0.0f;
-  u32 count = 0;
-  for (u32 c = b->first; c; c = ek_ui_at(ui, c)->next) {
-    ek_ui_box_t *k = ek_ui_at(ui, c);
-    if (ek_ui_floating(k)) continue;
-    extent += k->size_px[along];
-    most = EK_MAX(most, k->size_px[1u - along]);
-    count++;
-  }
-  extent += count > 1 ? b->desc.gap * (f32)(count - 1u) : 0.0f;
-  // Scrolling: the offset eases toward its target, kept inside the overflow.
-  f32 ext_x = along == 0 ? extent : most, ext_y = along == 1 ? extent : most;
-  b->content = (ek_vec2_t){ ext_x + pad->left + pad->right, ext_y + pad->top + pad->bottom };
-  f32 over_x = EK_MAX(ext_x - cw, 0.0f), over_y = EK_MAX(ext_y - ch, 0.0f);
-  b->scroll_target.x = b->desc.scroll_x ? EK_CLAMP(b->scroll_target.x, 0.0f, over_x) : 0.0f;
-  b->scroll_target.y = b->desc.scroll_y ? EK_CLAMP(b->scroll_target.y, 0.0f, over_y) : 0.0f;
-  b->scroll.x += (b->scroll_target.x - b->scroll.x) * ui->ease;
-  b->scroll.y += (b->scroll_target.y - b->scroll.y) * ui->ease;
-  if (ek_absf(b->scroll.x - b->scroll_target.x) < 0.25f) b->scroll.x = b->scroll_target.x;
-  if (ek_absf(b->scroll.y - b->scroll_target.y) < 0.25f) b->scroll.y = b->scroll_target.y;
-  // Along: aligned when there is room; across: each child aligned.
-  f32 room = (along == 0 ? cw : ch) - extent;
-  ek_ui_align_t align_along = along == 0 ? b->desc.align_x : b->desc.align_y;
-  ek_ui_align_t align_across = along == 0 ? b->desc.align_y : b->desc.align_x;
-  f32 pos = room > 0.0f ? room * 0.5f * (f32)align_along : 0.0f;
-  f32 across_size = along == 0 ? ch : cw;
-  for (u32 c = b->first; c; c = ek_ui_at(ui, c)->next) {
-    ek_ui_box_t *k = ek_ui_at(ui, c);
-    if (ek_ui_floating(k)) continue;
-    f32 slack = across_size - k->size_px[1u - along];
-    f32 off = slack > 0.0f ? slack * 0.5f * (f32)align_across : 0.0f;
-    if (along == 0) {
-      k->at[0] = cx + pos - b->scroll.x;
-      k->at[1] = cy + off - b->scroll.y;
-    } else {
-      k->at[0] = cx + off - b->scroll.x;
-      k->at[1] = cy + pos - b->scroll.y;
-    }
-    pos += k->size_px[along] + b->desc.gap;
-    if (k->desc.flags & (EK_UI_ANIMATE_X | EK_UI_ANIMATE_Y)) ek_ui_place_animated(ui, k);
-    ek_ui_place(ui, k);
-  }
-}
-
-static ek_rect_t ek_ui_intersect(ek_rect_t a, ek_rect_t b) {
-  f32 x0 = EK_MAX(a.x, b.x), y0 = EK_MAX(a.y, b.y);
-  f32 x1 = EK_MIN(a.x + a.width, b.x + b.width), y1 = EK_MIN(a.y + a.height, b.y + b.height);
-  return (ek_rect_t){ x0, y0, EK_MAX(x1 - x0, 0.0f), EK_MAX(y1 - y0, 0.0f) };
-}
-
-// Whole pixels: edges round, so neighbours share them.
-static ek_rect_t ek_ui_snap(const ek_ui_box_t *b) {
-  f32 x0 = ek_floorf(b->at[0] + 0.5f), y0 = ek_floorf(b->at[1] + 0.5f);
-  f32 x1 = ek_floorf(b->at[0] + b->size_px[0] + 0.5f), y1 = ek_floorf(b->at[1] + b->size_px[1] + 0.5f);
-  return (ek_rect_t){ x0, y0, x1 - x0, y1 - y0 };
-}
-
-// Draw items, hits and navigation stops for b and its flow children,
-// pre-order; floating children wait for their turn (collected by the caller).
-// Inside a clickable box, plain children don't take the mouse from it (a
-// checkbox's square).
-// A pop-in's look for its subtree: faded and grown from 90% about its top left.
-static void ek_ui_fx_enter(ek_ui_t *ui, const ek_ui_box_t *b) {
-  if (!(b->desc.flags & EK_UI_POP_IN)) return;
-  ui->fx_alpha = b->open_t * (1.0f - 0.45f * b->lift_t); // a dragged window: fainter, so what's under shows
-  ui->fx_scale = 1.0f - 0.1f * (1.0f - b->open_t) - 0.02f * b->lift_t;
-  ui->fx_pivot = (ek_vec2_t){ b->rect.x, b->rect.y };
-}
-
-static ek_rect_t ek_ui_fx_rect(const ek_ui_t *ui, ek_rect_t r) {
-  if (ui->fx_scale == 1.0f) return r;
-  f32 k = ui->fx_scale;
-  return (ek_rect_t){ ui->fx_pivot.x + (r.x - ui->fx_pivot.x) * k, ui->fx_pivot.y + (r.y - ui->fx_pivot.y) * k, r.width * k, r.height * k };
-}
-
-static void ek_ui_emit(ek_ui_t *ui, u32 i, ek_rect_t clip, bool in_clickable, ek_ui_key_t group) {
-  ek_ui_box_t *b = ek_ui_at(ui, i);
-  ek_rect_t rect = ek_ui_snap(b);
-  b->rect = rect;
-  f32 fx_alpha = ui->fx_alpha, fx_scale = ui->fx_scale;
-  ek_vec2_t fx_pivot = ui->fx_pivot;
-  ek_ui_fx_enter(ui, b);
-  bool nav_ring = b->key.v && b->key.v == ui->nav.v && ui->nav_visible && !ui->focus.v;
-  if (ui->item_count < EK_UI_MAX_BOXES && i != ui->root) {
-    ui->items[ui->item_count++] = (ek_ui_draw_item_t){
-      .box = b, .kind = b->desc.kind, .rect = rect, .clip = clip, .desc = &b->desc, .text = b->text,
-      .text_style = b->text_style, .wrap = b->wrap, .hot = b->hot, .active = b->active, .focus = b->focus,
-      .nav_focus = nav_ring, .selected = (b->desc.flags & EK_UI_SELECTED) != 0,
-      .disabled = (b->desc.flags & EK_UI_DISABLED) != 0, .theme = &ui->themes[b->theme], .scale = ui->in.scale,
-      .mouse = ui->in.mouse, .alpha = ui->fx_alpha,
-    };
-    if (ui->fx_scale != 1.0f) {
-      ek_ui_draw_item_t *it = &ui->items[ui->item_count - 1u];
-      it->rect = ek_ui_fx_rect(ui, it->rect);
-      it->clip = ek_ui_fx_rect(ui, it->clip);
-    }
-  }
-  if (b->desc.flags & EK_UI_NAV_GROUP) group = b->key;
-  ek_rect_t visible = ek_ui_intersect(rect, clip);
-  bool shown = visible.width > 0.0f && visible.height > 0.0f;
-  u32 flags = b->desc.flags | (b->desc.scroll_x ? EK_UI_HIT_SCROLL_X : 0u) | (b->desc.scroll_y ? EK_UI_HIT_SCROLL_Y : 0u);
-  if (flags & EK_UI_NO_HIT) flags &= ~(u32)(EK_UI_CLICKABLE | EK_UI_OPAQUE | EK_UI_TEXT_INPUT | EK_UI_NAV);
-  if (b->desc.flags & EK_UI_DISABLED) flags &= ~(u32)(EK_UI_CLICKABLE | EK_UI_TEXT_INPUT | EK_UI_NAV);
-  u32 next = ui->hit_cur ^ 1u;
-  if (b->key.v && (flags & (EK_UI_CLICKABLE | EK_UI_OPAQUE | EK_UI_TEXT_INPUT | EK_UI_HIT_SCROLL_X | EK_UI_HIT_SCROLL_Y)) && shown) {
-    if (ui->hit_count[next] < EK_UI_MAX_BOXES) {
-      ui->hits[next][ui->hit_count[next]++] = (ek_ui_hit_t){ b->key, visible, flags, b->desc.cursor };
-    }
-  } else if (!b->key.v && !in_clickable && (flags & EK_UI_OPAQUE) && shown) {
-    // Unkeyed panels still take the mouse from the game.
-    if (ui->hit_count[next] < EK_UI_MAX_BOXES) ui->hits[next][ui->hit_count[next]++] = (ek_ui_hit_t){ b->key, visible, EK_UI_OPAQUE, 0 };
-  }
-  if (b->key.v && (flags & EK_UI_NAV) && shown && ui->nav_count[next] < EK_UI_MAX_BOXES) {
-    ui->navs[next][ui->nav_count[next]++] = (ek_ui_nav_t){ b->key, visible, group, flags };
-  }
-  ek_rect_t inner = b->desc.clip ? ek_ui_intersect(clip, rect) : clip;
-  bool clickable = in_clickable || (b->key.v && (b->desc.flags & EK_UI_CLICKABLE));
-  for (u32 c = b->first; c; c = ek_ui_at(ui, c)->next) {
-    if (!ek_ui_floating(ek_ui_at(ui, c))) ek_ui_emit(ui, c, inner, clickable, group);
-  }
-  ui->fx_alpha = fx_alpha;
-  ui->fx_scale = fx_scale;
-  ui->fx_pivot = fx_pivot;
-}
-
-// After layout: the navigation focus scrolls into view in every scrolling box around it.
-static void ek_ui_nav_scroll(ek_ui_t *ui) {
-  if (!ui->nav_moved || !ui->nav.v) return;
-  u32 i = ek_ui_find(ui, ui->nav);
-  if (!i || ui->boxes[i].last_frame != ui->frame_index) return;
-  ek_rect_t r = ui->boxes[i].rect;
-  f32 margin = 8.0f * ui->in.scale;
-  for (u32 p = ui->boxes[i].parent; p; p = ui->boxes[p].parent) {
-    ek_ui_box_t *s = &ui->boxes[p];
-    if (!(s->desc.scroll_x || s->desc.scroll_y)) continue;
-    ek_rect_t v = s->rect;
-    if (s->desc.scroll_y) {
-      if (r.y < v.y + margin) s->scroll_target.y -= v.y + margin - r.y;
-      else if (r.y + r.height > v.y + v.height - margin) s->scroll_target.y += r.y + r.height - (v.y + v.height - margin);
-    }
-    if (s->desc.scroll_x) {
-      if (r.x < v.x + margin) s->scroll_target.x -= v.x + margin - r.x;
-      else if (r.x + r.width > v.x + v.width - margin) s->scroll_target.x += r.x + r.width - (v.x + v.width - margin);
-    }
-  }
-}
-
-static void ek_ui_dock_frame_end(ek_ui_t *ui); // ek_ui_window.c
-static void ek_ui_tabs_frame_end(ek_ui_t *ui);  // ek_ui_window.c
-
-static void ek_ui_keyboard_build(ek_ui_t *ui); // ek_ui_keyboard.c
-
-// A one-line text cut to fit width pixels: the longest start of it (whole
-// characters, trailing spaces dropped) that fits with "…" after it, found by
-// a binary search measured through the host. Nothing fits: no text.
-static void ek_ui_ellipsize(ek_ui_t *ui, ek_ui_box_t *b, f32 width) {
-  if (b->text_line.x <= width + 0.5f) return;
-  const c8 *t = b->text.data;
-  c8 buf[512];
-  u32 len = EK_MIN(b->text.len, (u32)sizeof(buf) - 4u);
-  u32 lo = 0, hi = len + 1u; // a start of lo bytes fits (0 always counts); hi doesn't
-  ek_vec2_t lo_size = { 0, b->text_line.y };
-  u32 lo_n = 0;
-  while (hi - lo > 1u) {
-    u32 mid = (lo + hi) / 2u;
-    while (mid > lo && mid < len && ((u8)t[mid] & 0xC0u) == 0x80u) mid--;
-    if (mid == lo) {
-      mid = (lo + hi) / 2u + 1u;
-      while (mid < hi && mid < len && ((u8)t[mid] & 0xC0u) == 0x80u) mid++;
-      if (mid >= hi) break;
-    }
-    u32 n = mid;
-    while (n > 0 && t[n - 1u] == ' ') n--;
-    EK_MEM_COPY(buf, t, n);
-    EK_MEM_COPY(buf + n, "\xE2\x80\xA6", 3);
-    ek_vec2_t sz = ek_ui_measure(ui, (sp_str_t){ buf, n + 3u }, b->text_style.font, b->text_style.size, 0.0f);
-    if (sz.x <= width + 0.5f) {
-      lo = mid;
-      lo_n = n;
-      lo_size = sz;
-    } else {
-      hi = mid;
-    }
-  }
-  if (!lo) {
-    b->text = (sp_str_t){0};
-    b->text_line = (ek_vec2_t){ 0, b->text_line.y };
-    return;
-  }
-  EK_MEM_COPY(buf, t, lo_n);
-  EK_MEM_COPY(buf + lo_n, "\xE2\x80\xA6", 3);
-  ek_ui_box_set_text(ui, b, (sp_str_t){ buf, lo_n + 3u });
-  b->text_line = lo_size;
-}
-
-void ek_ui_frame_end(ek_ui_t *ui) {
-  EK_ASSERT(ui->depth == 1 && "ek_ui_box_begin without an end");
-  ui->depth = 1;
-  ek_ui_toasts_build(ui);
-  ek_ui_keyboard_build(ui);
-  ek_ui_box_t *root = ek_ui_at(ui, ui->root);
-  // Label columns: each same_width group's widest text (padding included).
-  ui->same_count = 0;
-  for (u32 n = 0; n < ui->built_count; n++) {
-    ek_ui_box_t *b = ek_ui_at(ui, ui->built[n]);
-    if (!b->is_text || !b->desc.same_width) continue;
-    b->text_line = ek_ui_measure_box(ui, b, 0.0f);
-    f32 w = b->text_line.x + ek_ui_pad_along(&b->desc.padding, 0);
-    u32 g = 0;
-    while (g < ui->same_count && ui->same_id[g] != b->desc.same_width) g++;
-    if (g == ui->same_count) {
-      if (g == EK_UI_SAME_GROUPS) continue;
-      ui->same_id[ui->same_count] = b->desc.same_width;
-      ui->same_w[ui->same_count++] = 0.0f;
-    }
-    ui->same_w[g] = EK_MAX(ui->same_w[g], w);
-  }
-  // x: fit, the flow, then floating boxes in build order (parents first).
-  ek_ui_fit(ui, 0);
-  root->size_px[0] = ui->in.size.x;
-  ek_ui_distribute(ui, root, 0);
-  for (u32 n = 0; n < ui->built_count; n++) {
-    ek_ui_box_t *b = ek_ui_at(ui, ui->built[n]);
-    if (ek_ui_floating(b)) ek_ui_float_size(ui, b, 0);
-  }
-  // Text wraps at its final width (or is cut with "…"); then y.
-  for (u32 n = 0; n < ui->built_count; n++) {
-    ek_ui_box_t *b = ek_ui_at(ui, ui->built[n]);
-    if (!b->is_text) continue;
-    f32 w = EK_MAX(b->size_px[0] - ek_ui_pad_along(&b->desc.padding, 0), 1.0f);
-    if (b->desc.flags & EK_UI_ELLIPSIS) ek_ui_ellipsize(ui, b, b->size_px[0] - ek_ui_pad_along(&b->desc.padding, 0));
-    bool wrap = !(b->desc.flags & (EK_UI_NO_WRAP | EK_UI_ELLIPSIS)) && w + 0.5f < b->pref[0] - ek_ui_pad_along(&b->desc.padding, 0);
-    b->wrap = wrap ? w : 0.0f;
-    b->text_h = wrap ? ek_ui_measure_box(ui, b, b->wrap).y : b->text_line.y;
-  }
-  ek_ui_fit(ui, 1);
-  root->size_px[1] = ui->in.size.y;
-  ek_ui_distribute(ui, root, 1);
-  for (u32 n = 0; n < ui->built_count; n++) {
-    ek_ui_box_t *b = ek_ui_at(ui, ui->built[n]);
-    if (ek_ui_floating(b)) ek_ui_float_size(ui, b, 1);
-  }
-  // Positions: the flow, then each floating box against its target.
-  root->at[0] = root->at[1] = 0.0f;
-  ek_ui_place(ui, root);
-  for (u32 n = 0; n < ui->built_count; n++) {
-    ek_ui_box_t *b = ek_ui_at(ui, ui->built[n]);
-    if (!ek_ui_floating(b)) continue;
-    ek_ui_box_t *t = b->desc.floating.kind == EK_UI_FLOAT_SCREEN ? root : ek_ui_at(ui, b->parent);
-    ek_vec2_t to = ek_ui_point(b->desc.floating.to, t->at[0], t->at[1], t->size_px[0], t->size_px[1]);
-    ek_vec2_t self = ek_ui_point(b->desc.floating.self, 0.0f, 0.0f, b->size_px[0], b->size_px[1]);
-    b->at[0] = to.x - self.x + b->desc.floating.offset.x;
-    b->at[1] = to.y - self.y + b->desc.floating.offset.y;
-    ek_ui_place(ui, b);
-  }
-  // Draw order: the flow, then floating boxes by z (ties: build order), each with its flow subtree.
-  u32 next = ui->hit_cur ^ 1u;
-  ui->hit_count[next] = 0;
-  ui->nav_count[next] = 0;
-  ek_rect_t screen = { 0.0f, 0.0f, ui->in.size.x, ui->in.size.y };
-  ui->fx_alpha = ui->fx_scale = 1.0f;
-  ek_ui_emit(ui, ui->root, screen, false, (ek_ui_key_t){0});
-  ek_temp_t scratch = ek_scratch_begin(ui->frame);
-  u32 *floats = EK_PUSH_ARRAY(scratch.arena, u32, ui->built_count + 1u);
-  u32 nf = 0;
-  // A floating box's z adds to its floating ancestors' (a window's knobs stay
-  // on its window when it is raised); built after them, it draws after them on ties.
-  for (u32 n = 0; n < ui->built_count; n++) {
-    ek_ui_box_t *b = ek_ui_at(ui, ui->built[n]);
-    if (!ek_ui_floating(b)) continue;
-    s32 base = 0;
-    for (u32 p = b->parent; p; p = ek_ui_at(ui, p)->parent) {
-      if (ek_ui_floating(ek_ui_at(ui, p))) {
-        base = ek_ui_at(ui, p)->z;
-        break;
-      }
-    }
-    b->z = base + b->desc.floating.z;
-    floats[nf++] = ui->built[n];
-  }
-  for (u32 a = 1; a < nf; a++) { // insertion sort by z: stable, and few floating boxes
-    u32 v = floats[a];
-    s32 z = ek_ui_at(ui, v)->z;
-    u32 j = a;
-    while (j > 0 && ek_ui_at(ui, floats[j - 1u])->z > z) {
-      floats[j] = floats[j - 1u];
-      j--;
-    }
-    floats[j] = v;
-  }
-  for (u32 a = 0; a < nf; a++) {
-    // Clipped like their parent when it clips (a knob in a scrolling list), else by the screen.
-    ek_ui_box_t *b = ek_ui_at(ui, floats[a]);
-    ek_rect_t clip = screen;
-    bool in_clickable = false; // a slider's knob belongs to its track
-    ek_ui_key_t group = {0};
-    bool past_float = false;
-    for (u32 p = b->parent; p; p = ek_ui_at(ui, p)->parent) {
-      ek_ui_box_t *q = ek_ui_at(ui, p);
-      if (!past_float && q->key.v && (q->desc.flags & EK_UI_CLICKABLE)) in_clickable = true;
-      if (!group.v && (q->desc.flags & EK_UI_NAV_GROUP)) group = q->key;
-      if (ek_ui_floating(q)) past_float = true;
-    }
-    if (b->desc.floating.kind == EK_UI_FLOAT_PARENT) {
-      for (u32 p = b->parent; p; p = ek_ui_at(ui, p)->parent) {
-        ek_ui_box_t *q = ek_ui_at(ui, p);
-        if (q->desc.clip) clip = ek_ui_intersect(clip, q->rect);
-        if (ek_ui_floating(q)) break;
-      }
-    }
-    // Inside a pop-in (a slider's knob in a popup): its look too.
-    ui->fx_alpha = ui->fx_scale = 1.0f;
-    for (u32 p = b->parent; p; p = ek_ui_at(ui, p)->parent) {
-      if (ek_ui_at(ui, p)->desc.flags & EK_UI_POP_IN) {
-        ek_ui_fx_enter(ui, ek_ui_at(ui, p));
-        break;
-      }
-    }
-    ek_ui_emit(ui, floats[a], clip, in_clickable, group);
-  }
-  ek_temp_end(scratch);
-  ui->hit_cur = next;
-  ek_ui_nav_scroll(ui);
-  ek_ui_dock_frame_end(ui);
-  ek_ui_tabs_frame_end(ui);
-  // Popups keep their rects (presses outside them close them), and those not
-  // built this frame close (unless opened this frame, after their begin).
-  for (u32 i = 0; i < ui->popup_count; i++) {
-    u32 b = ek_ui_find(ui, ui->popups[i].key);
-    if (b && ui->boxes[b].last_frame == ui->frame_index) ui->popups[i].rect = ui->boxes[b].rect;
-  }
-  for (u32 i = 0; i < ui->popup_count; i++) {
-    ek_ui_popup_state_t *p = &ui->popups[i];
-    if (p->built != ui->frame_index && p->opened != ui->frame_index) {
-      ek_ui_popup_close_from(ui, i);
-      break;
-    }
-  }
-  // The held box lets go on release, or when it is gone; focus goes with its box.
-  if (ui->in.mouse_released[0] || (ui->active.v && !ek_ui_find(ui, ui->active))) ui->active = (ek_ui_key_t){0};
-  if (ui->in.mouse_released[0] || !ui->in.mouse_down[0]) {
-    ui->drag_window = (ek_ui_key_t){0};
-    ui->drag_docked = false;
-  }
-  if (ui->focus.v) {
-    u32 f = ek_ui_find(ui, ui->focus);
-    if (!f || ui->boxes[f].last_frame != ui->frame_index) ui->focus = (ek_ui_key_t){0};
-  }
-}
+// Layout and the draw list are ek_ui_layout.c.
 
 u32 ek_ui_draw_items(ek_ui_t *ui, const ek_ui_draw_item_t **items) {
   *items = ui->items;

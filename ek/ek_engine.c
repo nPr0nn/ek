@@ -112,6 +112,7 @@
 // drive them without a window. ek_ui_engine.c, below, connects them to ek.h.
 #include "ek.h"
 #include "ui/ek_ui_core.c"
+#include "ui/ek_ui_layout.c"
 #include "ui/ek_ui_widgets.c"
 #include "ui/ek_ui_text.c"
 #include "ui/ek_ui_popup.c"

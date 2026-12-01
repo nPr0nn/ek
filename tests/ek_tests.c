@@ -2742,6 +2742,69 @@ static bool ui_rect_is(ek_rect_t r, f32 x, f32 y, f32 w, f32 h) {
   return r.x == x && r.y == y && r.width == w && r.height == h;
 }
 
+// Boxes between frames: kept while they are built, gone after a frame without, and a full pool draws what fits.
+static void test_ui_pool(u32 *failures) {
+  ek_arena_t *arena = ek_arena_create(EK_MB(256));
+  ek_lane_group_t *one = ek_lane_group_create(arena, 1);
+  ek_lane_enter(ek_lane_group_ctx(one, 0));
+  ek_ui_t *ui = ek_ui_create(arena, &(ek_ui_host_t){ .measure = ui_measure });
+  ek_ui_input_t in = ui_input(0, 0);
+  for (u32 f = 0; f < 12; f++) {
+    ek_ui_frame_begin(ui, &in);
+    bool there = f != 6 && f != 7;
+    if (there) {
+      ek_ui_box_t *kept = ek_ui_box_begin(ui, sp_str_lit("kept"), &(ek_ui_box_desc_t){ .width = EK_UI_FIXED(50), .height = EK_UI_FIXED(10) });
+      for (u32 i = 0; i < f % 3u; i++) { // unkeyed boxes come and go around it
+        ek_ui_box_begin(ui, (sp_str_t){0}, &(ek_ui_box_desc_t){ .width = EK_UI_FIXED(5), .height = EK_UI_FIXED(5) });
+        ek_ui_box_end(ui);
+      }
+      ek_ui_box_end(ui);
+      CHECK(ek_ui_box_state(kept).frames == (f < 6 ? f + 1u : f - 7u));
+      ek_ui_text_box(ui, (sp_str_t){0}, sp_str_lit("text"), NULL, NULL);
+    }
+    ek_ui_frame_end(ui);
+    const ek_ui_draw_item_t *items;
+    u32 n = ek_ui_draw_items(ui, &items);
+    CHECK(n == (there ? 2u + f % 3u : 0u));
+    if (there) CHECK(ui_rect_is(items[0].rect, 0, 0, 50, 10) && ui_rect_is(items[n - 1u].rect, 0, 10, 32, 16));
+  }
+  // More than the pool holds, floating ones among them, twice; then a small frame again.
+  for (u32 f = 0; f < 3; f++) {
+    u32 count = f < 2 ? EK_UI_MAX_BOXES + 500u : 3u;
+    ek_ui_frame_begin(ui, &in);
+    EK_UI_BOX(ui, "col", .direction = EK_UI_COLUMN) {
+      for (u32 i = 0; i < count; i++) {
+        bool floats = i % 100u == 99u;
+        ek_ui_box_begin(ui, (sp_str_t){0}, &(ek_ui_box_desc_t){ .width = EK_UI_FIXED(4), .height = EK_UI_FIXED(1),
+          .floating = { .kind = floats ? EK_UI_FLOAT_PARENT : EK_UI_FLOAT_NONE } });
+        ek_ui_text_box(ui, (sp_str_t){0}, sp_str_lit("x"), NULL, NULL);
+        ek_ui_box_end(ui);
+      }
+    }
+    ek_ui_frame_end(ui);
+    const ek_ui_draw_item_t *items;
+    u32 n = ek_ui_draw_items(ui, &items);
+    // All but the root (and, the first time, "kept": it leaves the pool when the next frame begins).
+    CHECK(n == (f == 0 ? EK_UI_MAX_BOXES - 2u : f == 1 ? EK_UI_MAX_BOXES - 1u : 7u));
+  }
+  // A whole line, then cut with "…" in a narrow box, under a parent the box floats against.
+  ek_ui_frame_begin(ui, &in);
+  ek_ui_box_t *panel = ek_ui_box_begin(ui, sp_str_lit("panel"), &(ek_ui_box_desc_t){ .width = EK_UI_FIXED(200), .height = EK_UI_FIXED(100) });
+  ek_ui_box_t *cut = ek_ui_text_box(ui, sp_str_lit("cut"), sp_str_lit("abcdefghij"), NULL, &(ek_ui_box_desc_t){ .width = EK_UI_FIXED(48), .flags = EK_UI_ELLIPSIS });
+  ek_ui_box_t *over = ek_ui_box_begin(ui, sp_str_lit("over"), &(ek_ui_box_desc_t){ .width = EK_UI_PERCENT(0.5f), .height = EK_UI_PERCENT(0.1f),
+    .floating = { .kind = EK_UI_FLOAT_PARENT, .self = EK_UI_RIGHT_BOTTOM, .to = EK_UI_RIGHT_BOTTOM, .offset = { -5, -5 } } });
+  ek_ui_box_end(ui);
+  ek_ui_box_end(ui);
+  ek_ui_frame_end(ui);
+  CHECK(ui_rect_is(ui_rect_of(ui, panel), 0, 0, 200, 100));
+  CHECK(ui_rect_is(ui_rect_of(ui, over), 95, 85, 100, 10));
+  const ek_ui_draw_item_t *items;
+  u32 n = ek_ui_draw_items(ui, &items);
+  for (u32 i = 0; i < n; i++) {
+    if (items[i].box == cut) CHECK(items[i].text.len < 10u && sp_str_ends_with(items[i].text, sp_str_lit("\xE2\x80\xA6")));
+  }
+}
+
 static void test_ui(u32 *failures) {
   // Our exp2 (the UI's easing uses it): known values (no pow here, it is a JS import on wasm), x and -x
   // multiply to 1, and it only grows.
@@ -3928,6 +3991,7 @@ int main(void) {
   test_shapes_svg(&failures);
   test_color_font(&failures);
   test_ui(&failures);
+  test_ui_pool(&failures);
   test_ui_nav(&failures);
   test_ui_apps(&failures);
   test_anim(&failures);

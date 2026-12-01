@@ -21,6 +21,7 @@
 #define EK_MEM_COPY(dst, src, n) __builtin_memcpy((dst), (src), (__SIZE_TYPE__)(n))
 #define EK_MEM_SET(dst, byte, n) __builtin_memset((dst), (byte), (__SIZE_TYPE__)(n))
 #define EK_MEM_ZERO(dst, n)      __builtin_memset((dst), 0, (__SIZE_TYPE__)(n))
+#define EK_PREFETCH(p)           __builtin_prefetch(p) // read soon: any address is fine
 #define EK_MEM_MOVE(dst, src, n) __builtin_memmove((dst), (src), (__SIZE_TYPE__)(n)) // overlapping
 #define EK_MEM_EQ(a, b, n)       (__builtin_memcmp((a), (b), (__SIZE_TYPE__)(n)) == 0)
 
