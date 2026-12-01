@@ -17,6 +17,7 @@
 #include "input/ek_input.h"
 #include "audio/ek_audio.h"
 #include "audio/ek_dsp.h"
+#include "image/ek_image.h"
 #include "render/ek_mesh.h"
 #include "vector/ek_vector.h"
 #include "math/ek_math_typeset.h"
@@ -589,6 +590,11 @@ typedef struct {
   ek_filter_t filter;
   ek_wrap_t wrap;     // EK_WRAP_REPEAT for textures that tile across a surface
 } ek_texture_config_t;
+
+// Pictures on the CPU (image/ek_image.h: make, edit, draw on, save), and into textures. The image is packaged data's,
+// in arena; empty (and a log) when it can't be read.
+ek_image_t   ek_image_load(ek_t *e, ek_arena_t *arena, const char *path);
+ek_texture_t ek_texture_from_image(ek_t *e, ek_image_t image, const ek_texture_config_t *config); // config may be NULL
 
 ek_texture_t ek_texture_load(ek_t *e, const char *path);
 ek_texture_t ek_texture_load_pro(ek_t *e, const char *path, const ek_texture_config_t *config);

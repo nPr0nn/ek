@@ -333,29 +333,16 @@ ek_ui_signal_t ek_ui_dropdown(ek_ui_t *ui, sp_str_t label, const char *const *it
 // gradients, then RGBA drags (for keys and pads) and a hex field.
 
 static void ek_ui_rgb_to_hsv(ek_color_t c, f32 *h, f32 *s, f32 *v) {
-  f32 r = (f32)c.r / 255.0f, g = (f32)c.g / 255.0f, b = (f32)c.b / 255.0f;
-  f32 mx = EK_MAX(r, EK_MAX(g, b)), mn = EK_MIN(r, EK_MIN(g, b)), d = mx - mn;
-  *v = mx;
-  *s = mx > 0.0f ? d / mx : 0.0f;
-  if (d <= 0.0f) return; // grey: the hue stays what it was
-  f32 hh = mx == r ? (g - b) / d : mx == g ? 2.0f + (b - r) / d : 4.0f + (r - g) / d;
-  hh /= 6.0f;
-  *h = hh < 0.0f ? hh + 1.0f : hh;
+  ek_vec3_t hsv = ek_color_to_hsv(c);
+  if (hsv.y > 0.0f) *h = hsv.x / 360.0f; // grey: the hue stays what it was
+  *s = hsv.y;
+  *v = hsv.z;
 }
 
 static ek_color_t ek_ui_hsv_to_rgb(f32 h, f32 s, f32 v, u8 a) {
-  f32 hh = (h - ek_floorf(h)) * 6.0f;
-  f32 f = hh - ek_floorf(hh), p = v * (1.0f - s), q = v * (1.0f - s * f), t = v * (1.0f - s * (1.0f - f));
-  f32 r, g, b;
-  switch ((u32)hh % 6u) {
-    case 0: r = v, g = t, b = p; break;
-    case 1: r = q, g = v, b = p; break;
-    case 2: r = p, g = v, b = t; break;
-    case 3: r = p, g = q, b = v; break;
-    case 4: r = t, g = p, b = v; break;
-    default: r = v, g = p, b = q; break;
-  }
-  return (ek_color_t){ (u8)(r * 255.0f + 0.5f), (u8)(g * 255.0f + 0.5f), (u8)(b * 255.0f + 0.5f), a };
+  ek_color_t c = ek_color_hsv(h * 360.0f, s, v, 1.0f);
+  c.a = a;
+  return c;
 }
 
 ek_ui_signal_t ek_ui_color(ek_ui_t *ui, sp_str_t label, ek_color_t *color) {

@@ -77,6 +77,8 @@ u64 ek_lane_take(u64 *counter);
 // code on lane 0). One assist at a time per group; fn must not sync.
 typedef void ek_lane_task_fn_t(void *ctx, u64 index);
 void ek_lane_assist(ek_lane_task_fn_t *fn, void *ctx, u64 count);
+// True on lane 0 outside an assist's items: where one may be posted (in narrow code).
+bool ek_lane_can_assist(void);
 
 // Lane 0, when work for every lane is coming up: wakes the lanes that sleep at
 // a barrier and keeps them from sleeping until about when the first assist

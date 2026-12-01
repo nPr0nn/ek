@@ -257,6 +257,10 @@ u64 ek_lane_order(void) {
   return ek_lane_current()->order;
 }
 
+bool ek_lane_can_assist(void) {
+  return ek_lane_self && ek_lane_self->idx == 0 && ek_lane_self->group->count > 1 && !(ek_lane_self->order >> 32 & 1u);
+}
+
 void ek_lane_assist(ek_lane_task_fn_t *fn, void *ctx, u64 count) {
   ek_lane_ctx_t *self = ek_lane_current();
   ek_lane_group_t *g = self->group;

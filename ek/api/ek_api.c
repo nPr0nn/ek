@@ -1144,6 +1144,25 @@ ek_texture_t ek_texture_load_pro(ek_t *e, const char *path, const ek_texture_con
   return t;
 }
 
+ek_image_t ek_image_load(ek_t *e, ek_arena_t *arena, const char *path) {
+  ek_temp_t t = ek_scratch_begin(arena);
+  ek_image_t image = {0};
+  sp_mem_slice_t file;
+  sp_str_t name = sp_cstr_as_str(path ? path : "");
+  ek_err_t err = ek_platform_read_data(e->platform, t.arena, name, &file);
+  if (err == EK_OK) {
+    err = ek_image_decode(arena, t.arena, file, &image);
+  }
+  if (err != EK_OK) EK_LOG(EK_LOG_ERROR, "image", "{}: {}", sp_fmt_str(name), sp_fmt_cstr(ek_err_name(err)));
+  ek_temp_end(t);
+  return image;
+}
+
+ek_texture_t ek_texture_from_image(ek_t *e, ek_image_t image, const ek_texture_config_t *config) {
+  if (!ek_image_valid(image)) return (ek_texture_t){0};
+  return ek_texture_create_pro(e, image.width, image.height, image.rgba, config ? config : &(ek_texture_config_t){0});
+}
+
 bool ek_texture_update(ek_t *e, ek_texture_t texture, const void *rgba) {
   EK_ASSERT(ek_lane_idx() == 0 && !e->drawing);
   return e->render && ek_render_texture_update(e->render, ek_tex(texture), rgba);

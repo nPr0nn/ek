@@ -259,8 +259,8 @@ static void ek_automation_write_shot(ek_automation_t *a, ek_platform_t *p, ek_gp
     return;
   }
   a->shot_pending = false;
-  sp_mem_slice_t png = ek_image_encode_png(pixels.arena, work.arena,
-                                           (ek_image_t){ .rgba = image.rgba, .width = image.width, .height = image.height });
+  sp_mem_slice_t png = ek_image_encode(pixels.arena, work.arena,
+                                           (ek_image_t){ .rgba = image.rgba, .width = image.width, .height = image.height }, NULL);
   sp_str_t path = ek_automation_shot_path(a);
   ek_file_t file;
   ek_err_t err = png.len ? ek_platform_file_create(p, &file, path) : EK_ERR_INVALID_DATA;

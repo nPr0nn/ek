@@ -16,6 +16,8 @@
 #include "base/ek_handle.h"
 #include "base/ek_log.h"
 #include "base/ek_math.h"
+#include "base/ek_color.h"
+#include "base/ek_noise.h"
 #include "base/ek_lane.h"
 #include "base/ek_hash.h"
 #include "base/ek_base64.h"
@@ -39,6 +41,8 @@
 #include "base/ek_deflate.c"
 #include "base/ek_sort.c"
 #include "base/ek_path.c"
+#include "base/ek_color.c"
+#include "base/ek_noise.c"
 
 // L0 platform backend
 #include "platform/ek_platform_common.c"
@@ -59,10 +63,13 @@
 #endif
 
 // L2 services with no OS calls, so they build with the base layer for tests:
-// input, images (the stb adapter), text (fonts, shaping, layout), vector
+// input, images, text (fonts, shaping, layout), vector
 // shapes and SVG, and audio (the mixer and decoders).
-#include "asset/ek_image.h"
-#include "asset/ek_image.c"
+#include "image/ek_image.h"
+#include "image/ek_image_codec.c"
+#include "image/ek_image.c"
+#include "image/ek_image_resize.c"
+#include "image/ek_image_draw.c"
 #include "text/ek_text.h"
 #include "text/ek_truetype.c"
 #include "text/ek_kb.c"

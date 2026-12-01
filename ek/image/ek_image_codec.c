@@ -1,5 +1,5 @@
-// The stb_image / stb_image_write adapter (ek_image.h): the only file that
-// includes them.
+// Image files (ek_image.h): the stb_image / stb_image_write adapter, the only
+// file that includes them, and our Radiance reader.
 //
 // stb allocates through malloc-style macros with no context argument, so the
 // arena they use is reached through ek_image_arena, a _Thread_local set only
@@ -174,18 +174,39 @@ bad:
   return ek_image_hdr_fail("scanline data cut short or corrupt");
 }
 
-sp_mem_slice_t ek_image_encode_png(ek_arena_t *arena, ek_arena_t *scratch, ek_image_t image) {
+// What stb's writers call with each piece: appended to the scratch, which nothing else pushes to meanwhile but stb
+// itself, so pieces are gathered in chunks.
+typedef struct {
+  u8 *data;
+  u64 len, cap;
+} ek_image_out_t;
+
+static void ek_image_write(void *context, void *data, int size) {
+  ek_image_out_t *o = context;
+  if (size <= 0) return;
+  if (o->len + (u64)size > o->cap) {
+    o->cap = EK_MAX(o->cap * 2u, o->len + (u64)size);
+    u8 *grown = ek_arena_push_no_zero(ek_image_arena, o->cap, 16);
+    EK_MEM_COPY(grown, o->data, o->len);
+    o->data = grown;
+  }
+  EK_MEM_COPY(o->data + o->len, data, (u64)size);
+  o->len += (u64)size;
+}
+
+sp_mem_slice_t ek_image_encode(ek_arena_t *arena, ek_arena_t *scratch, ek_image_t image, const ek_image_encode_t *how) {
   EK_ASSERT(arena != scratch);
-  if (!image.width || !image.height || image.width > 0x7FFFu * 2u || image.height > 0x7FFFu * 2u) return (sp_mem_slice_t){0};
+  if (!ek_image_valid(image) || image.width > 0xFFFFu || image.height > 0xFFFFu) return (sp_mem_slice_t){0};
+  ek_image_format_t format = how ? how->format : EK_IMAGE_PNG;
   u64 count = (u64)image.width * image.height;
   bool opaque = true;
   for (u64 i = 0; i < count && opaque; i++) opaque = image.rgba[i * 4u + 3u] == 255;
 
   ek_temp_t temp = ek_temp_begin(scratch);
   const u8 *pixels = image.rgba;
-  int channels = 4;
-  if (opaque) { // a quarter smaller, and the usual case for screenshots
-    u8 *rgb = ek_arena_push(scratch, count * 3u, 16);
+  int channels = 4, w = (int)image.width, h = (int)image.height;
+  if (opaque || format != EK_IMAGE_PNG) { // a quarter smaller, and the usual case for screenshots
+    u8 *rgb = ek_arena_push_no_zero(scratch, count * 3u, 16);
     for (u64 i = 0; i < count; i++) {
       rgb[i * 3u + 0] = image.rgba[i * 4u + 0];
       rgb[i * 3u + 1] = image.rgba[i * 4u + 1];
@@ -195,15 +216,25 @@ sp_mem_slice_t ek_image_encode_png(ek_arena_t *arena, ek_arena_t *scratch, ek_im
     channels = 3;
   }
   ek_image_arena = scratch;
-  int len = 0;
-  u8 *png = stbi_write_png_to_mem(pixels, (ptrdiff_t)image.width * channels, (int)image.width, (int)image.height,
-                                  channels, &len);
+  ek_image_out_t file = {0};
+  switch (format) {
+    case EK_IMAGE_JPEG: stbi_write_jpg_to_func(ek_image_write, &file, w, h, 3, pixels, how->quality ? (int)EK_MIN(how->quality, 100u) : 90); break;
+    case EK_IMAGE_BMP: stbi_write_bmp_to_func(ek_image_write, &file, w, h, 3, pixels); break;
+    case EK_IMAGE_PNG:
+    case EK_IMAGE_FORMATS:
+    default: {
+      int len = 0;
+      file.data = stbi_write_png_to_mem(pixels, (ptrdiff_t)w * channels, w, h, channels, &len);
+      file.len = file.data && len > 0 ? (u64)len : 0u;
+      break;
+    }
+  }
   ek_image_arena = NULL;
   sp_mem_slice_t out = {0};
-  if (png && len > 0) {
-    out.data = ek_arena_push(arena, (u64)len, 16);
-    out.len = (u64)len;
-    EK_MEM_COPY(out.data, png, (u64)len);
+  if (file.len) {
+    out.data = ek_arena_push_no_zero(arena, file.len, 16);
+    out.len = file.len;
+    EK_MEM_COPY(out.data, file.data, file.len);
   }
   ek_temp_end(temp);
   return out;

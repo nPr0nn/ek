@@ -3,7 +3,7 @@
 // pl_mpeg allocates through malloc-style macros with no context argument, so
 // the decoder's arena is reached through ek_plm_arena, a _Thread_local set only
 // for the length of one pl_mpeg call (the same documented exception as
-// ek_image.c). All allocations live in the decoder's own arena and are freed
+// ek_image_codec.c). All allocations live in the decoder's own arena and are freed
 // together on ek_mpeg1_destroy. Pure L2 service: no stdio, no OS calls. Unity fragment.
 
 static _Thread_local ek_arena_t *ek_plm_arena;

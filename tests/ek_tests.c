@@ -255,7 +255,7 @@ static void test_hash_image(u32 *failures) {
     }
   }
   ek_image_t image = { .rgba = px, .width = w, .height = h };
-  sp_mem_slice_t png = ek_image_encode_png(a, scratch, image);
+  sp_mem_slice_t png = ek_image_encode(a, scratch, image, NULL);
   ek_image_t back;
   ek_err_t err = ek_image_decode(a, scratch, png, &back);
   if (err == EK_ERR_UNSUPPORTED) { // the web build has no images yet
@@ -268,10 +268,10 @@ static void test_hash_image(u32 *failures) {
   CHECK(png.len < (u64)w * h * 3); // it compresses
   CHECK(err == EK_OK && back.width == w && back.height == h && sp_mem_is_equal(back.rgba, px, (u64)w * h * 4));
   px[3] = 128;
-  png = ek_image_encode_png(a, scratch, image);
+  png = ek_image_encode(a, scratch, image, NULL);
   CHECK(png.len > 25 && png.data[25] == 6);
   CHECK(ek_image_decode(a, scratch, png, &back) == EK_OK && sp_mem_is_equal(back.rgba, px, (u64)w * h * 4));
-  CHECK(ek_image_encode_png(a, scratch, (ek_image_t){ .rgba = px, .width = 0, .height = h }).len == 0);
+  CHECK(ek_image_encode(a, scratch, (ek_image_t){ .rgba = px, .width = 0, .height = h }, NULL).len == 0);
   // Not an image: an error, not a crash.
   CHECK(ek_image_decode(a, scratch, (sp_mem_slice_t){ .data = (u8 *)"hello", .len = 5 }, &back) == EK_ERR_INVALID_DATA);
   ek_arena_destroy(scratch);
@@ -4541,6 +4541,235 @@ static void test_math_and_morph(u32 *failures) {
   ek_arena_destroy(arena);
 }
 
+// A picture with something everywhere: a gradient, noise, soft alpha, a hole.
+static ek_image_t image_test_picture(ek_arena_t *arena, u32 w, u32 h) {
+  ek_image_t i = ek_image_noise(arena, w, h, &(ek_noise_pattern_t){ .octaves = 4, .seed = 3 }, 20, EK_COLOR(20, 60, 200, 255), EK_COLOR(255, 220, 90, 255));
+  for (u32 y = 0; y < h; y++) for (u32 x = 0; x < w; x++) i.rgba[(y * w + x) * 4u + 3u] = (u8)(x * 255u / w);
+  ek_image_fill_rect(i, (ek_image_rect_t){ 5, 7, 9, 11 }, (ek_color_t){0}, EK_IMAGE_REPLACE);
+  return i;
+}
+
+static bool image_same(ek_image_t a, ek_image_t b) {
+  return a.width == b.width && a.height == b.height && EK_MEM_EQ(a.rgba, b.rgba, (u64)a.width * a.height * 4u);
+}
+static u32 image_crc(ek_image_t i) { return ek_crc32(0, i.rgba, (u64)i.width * i.height * 4u); }
+static bool color_near(ek_color_t a, ek_color_t b, s32 off) {
+  return ek_abs((s32)a.r - b.r) <= off && ek_abs((s32)a.g - b.g) <= off && ek_abs((s32)a.b - b.b) <= off && ek_abs((s32)a.a - b.a) <= off;
+}
+
+static void test_color_noise(u32 *failures) {
+  for (u32 i = 0; i < 256u; i++) CHECK(ek_srgb_from_linear(ek_srgb_linear[i]) == i);
+  f32 worst = 0;
+  for (f32 l = 0.0f; l <= 1.0f; l += 0.00037f) {
+    f64 exact = l <= 0.0031308f ? (f64)l * 12.92 : 1.055 * __builtin_pow((f64)l, 1.0 / 2.4) - 0.055;
+    worst = EK_MAX(worst, ek_absf(ek_srgb_from_linear_f(l) - (f32)(exact * 255.0)));
+  }
+  CHECK(worst < 0.02f);
+  CHECK(ek_srgb_from_linear(-1.0f) == 0 && ek_srgb_from_linear(2.0f) == 255);
+  for (u32 i = 0; i < 2000u; i++) {
+    ek_color_t c = ek_color_hex(ek_hash_rand(11, i) | 255u);
+    ek_vec3_t h = ek_color_to_hsv(c);
+    CHECK(color_near(ek_color_hsv(h.x, h.y, h.z, 1.0f), c, 0));
+    CHECK(color_near(ek_color_oklab(ek_color_to_oklab(c), 1.0f), c, 1));
+    CHECK(color_near(ek_color_from_linear(ek_color_to_linear(c)), c, 0));
+    CHECK(ek_color_to_hex(c) == (ek_hash_rand(11, i) | 255u));
+  }
+  CHECK(color_near(ek_color_hsv(-120, 1, 1, 1), EK_COLOR(0, 0, 255, 255), 0) && color_near(ek_color_hsv(480, 1, 1, 1), EK_COLOR(0, 255, 0, 255), 0));
+  ek_vec3_t white = ek_color_to_oklab(EK_WHITE);
+  CHECK(ek_absf(white.x - 1.0f) < 1e-3f && ek_absf(white.y) < 1e-3f && ek_absf(white.z) < 1e-3f);
+  CHECK(ek_absf(ek_color_contrast(EK_BLACK, EK_WHITE) - 21.0f) < 0.01f);
+  CHECK(color_near(ek_color_mix(EK_RED, EK_BLANK, 0.5f), EK_COLOR(230, 41, 55, 128), 1)); // transparent lends no colour
+  CHECK(color_near(ek_color_over(EK_WHITE, EK_COLOR(0, 0, 0, 128)), EK_COLOR(187, 187, 187, 255), 1)); // half of the light
+  CHECK(color_near(ek_color_lighten(EK_RED, 1), EK_WHITE, 0) && color_near(ek_color_lighten(EK_RED, -1), EK_BLACK, 0));
+  for (u32 kind = 0; kind < 4u; kind++) {
+    for (u32 ridged = 0; ridged < 2u; ridged++) {
+      ek_noise_pattern_t p = { .kind = (ek_noise_kind_t)kind, .seed = 5, .octaves = 3, .period = 4, .ridged = ridged };
+      f32 lo = 9, hi = -9, jump = 0;
+      for (u32 i = 0; i < 4000u; i++) {
+        f32 x = ek_hash_rand_f32(1, i) * 40.0f - 20.0f, y = ek_hash_rand_f32(2, i) * 40.0f - 20.0f, v = ek_noise_2d(&p, x, y);
+        lo = EK_MIN(lo, v);
+        hi = EK_MAX(hi, v);
+        jump = EK_MAX(jump, ek_absf(ek_noise_2d(&p, x + 0.001f, y) - v));
+        CHECK(ek_absf(ek_noise_2d(&p, x + 4.0f, y - 8.0f) - v) < 2e-3f); // it tiles
+        CHECK(ek_absf(ek_noise_3d(&p, x, y, 4.0f + 0.25f) - ek_noise_3d(&p, x, y, 0.25f)) < 2e-3f);
+      }
+      CHECK(lo >= -1.01f && hi <= 1.01f && hi - lo > 0.7f && jump < 0.05f);
+    }
+  }
+}
+
+typedef struct { ek_arena_t *arena; u32 crc; } image_lanes_t;
+static void image_lanes_body(void *ctx) {
+  image_lanes_t *t = ctx;
+  if (ek_lane_idx() == 0) {
+    const ek_color_t sky[3] = { EK_COLOR(30, 40, 120, 255), EK_COLOR(240, 160, 90, 255), EK_COLOR(20, 20, 30, 255) };
+    ek_image_t all[4];
+    all[0] = image_test_picture(t->arena, 300, 200);
+    all[1] = ek_image_resize(t->arena, all[0], 411, 133, EK_RESIZE_LANCZOS);
+    all[2] = ek_image_gradient(t->arena, 200, 200, &(ek_image_gradient_t){ .kind = EK_IMAGE_CONIC, .colors = sky, .count = 3 });
+    ek_image_draw_pro(all[2], all[1], &(ek_image_draw_t){ .position = { 100, 100 }, .origin = { 200, 60 }, .scale = { 0.6f, 0.6f }, .rotation = 33, .blend = EK_IMAGE_SCREEN });
+    all[3] = ek_image_copy(t->arena, all[2], (ek_image_rect_t){0}, EK_BLANK);
+    ek_image_adjust(all[3], &(ek_image_adjust_t){ .exposure = 0.4f, .contrast = 0.3f, .saturation = 0.4f, .hue = 40, .temperature = 0.2f, .gamma = 1.2f, .black = 0.05f });
+    for (u32 k = 0; k < 4u; k++) t->crc = t->crc * 31u + image_crc(all[k]);
+  }
+  ek_lane_sync();
+}
+
+static void test_images(u32 *failures) {
+  ek_arena_t *arena = ek_arena_create(EK_MB(256)), *scratch = ek_arena_create(EK_MB(64)), *lanes = ek_arena_create(EK_MB(1));
+  ek_lane_group_t *one = ek_lane_group_create(lanes, 1);
+  ek_lane_enter(ek_lane_group_ctx(one, 0));
+  ek_image_t none = {0}, pic = image_test_picture(arena, 61, 47);
+  // The empty image goes through everything.
+  CHECK(!ek_image_valid(ek_image_resize(arena, none, 4, 4, EK_RESIZE_AREA)) && !ek_image_valid(ek_image_turn(arena, none, 1)) &&
+        !ek_image_valid(ek_image_copy(arena, none, (ek_image_rect_t){0}, EK_RED)) && !ek_image_valid(ek_image_make(arena, 0, 5, EK_RED)));
+  ek_image_flip(none, true, true);
+  ek_image_adjust(none, &(ek_image_adjust_t){ .exposure = 1 });
+  ek_image_replace(none, EK_RED, EK_BLUE, 0.1f);
+  ek_image_channel(none, EK_CHANNEL_RED, pic, EK_CHANNEL_RED, false);
+  ek_image_channel(pic, EK_CHANNEL_RED, none, EK_CHANNEL_RED, false);
+  ek_image_draw(none, pic, 0, 0);
+  ek_image_draw(pic, none, 0, 0);
+  ek_image_fill_rect(none, (ek_image_rect_t){ 0, 0, 5, 5 }, EK_RED, EK_IMAGE_OVER);
+  CHECK(!ek_image_bounds(none, 0).width && ek_image_sample(none, 1, 1).a == 0 && ek_image_at(none, 0, 0).a == 0 && !ek_image_encode(arena, scratch, none, NULL).len);
+  // Files.
+  for (u32 f = 0; f < EK_IMAGE_FORMATS; f++) {
+    sp_mem_slice_t file = ek_image_encode(arena, scratch, pic, &(ek_image_encode_t){ .format = (ek_image_format_t)f, .quality = 100 });
+    ek_image_t back;
+    CHECK(file.len > 100 && ek_image_decode(arena, scratch, file, &back) == EK_OK && back.width == 61 && back.height == 47);
+    u32 off = 0;
+    for (u32 i = 0; i < 61u * 47u; i++) {
+      for (u32 c = 0; c < (f == EK_IMAGE_PNG ? 4u : 3u); c++) off = EK_MAX(off, (u32)ek_abs((s32)back.rgba[i * 4u + c] - pic.rgba[i * 4u + c]));
+    }
+    CHECK(off <= (f == EK_IMAGE_JPEG ? 30u : 0u));
+  }
+  // Shape: flips and turns undo themselves; a crop is the pixels; a larger canvas is filled.
+  ek_image_t a = ek_image_copy(arena, pic, (ek_image_rect_t){0}, EK_BLANK);
+  CHECK(image_same(a, pic) && a.rgba != pic.rgba);
+  ek_image_flip(a, true, false);
+  CHECK(EK_MEM_EQ(a.rgba, pic.rgba + 60 * 4, 4) && !image_same(a, pic));
+  ek_image_flip(a, true, true);
+  ek_image_flip(a, false, true);
+  CHECK(image_same(a, pic));
+  ek_image_t t = ek_image_turn(arena, pic, 1);
+  CHECK(t.width == 47 && t.height == 61 && EK_MEM_EQ(t.rgba + 46 * 4, pic.rgba, 4)); // clockwise: the top left goes to the top right
+  CHECK(image_same(ek_image_turn(arena, t, -1), pic) && image_same(ek_image_turn(arena, t, 3), pic));
+  t = ek_image_copy(arena, pic, (ek_image_rect_t){ -2, 40, 10, 10 }, EK_GREEN);
+  CHECK(t.width == 10 && color_near(ek_image_at(t, 0, 0), EK_GREEN, 0) && color_near(ek_image_at(t, 2, 0), ek_image_at(pic, 0, 40), 0) && color_near(ek_image_at(t, 5, 8), EK_GREEN, 0));
+  ek_image_rect_t hole = ek_image_bounds(pic, 0);
+  CHECK(hole.x == 1 && hole.y == 0 && hole.width == 60 && hole.height == 47); // column 0 has alpha 0
+  // Resizing: a flat colour stays it under every filter; light is kept (black and white halves average to 188, not 128);
+  // transparent pixels lend no colour.
+  ek_image_t flat = ek_image_make(arena, 31, 17, EK_COLOR(200, 100, 50, 180)), bars = ek_image_checker(arena, 64, 64, 1, EK_BLACK, EK_WHITE);
+  for (u32 f = 0; f < EK_RESIZE_FILTERS; f++) {
+    ek_image_t r = ek_image_resize(arena, flat, 50, 9, (ek_resize_filter_t)f);
+    CHECK(r.width == 50 && r.height == 9);
+    for (u32 i = 0; i < 450u; i++) CHECK(color_near(ek_image_at(r, (s32)(i % 50u), (s32)(i / 50u)), EK_COLOR(200, 100, 50, 180), 1));
+    if (f != EK_RESIZE_NEAREST) CHECK(color_near(ek_image_at(ek_image_resize(arena, bars, 8, 8, (ek_resize_filter_t)f), 4, 4), EK_COLOR(188, 188, 188, 255), 3));
+  }
+  ek_image_t halves = ek_image_make(arena, 64, 8, EK_COLOR(0, 255, 0, 0));
+  ek_image_fill_rect(halves, (ek_image_rect_t){ 32, 0, 32, 8 }, EK_RED, EK_IMAGE_REPLACE);
+  ek_image_t small_one = ek_image_resize(arena, halves, 9, 1, EK_RESIZE_MITCHELL);
+  for (s32 x = 0; x < 9; x++) CHECK(ek_image_at(small_one, x, 0).a == 0 || color_near(ek_image_at(small_one, x, 0), (ek_color_t){ 230, 41, 55, ek_image_at(small_one, x, 0).a }, 2));
+  ek_image_t big = ek_image_resize(arena, pic, 122, 94, EK_RESIZE_NEAREST);
+  CHECK(color_near(ek_image_at(big, 101, 61), ek_image_at(pic, 50, 30), 0) && image_same(ek_image_resize(arena, big, 61, 47, EK_RESIZE_NEAREST), pic));
+  // A down and up keeps a smooth picture close.
+  const ek_color_t sky[3] = { EK_COLOR(30, 40, 120, 255), EK_COLOR(240, 160, 90, 255), EK_COLOR(20, 20, 30, 255) };
+  ek_image_t smooth = ek_image_gradient(arena, 128, 96, &(ek_image_gradient_t){ .kind = EK_IMAGE_RADIAL, .colors = sky, .count = 3 });
+  ek_image_t again = ek_image_resize(arena, ek_image_resize(arena, smooth, 64, 48, EK_RESIZE_LANCZOS), 128, 96, EK_RESIZE_LANCZOS);
+  u32 far_off = 0;
+  for (s32 y = 2; y < 94; y++) for (s32 x = 2; x < 126; x++) far_off += !color_near(ek_image_at(again, x, y), ek_image_at(smooth, x, y), 8);
+  CHECK(far_off < 40u); // around the middle's point
+  // Gradients: the ends and the middle.
+  ek_image_t lin = ek_image_gradient(arena, 3, 101, &(ek_image_gradient_t){ .colors = sky, .count = 3 });
+  CHECK(color_near(ek_image_at(lin, 1, 0), sky[0], 4) && color_near(ek_image_at(lin, 1, 50), sky[1], 2) && color_near(ek_image_at(lin, 1, 100), sky[2], 4));
+  CHECK(color_near(ek_image_at(ek_image_gradient(arena, 9, 9, &(ek_image_gradient_t){ .kind = EK_IMAGE_CONIC, .colors = sky, .count = 3 }), 8, 4), sky[0], 3));
+  CHECK(color_near(ek_image_at(ek_image_gradient(arena, 9, 9, &(ek_image_gradient_t){ .kind = EK_IMAGE_SQUARE, .colors = sky, .count = 3 }), 4, 4), sky[0], 0));
+  // Adjusting by nothing changes nothing; each knob does its own.
+  a = ek_image_copy(arena, pic, (ek_image_rect_t){0}, EK_BLANK);
+  ek_image_adjust(a, &(ek_image_adjust_t){0});
+  CHECK(image_same(a, pic));
+  a = ek_image_make(arena, 1, 1, EK_COLOR(100, 100, 100, 200));
+  ek_image_adjust(a, &(ek_image_adjust_t){ .exposure = 1 });
+  CHECK(color_near(ek_image_at(a, 0, 0), EK_COLOR(137, 137, 137, 200), 1)); // twice the light
+  a = ek_image_make(arena, 1, 1, EK_RED);
+  ek_image_adjust(a, &(ek_image_adjust_t){ .saturation = -1 });
+  ek_color_t grey = ek_image_at(a, 0, 0);
+  CHECK(ek_abs((s32)grey.r - grey.g) <= 1 && ek_abs((s32)grey.b - grey.g) <= 1 && grey.r > 80 && grey.r < 160);
+  a = ek_image_make(arena, 1, 1, EK_RED);
+  ek_image_adjust(a, &(ek_image_adjust_t){ .hue = 360 });
+  CHECK(color_near(ek_image_at(a, 0, 0), EK_RED, 2));
+  ek_image_adjust(a, &(ek_image_adjust_t){ .invert = true });
+  CHECK(color_near(ek_image_at(a, 0, 0), EK_COLOR(25, 214, 200, 255), 2));
+  a = ek_image_make(arena, 1, 1, EK_COLOR(200, 200, 200, 255));
+  ek_image_adjust(a, &(ek_image_adjust_t){ .white = 0.5f });
+  CHECK(color_near(ek_image_at(a, 0, 0), EK_WHITE, 0));
+  a = ek_image_make(arena, 2, 1, EK_RED);
+  ek_image_set(a, 1, 0, EK_BLUE);
+  ek_image_replace(a, EK_RED, EK_GREEN, 0.1f);
+  CHECK(color_near(ek_image_at(a, 0, 0), EK_GREEN, 1) && color_near(ek_image_at(a, 1, 0), EK_BLUE, 0));
+  ek_image_channel(a, EK_CHANNEL_ALPHA, bars, EK_CHANNEL_LUMA, true);
+  CHECK(ek_image_at(a, 0, 0).a == 255 && ek_image_at(a, 1, 0).a == 0);
+  // Drawing. A whole-pixel draw of opaque pixels copies them; the same turned a full circle; half alpha is half the light.
+  ek_image_t sheet = ek_image_make(arena, 80, 80, EK_WHITE), solid = ek_image_copy(arena, pic, (ek_image_rect_t){0}, EK_BLANK);
+  ek_image_channel(solid, EK_CHANNEL_ALPHA, none, EK_CHANNEL_ONE, false);
+  ek_image_draw(sheet, solid, 10, 20);
+  CHECK(image_same(ek_image_copy(arena, sheet, (ek_image_rect_t){ 10, 20, 61, 47 }, EK_BLANK), solid) && color_near(ek_image_at(sheet, 9, 20), EK_WHITE, 0) && color_near(ek_image_at(sheet, 71, 66), EK_WHITE, 0));
+  ek_image_t turned = ek_image_make(arena, 80, 80, EK_WHITE);
+  ek_image_draw_pro(turned, solid, &(ek_image_draw_t){ .position = { 10, 20 }, .rotation = 360 });
+  far_off = 0;
+  for (s32 y = 0; y < 80; y++) for (s32 x = 0; x < 80; x++) far_off += !color_near(ek_image_at(turned, x, y), ek_image_at(sheet, x, y), 2);
+  CHECK(far_off == 0);
+  ek_image_t quarter = ek_image_make(arena, 47, 61, EK_BLANK);
+  ek_image_draw_pro(quarter, solid, &(ek_image_draw_t){ .position = { 47, 0 }, .rotation = 90, .nearest = true });
+  CHECK(image_same(quarter, ek_image_turn(arena, solid, 1)));
+  ek_image_t grown = ek_image_make(arena, 122, 94, EK_BLANK);
+  ek_image_draw_pro(grown, solid, &(ek_image_draw_t){ .scale = { 2, 2 }, .nearest = true });
+  CHECK(image_same(grown, ek_image_resize(arena, solid, 122, 94, EK_RESIZE_NEAREST)));
+  ek_image_t shade = ek_image_make(arena, 4, 4, EK_WHITE), ink = ek_image_make(arena, 4, 4, EK_COLOR(0, 0, 0, 128));
+  ek_image_draw(shade, ink, 1, 1);
+  CHECK(color_near(ek_image_at(shade, 2, 2), EK_COLOR(187, 187, 187, 255), 1) && color_near(ek_image_at(shade, 0, 0), EK_WHITE, 0));
+  // A mask and a clip: only there.
+  ek_image_t mask = ek_image_make(arena, 4, 4, EK_BLANK);
+  ek_image_set(mask, 2, 1, EK_BLACK);
+  shade = ek_image_make(arena, 4, 4, EK_WHITE);
+  ek_image_draw_pro(shade, ink, &(ek_image_draw_t){ .mask = mask, .tint = EK_COLOR(255, 255, 255, 255) });
+  CHECK(color_near(ek_image_at(shade, 2, 1), EK_COLOR(187, 187, 187, 255), 1) && color_near(ek_image_at(shade, 1, 1), EK_WHITE, 0));
+  ek_image_draw_pro(shade, ink, &(ek_image_draw_t){ .clip = { 0, 0, 1, 1 } });
+  CHECK(color_near(ek_image_at(shade, 0, 0), EK_COLOR(187, 187, 187, 255), 1) && color_near(ek_image_at(shade, 1, 0), EK_WHITE, 0));
+  // Blend modes on opaque pixels, in light.
+  const ek_color_t want[EK_IMAGE_BLENDS] = { EK_COLOR(137, 137, 137, 255), EK_COLOR(137, 137, 137, 255), EK_COLOR(186, 186, 186, 255), EK_COLOR(0, 0, 0, 255),
+    EK_COLOR(71, 71, 71, 255), EK_COLOR(176, 176, 176, 255), EK_COLOR(99, 99, 99, 255), EK_COLOR(137, 137, 137, 255), EK_COLOR(137, 137, 137, 255),
+    EK_COLOR(0, 0, 0, 255), EK_COLOR(0, 0, 0, 0), EK_COLOR(137, 137, 137, 255) };
+  for (u32 b = 0; b < EK_IMAGE_BLENDS; b++) {
+    ek_image_t px = ek_image_make(arena, 1, 1, EK_COLOR(137, 137, 137, 255)); // 0.25 of the light
+    ek_image_fill_rect(px, (ek_image_rect_t){ 0, 0, 1, 1 }, EK_COLOR(137, 137, 137, 255), (ek_image_blend_t)b);
+    if (!color_near(ek_image_at(px, 0, 0), want[b], 3)) EK_LOG(EK_LOG_ERROR, "test", "blend {}: {}", sp_fmt_cstr(ek_image_blend_name((ek_image_blend_t)b)), sp_fmt_uint(ek_image_at(px, 0, 0).r));
+    CHECK(color_near(ek_image_at(px, 0, 0), want[b], 3));
+  }
+  // Anything thrown at a draw stays inside.
+  for (u32 i = 0; i < 400u; i++) {
+    f32 r[8];
+    for (u32 k = 0; k < 8u; k++) r[k] = (ek_hash_rand_f32(i, k) - 0.5f) * (ek_hash_rand_f32(i, k + 20u) < 0.1f ? 1e7f : 200.0f);
+    ek_image_draw_pro(turned, pic, &(ek_image_draw_t){ .src = { (s32)r[0], (s32)r[1], (s32)r[2], (s32)r[3] }, .position = { r[4], r[5] }, .origin = { r[6], r[7] },
+      .scale = { r[0] * 0.02f, r[1] * 0.02f }, .rotation = r[2], .nearest = i & 1u, .blend = (ek_image_blend_t)(i % EK_IMAGE_BLENDS) });
+  }
+  // One hash on every platform, and on any lane count.
+  image_lanes_t alone = { arena, 0 }, wide = { arena, 0 };
+  image_lanes_body(&alone);
+  ek_lane_group_t *three = ek_lane_group_create(lanes, 3);
+  ek_lane_group_start(three, image_lanes_body, &wide);
+  image_lanes_body(&wide);
+  ek_lane_group_join(three);
+  ek_lane_group_destroy(three);
+  CHECK(alone.crc == wide.crc);
+  CHECK(alone.crc == 747699975u); // on every platform
+  ek_lane_group_destroy(one);
+  ek_arena_destroy(lanes);
+  ek_arena_destroy(scratch);
+  ek_arena_destroy(arena);
+}
+
 int main(void) {
   u32 failures = 0;
   test_arena(&failures);
@@ -4582,6 +4811,8 @@ int main(void) {
   test_redteam_regressions(&failures);
   test_video(&failures);
   test_math_and_morph(&failures);
+  test_color_noise(&failures);
+  test_images(&failures);
   if (failures) {
     EK_LOG(EK_LOG_ERROR, "test", "{} checks failed", sp_fmt_uint(failures));
   } else {
