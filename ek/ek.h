@@ -872,6 +872,13 @@ bool ek_shape_add_text(ek_t *e, ek_shape_t *shape, sp_str_t text, ek_vec2_t posi
 // positioned), ready for ek_morph_make / ek_draw_shape_morph / 3D extrusion.
 ek_shape_t ek_shape_from_text(ek_t *e, ek_arena_t *arena, sp_str_t text, ek_vec2_t position, const ek_text_style_t *style);
 
+// Shapes and text on images (image/ek_image.h). scratch only during the call. A paint without a colour takes the
+// text style's.
+void ek_image_fill_shape(ek_arena_t *scratch, ek_image_t target, const ek_shape_t *shape, ek_vec2_t position, const ek_image_paint_t *paint);
+void ek_image_stroke_shape(ek_arena_t *scratch, ek_image_t target, const ek_shape_t *shape, ek_vec2_t position, f32 width, const ek_image_paint_t *paint);
+bool ek_image_draw_text(ek_t *e, ek_arena_t *scratch, ek_image_t target, sp_str_t text, ek_vec2_t position, const ek_text_style_t *style,
+                        const ek_image_paint_t *paint);
+
 // Math typesetting: LaTeX math rendered through
 // Latin Modern Math's OpenType MATH table & Slug (exact curves at any zoom).
 typedef struct {

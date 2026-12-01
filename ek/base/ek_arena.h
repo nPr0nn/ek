@@ -49,6 +49,8 @@ void *ek_arena_push_array(ek_arena_t *arena, u64 size, u64 count, u64 align);
 void *ek_arena_push_no_zero(ek_arena_t *arena, u64 size, u64 align);
 void *ek_arena_push_array_no_zero(ek_arena_t *arena, u64 size, u64 count, u64 align);
 u64   ek_arena_pos(ek_arena_t *arena);
+// For sizes that come from data (a file's header): NULL when they don't fit, where the others stop the program.
+void *ek_arena_try_push(ek_arena_t *arena, u64 size, u64 align, bool zero);
 void  ek_arena_pop_to(ek_arena_t *arena, u64 pos);
 void  ek_arena_clear(ek_arena_t *arena);
 

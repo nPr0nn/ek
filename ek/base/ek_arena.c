@@ -67,20 +67,24 @@ void ek_arena_destroy(ek_arena_t *arena) {
   ek_arena_block_free(arena);
 }
 
-static void *ek_arena_push_impl(ek_arena_t *arena, u64 size, u64 align, bool zero) {
+// must: running out is fatal; else NULL, and nothing changed.
+static void *ek_arena_push_impl(ek_arena_t *arena, u64 size, u64 align, bool zero, bool must) {
   EK_ASSERT(align != 0 && (align & (align - 1)) == 0);
 
   ek_arena_t *block = arena->current;
   u64 start = ek_align_up(block->pos, align);
   if (start > block->reserved || size > block->reserved - start) {
     if (!arena->block_size) {
+      if (!must) return NULL;
       EK_FATAL("arena", "out of reserved space: {} bytes wanted, {} of {} used",
                sp_fmt_uint(size), sp_fmt_uint(block->pos), sp_fmt_uint(block->reserved));
     }
     // A push bigger than a block gets a block of its own size.
     u64 need = ek_align_up(EK_ARENA_HEADER, align) + size;
+    if (need < size && !must) return NULL;
     if (need < size) EK_FATAL("arena", "push of {} bytes overflows", sp_fmt_uint(size));
     ek_arena_t *next = ek_arena_block_new(EK_MAX(arena->block_size, need));
+    if (!next && !must) return NULL;
     if (!next) EK_FATAL("arena", "out of memory chaining a block for {} bytes", sp_fmt_uint(size));
     next->prev = block;
     next->base = block->base + block->reserved;
@@ -94,6 +98,7 @@ static void *ek_arena_push_impl(ek_arena_t *arena, u64 size, u64 align, bool zer
   if (end > block->committed) {
     u64 commit_end = EK_MIN(ek_align_up(end, EK_ARENA_COMMIT_STEP), block->reserved);
     if (!ek_platform_vm_commit(base + block->committed, commit_end - block->committed)) {
+      if (!must) return NULL;
       EK_FATAL("arena", "out of memory committing {} bytes", sp_fmt_uint(commit_end - block->committed));
     }
     EK_ASAN_POISON(base + block->committed, commit_end - block->committed);
@@ -109,11 +114,15 @@ static void *ek_arena_push_impl(ek_arena_t *arena, u64 size, u64 align, bool zer
 }
 
 void *ek_arena_push(ek_arena_t *arena, u64 size, u64 align) {
-  return ek_arena_push_impl(arena, size, align, true);
+  return ek_arena_push_impl(arena, size, align, true, true);
+}
+
+void *ek_arena_try_push(ek_arena_t *arena, u64 size, u64 align, bool zero) {
+  return ek_arena_push_impl(arena, size, align, zero, false);
 }
 
 void *ek_arena_push_no_zero(ek_arena_t *arena, u64 size, u64 align) {
-  return ek_arena_push_impl(arena, size, align, false);
+  return ek_arena_push_impl(arena, size, align, false, true);
 }
 
 static u64 ek_arena_array_bytes(u64 size, u64 count) {
@@ -125,11 +134,11 @@ static u64 ek_arena_array_bytes(u64 size, u64 count) {
 }
 
 void *ek_arena_push_array(ek_arena_t *arena, u64 size, u64 count, u64 align) {
-  return ek_arena_push_impl(arena, ek_arena_array_bytes(size, count), align, true);
+  return ek_arena_push_impl(arena, ek_arena_array_bytes(size, count), align, true, true);
 }
 
 void *ek_arena_push_array_no_zero(ek_arena_t *arena, u64 size, u64 count, u64 align) {
-  return ek_arena_push_impl(arena, ek_arena_array_bytes(size, count), align, false);
+  return ek_arena_push_impl(arena, ek_arena_array_bytes(size, count), align, false, true);
 }
 
 u64 ek_arena_pos(ek_arena_t *arena) {

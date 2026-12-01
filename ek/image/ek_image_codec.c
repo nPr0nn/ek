@@ -15,7 +15,8 @@ static _Thread_local ek_arena_t *ek_image_arena;
 
 static void *ek_image_malloc(u64 size) {
   EK_ASSERT(ek_image_arena && "stb called outside ek_image_*");
-  u8 *block = ek_arena_push(ek_image_arena, size + EK_IMAGE_HEADER, 16);
+  u8 *block = ek_arena_try_push(ek_image_arena, size + EK_IMAGE_HEADER, 16, true);
+  if (!block) return NULL; // stb says so: a file too big fails
   EK_MEM_COPY(block, &size, sizeof(size));
   return block + EK_IMAGE_HEADER;
 }
@@ -26,6 +27,7 @@ static void *ek_image_realloc(void *p, u64 size) {
   EK_MEM_COPY(&old, (u8 *)p - EK_IMAGE_HEADER, sizeof(old));
   if (size <= old) return p;
   void *grown = ek_image_malloc(size);
+  if (!grown) return NULL;
   EK_MEM_COPY(grown, p, old);
   return grown;
 }
@@ -35,6 +37,7 @@ static void *ek_image_realloc(void *p, u64 size) {
 #define STBI_FREE(p)           ((void)(p))
 #define STBI_ASSERT(x)         EK_ASSERT(x)
 #define STBI_NO_STDIO
+#define STBI_MAX_DIMENSIONS 65535
 #define STBI_NO_HDR
 #define STBI_NO_LINEAR
 #define STB_IMAGE_STATIC
@@ -54,9 +57,21 @@ ek_err_t ek_image_decode(ek_arena_t *arena, ek_arena_t *scratch, sp_mem_slice_t 
   EK_ASSERT(arena != scratch);
   *out = (ek_image_t){0};
   if (!file.len || file.len > 0x7FFFFFFFu) return EK_ERR_INVALID_DATA;
+  if (ek_qoi_is(file)) {
+    ek_err_t err = ek_qoi_decode(arena, file, out);
+    if (err != EK_OK) EK_LOG(EK_LOG_WARN, "image", "can't decode {} bytes: corrupt QOI", sp_fmt_uint(file.len));
+    return err;
+  }
   ek_temp_t temp = ek_temp_begin(scratch);
   ek_image_arena = scratch;
   int w = 0, h = 0, channels = 0;
+  // What the header claims, before anything is taken for it.
+  if (stbi_info_from_memory(file.data, (int)file.len, &w, &h, &channels) && (u64)w * (u64)h > EK_IMAGE_MAX_PIXELS) {
+    ek_image_arena = NULL;
+    EK_LOG(EK_LOG_WARN, "image", "can't decode {}x{}: too big", sp_fmt_int(w), sp_fmt_int(h));
+    ek_temp_end(temp);
+    return EK_ERR_INVALID_DATA;
+  }
   stbi_uc *px = stbi_load_from_memory(file.data, (int)file.len, &w, &h, &channels, 4);
   ek_image_arena = NULL;
   if (!px || w <= 0 || h <= 0) {
@@ -65,11 +80,55 @@ ek_err_t ek_image_decode(ek_arena_t *arena, ek_arena_t *scratch, sp_mem_slice_t 
     return EK_ERR_INVALID_DATA;
   }
   u64 size = (u64)w * (u64)h * 4u;
-  u8 *rgba = ek_arena_push(arena, size, 16);
+  u8 *rgba = ek_arena_try_push(arena, size, 16, false);
+  if (!rgba) {
+    ek_temp_end(temp);
+    return EK_ERR_OUT_OF_MEMORY;
+  }
   EK_MEM_COPY(rgba, px, size);
   ek_temp_end(temp);
   *out = (ek_image_t){ .rgba = rgba, .width = (u32)w, .height = (u32)h };
   return EK_OK;
+}
+
+ek_err_t ek_image_decode_anim(ek_arena_t *arena, ek_arena_t *scratch, sp_mem_slice_t file, ek_image_anim_t *out) {
+  EK_ASSERT(arena != scratch);
+  *out = (ek_image_anim_t){0};
+  if (file.len < 6u || file.len > 0x7FFFFFFFu || !EK_MEM_EQ(file.data, "GIF8", 4)) { // one frame
+    ek_image_t image;
+    ek_err_t err = ek_image_decode(arena, scratch, file, &image);
+    if (err != EK_OK) return err;
+    out->frames = EK_PUSH(arena, ek_image_frame_t);
+    out->frames[0].image = image;
+    out->count = 1;
+    return EK_OK;
+  }
+  ek_temp_t temp = ek_temp_begin(scratch);
+  ek_image_arena = scratch;
+  int w = 0, h = 0, count = 0, channels = 0, *delays = NULL;
+  bool sane = stbi_info_from_memory(file.data, (int)file.len, &w, &h, &channels) && (u64)w * (u64)h <= EK_IMAGE_MAX_PIXELS;
+  stbi_uc *px = sane ? stbi_load_gif_from_memory(file.data, (int)file.len, &delays, &w, &h, &count, &channels, 4) : NULL;
+  ek_image_arena = NULL;
+  ek_err_t err = EK_OK;
+  u64 size = (u64)EK_MAX(w, 0) * (u64)EK_MAX(h, 0) * 4u;
+  if (!px || !delays || !size || count <= 0) err = EK_ERR_INVALID_DATA;
+  if (err == EK_OK) {
+    out->frames = EK_PUSH_ARRAY(arena, ek_image_frame_t, (u32)count);
+    out->count = (u32)count;
+    for (u32 i = 0; i < out->count; i++) {
+      u8 *rgba = ek_arena_try_push(arena, size, 16, false);
+      if (!rgba) { // as many as fit
+        out->count = i;
+        break;
+      }
+      EK_MEM_COPY(rgba, px + size * i, size);
+      out->frames[i] = (ek_image_frame_t){ { rgba, (u32)w, (u32)h }, (f32)delays[i] / 1000.0f };
+    }
+  } else {
+    EK_LOG(EK_LOG_WARN, "image", "can't decode a GIF of {} bytes: {}", sp_fmt_uint(file.len), sp_fmt_cstr(stbi_failure_reason()));
+  }
+  ek_temp_end(temp);
+  return err;
 }
 
 // ---------------------------------------------------------------------------
@@ -205,6 +264,18 @@ sp_mem_slice_t ek_image_encode(ek_arena_t *arena, ek_arena_t *scratch, ek_image_
   ek_temp_t temp = ek_temp_begin(scratch);
   const u8 *pixels = image.rgba;
   int channels = 4, w = (int)image.width, h = (int)image.height;
+  if (format == EK_IMAGE_QOI || format == EK_IMAGE_GIF) {
+    sp_mem_slice_t own = format == EK_IMAGE_GIF
+                           ? ek_image_encode_gif(arena, scratch, &(ek_image_frame_t){ .image = image }, 1, &(ek_gif_desc_t){ .dither = EK_DITHER_DIFFUSE })
+                           : ek_qoi_encode(scratch, image, opaque);
+    if (format == EK_IMAGE_QOI) { // the worst case was taken: keep what it came to
+      u8 *keep = ek_arena_push_no_zero(arena, own.len, 16);
+      EK_MEM_COPY(keep, own.data, own.len);
+      own.data = keep;
+    }
+    ek_temp_end(temp);
+    return own;
+  }
   if (opaque || format != EK_IMAGE_PNG) { // a quarter smaller, and the usual case for screenshots
     u8 *rgb = ek_arena_push_no_zero(scratch, count * 3u, 16);
     for (u64 i = 0; i < count; i++) {
@@ -221,6 +292,8 @@ sp_mem_slice_t ek_image_encode(ek_arena_t *arena, ek_arena_t *scratch, ek_image_
     case EK_IMAGE_JPEG: stbi_write_jpg_to_func(ek_image_write, &file, w, h, 3, pixels, how->quality ? (int)EK_MIN(how->quality, 100u) : 90); break;
     case EK_IMAGE_BMP: stbi_write_bmp_to_func(ek_image_write, &file, w, h, 3, pixels); break;
     case EK_IMAGE_PNG:
+    case EK_IMAGE_QOI:
+    case EK_IMAGE_GIF:
     case EK_IMAGE_FORMATS:
     default: {
       int len = 0;

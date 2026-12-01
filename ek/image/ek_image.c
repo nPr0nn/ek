@@ -55,7 +55,12 @@ static inline void ek_image_px_store(u8 *p, const f32 *c) {
 static ek_image_t ek_image_alloc(ek_arena_t *arena, u32 width, u32 height, bool zero) {
   if (!width || !height || width > EK_IMAGE_MAX_SIDE || height > EK_IMAGE_MAX_SIDE) return (ek_image_t){0};
   u64 bytes = (u64)width * height * 4u;
-  return (ek_image_t){ zero ? ek_arena_push(arena, bytes, 16) : ek_arena_push_no_zero(arena, bytes, 16), width, height };
+  u8 *rgba = ek_arena_try_push(arena, bytes, 16, zero);
+  if (!rgba) {
+    EK_LOG(EK_LOG_ERROR, "image", "{}x{} doesn't fit in its arena", sp_fmt_uint(width), sp_fmt_uint(height));
+    return (ek_image_t){0};
+  }
+  return (ek_image_t){ rgba, width, height };
 }
 
 static inline u8 *ek_image_px(ek_image_t i, u32 x, u32 y) { return i.rgba + ((u64)y * i.width + x) * 4u; }
@@ -103,42 +108,51 @@ typedef struct {
   f32 length2;
 } ek_image_gradient_ctx_t;
 
+static ek_color_t ek_image_gradient_at(const ek_image_gradient_ctx_t *g, f32 x, f32 y) {
+  f32 dx = x - g->from.x, dy = y - g->from.y, t;
+  f32 along = dx * g->d.x + dy * g->d.y, across = dy * g->d.x - dx * g->d.y;
+  switch (g->kind) {
+    case EK_IMAGE_RADIAL: t = ek_sqrtf((dx * dx + dy * dy) / g->length2); break;
+    case EK_IMAGE_SQUARE: t = EK_MAX(ek_absf(along), ek_absf(across)) / g->length2; break;
+    case EK_IMAGE_CONIC: t = ek_atan2f(across, along) / (2.0f * EK_PI); t -= ek_floorf(t); break;
+    case EK_IMAGE_LINEAR:
+    default: t = along / g->length2; break;
+  }
+  return g->ramp[(u32)(EK_CLAMP(t, 0.0f, 1.0f) * (f32)EK_IMAGE_RAMP + 0.5f)];
+}
+
 static void ek_image_gradient_rows(void *ctx, u32 y0, u32 y1) {
   const ek_image_gradient_ctx_t *g = ctx;
   for (u32 y = y0; y < y1; y++) {
     u8 *p = ek_image_px(g->out, 0, y);
     for (u32 x = 0; x < g->out.width; x++, p += 4) {
-      f32 dx = (f32)x + 0.5f - g->from.x, dy = (f32)y + 0.5f - g->from.y, t;
-      f32 along = dx * g->d.x + dy * g->d.y, across = dy * g->d.x - dx * g->d.y;
-      switch (g->kind) {
-        case EK_IMAGE_RADIAL: t = ek_sqrtf((dx * dx + dy * dy) / g->length2); break;
-        case EK_IMAGE_SQUARE: t = EK_MAX(ek_absf(along), ek_absf(across)) / g->length2; break;
-        case EK_IMAGE_CONIC: t = ek_atan2f(across, along) / (2.0f * EK_PI); t -= ek_floorf(t); break;
-        case EK_IMAGE_LINEAR:
-        default: t = along / g->length2; break;
-      }
-      ek_image_put(p, g->ramp[(u32)(EK_CLAMP(t, 0.0f, 1.0f) * (f32)EK_IMAGE_RAMP + 0.5f)]);
+      ek_image_put(p, ek_image_gradient_at(g, (f32)x + 0.5f, (f32)y + 0.5f));
     }
   }
+}
+
+static void ek_image_gradient_setup(ek_image_gradient_ctx_t *c, const ek_image_gradient_t *g, f32 w, f32 h) {
+  c->kind = g->kind;
+  c->from = g->from;
+  for (u32 i = 0; i <= EK_IMAGE_RAMP; i++) {
+    f32 t = (f32)i / (f32)EK_IMAGE_RAMP * (f32)(EK_MAX(g->count, 1u) - 1u);
+    u32 k = EK_MIN((u32)t, g->count > 1u ? g->count - 2u : 0u);
+    c->ramp[i] = !g->count ? (ek_color_t){0} : g->count == 1u ? g->colors[0] : ek_color_mix(g->colors[k], g->colors[k + 1u], t - (f32)k);
+  }
+  ek_vec2_t to = g->to;
+  if (g->from.x == 0.0f && g->from.y == 0.0f && to.x == 0.0f && to.y == 0.0f) {
+    if (g->kind == EK_IMAGE_LINEAR) to = (ek_vec2_t){ 0, h };
+    else c->from = (ek_vec2_t){ w * 0.5f, h * 0.5f }, to = (ek_vec2_t){ w * 0.5f + EK_MAX(w, h) * 0.5f, h * 0.5f };
+  }
+  c->d = (ek_vec2_t){ to.x - c->from.x, to.y - c->from.y };
+  c->length2 = EK_MAX(c->d.x * c->d.x + c->d.y * c->d.y, 1e-6f);
 }
 
 ek_image_t ek_image_gradient(ek_arena_t *arena, u32 width, u32 height, const ek_image_gradient_t *g) {
   ek_image_t out = ek_image_alloc(arena, width, height, false);
   if (!out.rgba) return out;
-  ek_image_gradient_ctx_t c = { .out = out, .kind = g->kind, .from = g->from };
-  for (u32 i = 0; i <= EK_IMAGE_RAMP; i++) {
-    f32 t = (f32)i / (f32)EK_IMAGE_RAMP * (f32)(EK_MAX(g->count, 1u) - 1u);
-    u32 k = EK_MIN((u32)t, g->count > 1u ? g->count - 2u : 0u);
-    c.ramp[i] = !g->count ? (ek_color_t){0} : g->count == 1u ? g->colors[0] : ek_color_mix(g->colors[k], g->colors[k + 1u], t - (f32)k);
-  }
-  ek_vec2_t to = g->to;
-  if (g->from.x == 0.0f && g->from.y == 0.0f && to.x == 0.0f && to.y == 0.0f) {
-    f32 w = (f32)width, h = (f32)height;
-    if (g->kind == EK_IMAGE_LINEAR) to = (ek_vec2_t){ 0, h };
-    else c.from = (ek_vec2_t){ w * 0.5f, h * 0.5f }, to = (ek_vec2_t){ w * 0.5f + EK_MAX(w, h) * 0.5f, h * 0.5f };
-  }
-  c.d = (ek_vec2_t){ to.x - c.from.x, to.y - c.from.y };
-  c.length2 = EK_MAX(c.d.x * c.d.x + c.d.y * c.d.y, 1e-6f);
+  ek_image_gradient_ctx_t c = { .out = out };
+  ek_image_gradient_setup(&c, g, (f32)width, (f32)height);
   ek_image_rows(ek_image_gradient_rows, &c, height, (u64)width * height);
   return out;
 }
