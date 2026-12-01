@@ -6,7 +6,7 @@
 // Plots zoom with the wheel (10 s to 2 min), read out under the mouse, and
 // reset on a double click.
 //
-// The machine's numbers come from two places (docs/plans/system-monitor.md):
+// The machine's numbers come from two places:
 //   - ek.h, on every desktop: the clock (ek_date_now), host, OS, uptime,
 //     memory, swap and cpu times (ek_system), the engine's stats (ek_stats);
 //   - this file, on Linux only: /proc and /sys read as text with ek_fs_read

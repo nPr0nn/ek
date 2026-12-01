@@ -4,7 +4,7 @@
 #include "base/ek_arena.h"
 #include "base/ek_math.h"
 
-// Video, the L2 service (docs/plans/video.md): the pieces that turn
+// Video, the L2 service: the pieces that turn
 // frames and sound into a movie file and back. Pure: no GPU, no OS; the API
 // layer reads the frames back and writes the file.
 //   - colour: RGBA8 (sRGB) to YUV 4:2:0 (BT.709, limited range), what every player expects

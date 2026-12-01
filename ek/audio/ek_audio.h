@@ -5,8 +5,7 @@
 #include "base/ek_arena.h"
 
 // Audio (L2): the mixer, sounds and decoders. Pure: no OS calls, so tests mix
-// offline and replays mix the same samples. docs/plans/audio.md has
-// the design.
+// offline and replays mix the same samples.
 //
 // Two timelines meet here. Lane 0 (the game) writes commands into the
 // mixer's ring and reads its status; the audio thread renders: it applies

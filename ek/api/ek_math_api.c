@@ -1,5 +1,5 @@
 // ek.h's math typesetting, formula morphing, ek_ui_math, and 2D<->3D shape/mesh
-// morphing glue (docs/plans/math.md).
+// morphing glue.
 //
 // Wires the pure L2 math typesetter (ek/math/) to ek/text/'s OpenType MATH
 // table & Slug renderer, and bridges vector shapes (ek/vector/) with 3D meshes

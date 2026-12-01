@@ -3,7 +3,7 @@
 
 #include "ek.h"
 
-// The UI: immediate-mode code, a retained cache (docs/plans/ui.md).
+// The UI: immediate-mode code, a retained cache.
 // One framework for developer tools (like Dear ImGui) and for game UI.
 //
 // Every frame the program builds a tree of boxes (ek_ui_button(ui, "Play")

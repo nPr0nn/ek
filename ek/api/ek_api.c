@@ -42,7 +42,7 @@ struct ek {
   ek_slug_store_t *slug;      // NULL: no GPU buffer for it (all text through the atlas)
   ek_font_t builtin_fonts[EK_FONT_BUILTIN_COUNT];
   ek_font_t math_font;        // Latin Modern Math, loaded on demand by ek_font_math(e)
-  // Step 6: monitors (read at open and on changes), waiting, text input, key labels.
+  // Monitors (read at open and on changes), waiting, text input, key labels.
   ek_monitor_t monitors[EK_MONITOR_MAX];
   u32 monitor_count;
   f32 wait_seconds;   // ek_frame_wait_events; 0: never wait
@@ -50,7 +50,7 @@ struct ek {
   bool mouse_relative; // ek_mouse_set_relative: deltas are device motion, left unscaled
   u32 open_width, open_height; // the window's size as asked for, logical: a canvas's default size
   c8 key_labels[EK_KEY_COUNT][24];
-  // Step 7: request handles over the platform's IO slots (ek_files_api.c).
+  // Request handles over the platform's IO slots (ek_files_api.c).
   u32 io_gen[EK_IO_SLOTS];
   bool io_live[EK_IO_SLOTS];   // a request holds the slot
   bool io_forget[EK_IO_SLOTS]; // freed while pending: give the slot back when it finishes
@@ -804,7 +804,7 @@ const ek_input_t *ek_input(ek_t *e) {
 }
 
 // ---------------------------------------------------------------------------
-// Step 6: window extras, monitors, waiting, URLs, text input, key labels, drops
+// Window extras, monitors, waiting, URLs, text input, key labels, drops
 
 // Logical units (ek.h) and the pixels platforms take: one divisor, the
 // window's content scale, so positions, sizes and monitor rects add up.

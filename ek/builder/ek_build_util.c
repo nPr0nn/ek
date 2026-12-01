@@ -2,6 +2,9 @@
 //
 // Unity fragment of ek_build.c.
 
+static void ek_build_catch_interrupt(bool on);
+static sp_str_t ek_build_ending(ek_build_t *b, s32 code);
+
 #if defined(SP_WIN32)
 static u32 ek_build_cores(void) {
   SYSTEM_INFO info;
@@ -129,18 +132,19 @@ s32 ek_build_exec_args(ek_build_t *b, ek_build_strs_t args, const c8 *env, sp_st
     if (eq <= 0 || n == SP_PS_MAX_ENV) continue;
     config.env.extra[n++] = (sp_env_var_t){ sp_str_sub(vars[i], 0, eq), sp_str_sub(vars[i], eq + 1, (s32)vars[i].len - eq - 1) };
   }
+  ek_build_catch_interrupt(true);
   sp_ps_t ps = sp_ps_create(b->mem, config);
-  if (!ps.os) {
-    sp_log_err("can't run {}", EK_STR(args[0]));
-    return 127;
-  }
-  sp_ps_status_t status = sp_ps_wait(&ps);
-  if (status.exit_code < 0) sp_log_err("{} was stopped by signal {}", EK_STR(args[0]), sp_fmt_int(-status.exit_code));
-  return status.exit_code < 0 ? 128 - status.exit_code : status.exit_code;
+  s32 code = ps.os ? sp_ps_wait(&ps).exit_code : 127;
+  ek_build_catch_interrupt(false);
+  if (!ps.os) EK_ERROR(b, "can't start {}", EK_STR(args[0]));
+  return code < 0 ? 128 - code : code;
 }
 
 s32 ek_build_exec(ek_build_t *b, const c8 *command, const c8 *env) {
-  return ek_build_exec_args(b, ek_build_words(b, command), env, b->root);
+  ek_build_strs_t args = ek_build_words(b, command);
+  s32 code = ek_build_exec_args(b, args, env, b->root);
+  if (code > 128) EK_ERROR(b, "{} {}", EK_STR(args[0]), EK_STR(ek_build_ending(b, code)));
+  return code;
 }
 
 void ek_build_spawn(ek_build_t *b, ek_build_strs_t args) {

@@ -471,7 +471,7 @@ static ek_render_fill_part_t ek_fill_part(const ek_affine_t *xf, f32 x0, f32 y0,
   return p;
 }
 
-// Slug costs ~11x a plain shape per pixel (perf.md), so a big fill is cut
+// Slug costs ~11x a plain shape per pixel, so a big fill is cut
 // into cells of about EK_FILL_CELL screen pixels: cells a curve (grown by the
 // edge's margin) may touch evaluate curves, the others are wholly in (solid)
 // or out (skipped), one test per run; each row's runs of a kind are one quad.

@@ -1,5 +1,5 @@
-// Sample 22: motion, the 3Blue1Brown feel without the math (math.md's phase
-// A). One timeline, rebuilt every frame from the same calls at the time shown:
+// Sample 22: motion, the 3Blue1Brown feel without the math.
+// One timeline, rebuilt every frame from the same calls at the time shown:
 //   Write       text whose outlines draw themselves in, then fill (manim's Write)
 //   Transform   a circle into a square into a star and back (shape morphs)
 //   Morph       one word into another (their glyphs' outlines)

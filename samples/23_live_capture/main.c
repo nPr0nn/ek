@@ -1,4 +1,4 @@
-// Sample 23: live video capture (video.md, phase 3). Interactive visual +
+// Sample 23: live video capture. Interactive visual +
 // audio playground with real-time OBS-style recording:
 //   - 4-slot async GPU readback ring (zero GPU stalls)
 //   - wide RGBA/BGRA -> I420 conversion across all lanes

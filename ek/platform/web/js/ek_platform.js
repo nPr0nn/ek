@@ -356,7 +356,7 @@ export function createPlatform(canvas, options = {}) {
     },
 
     /**
-     * Web video capture (video.md phase 5): canvas.captureStream + AudioWorklet track -> MediaRecorder.
+     * Web video capture: canvas.captureStream + AudioWorklet track -> MediaRecorder.
      * Downloads the recorded file when stopped.
      * @param {number} namePtr @param {number} nameLen @param {number} withAudio @param {number} quality
      */

@@ -11,6 +11,9 @@ static s32 ek_build_find_job(ek_build_t *b, sp_str_t out) {
 u32 ek_build_add(ek_build_t *b, ek_build_job_t job) {
   if (!job.inputs) job.inputs = ek_build_list(b);
   if (!job.args) job.args = ek_build_list(b);
+  if (!job.verb) job.verb = sp_da_size(job.args) ? "make" : "copy";
+  if (!job.label.len) job.label = job.out;
+  if (sp_str_starts_with(job.label, EK_S("./"))) job.label = sp_str_sub(job.label, 2, (s32)job.label.len - 2);
   if (!b->planning) {
     sp_da_push(b->declared, job);
     return 0;
@@ -40,7 +43,7 @@ void ek_build_push_common(ek_build_t *b, ek_build_strs_t *flags) {
 sp_str_t ek_build_add_compile(ek_build_t *b, sp_str_t source, sp_str_t name, ek_build_strs_t flags, const c8 *suffix) {
   sp_str_t out = EK_F(b, "{}/obj/{}{}", EK_STR(b->out), EK_STR(name), EK_CSTR(suffix));
   ek_build_job_t s = { .out = out, .depfile = EK_F(b, "{}/obj/{}.d", EK_STR(b->out), EK_STR(name)), .color = true,
-                       .inputs = ek_build_list(b), .args = ek_build_words(b, "clang") };
+                       .verb = "compile", .label = source, .inputs = ek_build_list(b), .args = ek_build_words(b, "clang") };
   ek_build_push_all(&s.args, flags);
   ek_build_push_words(b, &s.args, EK_S("-MD -MF"));
   sp_da_push(s.args, s.depfile);
@@ -94,12 +97,12 @@ static void ek_build_job_done(ek_build_t *b, ek_build_job_t *s) {
   b->built++;
 }
 
-static bool ek_build_job_copy(const ek_build_job_t *s) {
+static bool ek_build_job_copy(ek_build_t *b, const ek_build_job_t *s) {
   sp_mem_arena_t *arena = sp_mem_arena_new(sp_mem_os_new());
   sp_str_t bytes = {0};
   bool ok = sp_fs_read(sp_mem_arena_as_allocator(arena), s->inputs[0], &bytes) == SP_OK && ek_build_write(s->out, bytes);
   sp_mem_arena_destroy(arena);
-  if (!ok) sp_log_err("can't copy {} to {}", EK_STR(s->inputs[0]), EK_STR(s->out));
+  if (!ok) EK_ERROR(b, "can't copy {} to {}", EK_STR(s->inputs[0]), EK_STR(s->out));
   return ok;
 }
 
@@ -110,7 +113,7 @@ static void ek_build_job_start(ek_build_t *b, ek_build_job_t *s) {
   s->timer = sp_tm_now_point();
   if (!sp_da_size(s->args)) {
     s->state = EK_STEP_FAILED;
-    if (ek_build_job_copy(s)) ek_build_job_done(b, s);
+    if (ek_build_job_copy(b, s)) ek_build_job_done(b, s);
     else b->failed++;
     return;
   }
@@ -120,7 +123,7 @@ static void ek_build_job_start(ek_build_t *b, ek_build_job_t *s) {
   if (s->color && b->color) sp_da_push(args, EK_S("-fcolor-diagnostics"));
   if (b->verbose) {
     sp_str_t line = sp_str_join_n(b->mem, s->args, (u32)sp_da_size(s->args), EK_S(" "));
-    sp_log("{}", EK_STR(line));
+    ek_build_say(b, EK_BUILD_DIM, line);
   }
   s->log_path = EK_F(b, "{}.log", EK_STR(s->out));
   sp_ps_config_t config = { .command = args[0] };
@@ -140,19 +143,26 @@ static void ek_build_job_start(ek_build_t *b, ek_build_job_t *s) {
 static void ek_build_job_finish(ek_build_t *b, ek_build_job_t *s, s32 exit_code) {
   if (s->ps.os) sp_ps_free(&s->ps);
   if (s->log_fd != SP_SYS_INVALID_FD) sp_sys_close(s->log_fd);
-  f64 seconds = (f64)sp_tm_point_diff(sp_tm_now_point(), s->timer) * 1e-9;
   bool ok = exit_code == 0 && ek_build_has_file(s->out);
-  u64 tenths = (u64)(seconds * 10.0 + 0.5);
-  if (ok) sp_log("  {}.{} s  {}", sp_fmt_uint(tenths / 10), sp_fmt_uint(tenths % 10), EK_STR(s->out));
-  else sp_log("FAILED    {}", EK_STR(s->out));
+  if (b->interrupted && !ok) { // Ctrl+C ended it: not a failure of its own
+    sp_fs_remove_file(s->log_path);
+    s->state = EK_STEP_SKIPPED;
+    return;
+  }
   sp_str_t log = {0};
-  if (sp_fs_read(b->mem, s->log_path, &log) == SP_OK && log.len) sp_log("{}", EK_STR(sp_str_trim_right(log)));
+  sp_fs_read(b->mem, s->log_path, &log);
   sp_fs_remove_file(s->log_path);
+  if (!ok) EK_ERROR(b, "{} {}", EK_CSTR(s->verb), EK_STR(s->label));
+  else if (!b->live || b->verbose) EK_SAY(b, "  {} {} ({})", EK_CSTR(s->verb), EK_STR(s->label), EK_STR(ek_build_time(b, ek_build_seconds(s->timer))));
+  else if (log.len) EK_SAY(b, "{} {}", EK_CSTR(s->verb), EK_STR(s->label));
+  if (log.len) EK_SAY(b, "{}", EK_STR(sp_str_trim_right(log)));
   if (ok) {
     ek_build_job_done(b, s);
     return;
   }
-  if (!log.len) sp_log("  {}: exit code {} (is it installed?)", EK_STR(s->args[0]), sp_fmt_int(exit_code));
+  if (exit_code == 0) EK_SAY(b, "  {} worked, but didn't write {}", EK_STR(s->args[0]), EK_STR(s->out));
+  else if (exit_code == 127 && !ek_build_on_path(b, s->args[0])) EK_SAY(b, "  {} isn't installed (or isn't on PATH)", EK_STR(s->args[0]));
+  else if (!log.len) EK_SAY(b, "  {} said nothing; exit code {}", EK_STR(s->args[0]), sp_fmt_int(exit_code));
   s->state = EK_STEP_FAILED;
   b->failed++;
 }
@@ -182,7 +192,11 @@ static bool ek_build_run_jobs(ek_build_t *b) {
     }
   }
   ek_build_low_priority(true);
+  ek_build_catch_interrupt(true);
+  b->interrupted = false;
+  b->said = start;
   for (;;) {
+    b->interrupted = b->interrupted || ek_build_interrupted();
     bool progress = false;
     u32 running = 0, waiting = 0;
     sp_da_for(b->jobs_list, i) if (b->jobs_list[i].state == EK_STEP_RUNNING) {
@@ -196,6 +210,8 @@ static bool ek_build_run_jobs(ek_build_t *b) {
       progress = true;
     }
     sp_da_for(b->jobs_list, i) if (b->jobs_list[i].state == EK_STEP_WAITING) {
+      if (b->interrupted) break;
+      ek_build_bar(b, start);
       ek_build_job_t *s = &b->jobs_list[i];
       bool ready = true, broken = false;
       sp_da_for(s->after, k) {
@@ -217,31 +233,38 @@ static bool ek_build_run_jobs(ek_build_t *b) {
           progress = true;
           continue;
         }
-        if (b->verbose) sp_log("{}: {}", EK_STR(s->out), EK_STR(why));
+        if (b->verbose) EK_SAY(b, "{}: {}", EK_STR(s->out), EK_STR(why));
         ek_build_job_start(b, s);
         if (s->state == EK_STEP_RUNNING) running++;
         progress = true;
       }
     }
+    if (b->interrupted && !running) break;
     if (!running && !progress) {
-      if (waiting) sp_log_err("{} steps wait for each other", sp_fmt_uint(waiting));
+      if (waiting) EK_ERROR(b, "{} steps wait for each other", sp_fmt_uint(waiting));
       b->failed += waiting;
       break;
     }
+    ek_build_bar(b, start);
     if (!progress) sp_os_sleep_ms(2);
   }
+  ek_build_bar_clear(b);
+  ek_build_catch_interrupt(false);
   ek_build_low_priority(false);
   if (b->built || b->failed) ek_build_db_save(b);
-  u64 ms = sp_tm_point_diff(sp_tm_now_point(), start) / 1000000u;
-  u32 skipped = 0;
+  if (b->interrupted) {
+    EK_SAY(b, "Stopped. The next build carries on from here.");
+    sp_sys_exit(130);
+  }
+  u32 total = (u32)sp_da_size(b->jobs_list), skipped = 0;
   sp_da_for(b->jobs_list, i) skipped += b->jobs_list[i].state == EK_STEP_SKIPPED;
+  sp_str_t time = ek_build_time(b, ek_build_seconds(start));
   if (b->failed) {
-    sp_log("{} {}: {} failed, {} not tried", EK_CSTR(ek_build_target_names[b->target]), EK_CSTR(ek_build_mode_names[b->mode]), sp_fmt_uint(b->failed),
-           sp_fmt_uint(skipped));
+    ek_build_say(b, EK_BUILD_BAD, EK_F(b, "the build failed: {} of {} steps went wrong, {} weren't tried", sp_fmt_uint(b->failed), sp_fmt_uint(total), sp_fmt_uint(skipped)));
+  } else if (!b->built) {
+    ek_build_say(b, EK_BUILD_DIM, EK_F(b, "Up to date: 0 of {} steps to do ({}, {})", sp_fmt_uint(total), EK_STR(b->out), EK_STR(time)));
   } else {
-    sp_log("{} {}: {} of {} steps in {} ms, in {}/", EK_CSTR(ek_build_target_names[b->target]), EK_CSTR(ek_build_mode_names[b->mode]), sp_fmt_uint(b->built),
-           sp_fmt_uint(sp_da_size(b->jobs_list)), sp_fmt_uint(ms), EK_STR(b->out));
+    ek_build_say(b, EK_BUILD_GOOD, EK_F(b, "Done: {} of {} steps in {} ({})", sp_fmt_uint(b->built), sp_fmt_uint(total), EK_STR(time), EK_STR(b->out)));
   }
   return !b->failed;
 }
-

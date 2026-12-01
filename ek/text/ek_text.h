@@ -8,7 +8,7 @@
 
 // Text, the L2 service: fonts, glyph outlines, shaping, line layout and glyph
 // rasterizing. No GPU and no OS: the API layer reads font files and draws
-// what this produces (docs/plans/text.md).
+// what this produces.
 //
 // Units. Everything here is in ems (the font's size: 1.0 = one em), so a
 // shaped or laid-out string is the same at every size; multiply by the pixel

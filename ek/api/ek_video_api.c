@@ -1,4 +1,4 @@
-// ek.h's video playback (docs/plans/video.md, phase 4): MPEG-1 video
+// ek.h's video playback: MPEG-1 video
 // and MP2 audio (.mpg) via video/ek_mpeg1.c (pl_mpeg).
 //
 // Each video keeps its own arena (file copy + RGBA8 staging buffer), an

@@ -391,7 +391,7 @@ void ek_platform_log_write(ek_log_level_t level, sp_str_t line) {
 
 // ---------------------------------------------------------------------------
 // shortcut: blocking read on the calling thread; move to overlapped requests
-// on the IO timeline (asset/ek_stream.c) with the asset milestone.
+// on the IO timeline when assets stream.
 // Opens path for reading; INVALID_HANDLE_VALUE and *err on failure.
 static HANDLE ek_win32_open_read(const wchar_t *path, ek_err_t *err) {
   HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,

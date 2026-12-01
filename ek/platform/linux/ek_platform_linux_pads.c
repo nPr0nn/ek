@@ -9,7 +9,7 @@
 //   (BTN_SOUTH ...); rumble through force feedback. Drivers disagree on
 //   BTN_NORTH/BTN_WEST: Sony and Nintendo drivers put NORTH on top as the
 //   kernel documents, xpad and hid-generic report the Xbox X button there,
-//   so the two swap for those until the controller database (roadmap 8).
+//   so the two swap for those until there is a controller database.
 // - A node of a pad already read through hidraw is skipped.
 // - Hotplug: a rescan every half second, plus one on any inotify change in
 //   /dev/input or /dev. inotify alone isn't enough: devtmpfs doesn't report

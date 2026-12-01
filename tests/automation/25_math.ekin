@@ -1,4 +1,4 @@
-# Sample 25 (math, phases B and C): the formula tab at fixed moments (Euler's identity writing itself in, then
+# Sample 25 (math): the formula tab at fixed moments (Euler's identity writing itself in, then
 # the Pythagoras morph), shape <-> text <-> formula morphs, the 3D mesh morph, and the LaTeX studio with the
 # Cases preset clicked. Pure functions of time on fixed dt: the same pixels on 1 and all lanes. Used by run.sh.
 0 resize 1280 720

@@ -1,8 +1,7 @@
 // Controls for apps (ek_ui.h): tones, sized and bold text, cards, metrics,
 // badges, chips, avatars, a segmented control, sidebar items, a stepper,
 // stars, alerts, a calendar, toasts and a command palette. What CUI's demo
-// screens are made of (docs/plans/ui-apps.md), built from boxes like
-// the other widgets and skinned by kind. Pure, like the core. Unity fragment
+// screens are made of, built from boxes like the other widgets and skinned by kind. Pure, like the core. Unity fragment
 // after ek_ui_table.c.
 
 #define EK_UI_TOAST_LIFE 4.0f  // seconds of game time on screen

@@ -18,19 +18,21 @@ static void tool(ek_build_t *b, const c8 *name, const c8 *help, const c8 *source
 // The unit tests: as a program, under Wine, or as threaded wasm in Node.
 static s32 run_tests(ek_build_t *b, const ek_build_program_t *p, ek_build_strs_t args) {
   if (ek_build_target(b) != EK_BUILD_WEB) return ek_build_run_game(b, p, args);
+  if (!ek_build_need(b, "node", "the web build's tests run in Node.js")) return 127;
   return ek_build_exec(b, ek_build_text(b, "node tests/wasm_threads/run_tests.mjs {}", sp_fmt_cstr(ek_build_out(b, ""))), NULL);
 }
 
-// Everything, the unit tests, then the automation checks. "All lanes" there is what EK_LANES says, 2 if it doesn't:
+// Everything, the unit tests, then the automation checks, with the sanitizers (-verification). "All lanes" there is what EK_LANES says, 2 if it doesn't:
 // the machine stays usable.
 static s32 check(ek_build_t *b, ek_build_strs_t args) {
   (void)args;
-  if (ek_build_target(b) != EK_BUILD_LINUX || ek_build_mode(b) != EK_BUILD_DEV) {
-    sp_log_err("check runs on the Linux dev build");
+  if (ek_build_target(b) != EK_BUILD_LINUX) {
+    sp_log_err("check runs on Linux builds only");
     return 2;
   }
+  if (ek_build_mode(b) != EK_BUILD_VERIFICATION) return ek_build_rerun(b, EK_BUILD_VERIFICATION);
   if (!ek_build_make(b, NULL)) return 1;
-  s32 code = ek_build_exec(b, "out/linux/ek_tests", NULL);
+  s32 code = ek_build_exec(b, ek_build_out(b, "ek_tests"), NULL);
   if (code) return code;
   bool lanes = sp_os_env_get(sp_str_lit("EK_LANES")).len > 0;
   return ek_build_exec(b, "nice -n 15 tests/automation/run.sh", lanes ? NULL : "EK_LANES=2");

@@ -356,7 +356,7 @@ static inline ek_affine_t ek_affine_make(f32 x, f32 y, f32 degrees, f32 sx, f32 
 
 
 // ---------------------------------------------------------------------------
-// 3D. Conventions (glTF's, see docs/plans/renderer-3d.md):
+// 3D. Conventions (glTF's):
 // - right-handed, +Y up, cameras look down -Z;
 // - ek_mat4_t is column-major, m[column][row], and transforms column vectors
 //   (v' = M v), so M = A * B applies B first; the memory layout Slang takes

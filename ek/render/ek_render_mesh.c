@@ -1,5 +1,4 @@
-// The 3D renderer: see the 3D section of ek_render.h and
-// docs/plans/renderer-3d.md. A unity fragment after ek_render.c,
+// The 3D renderer: see the 3D section of ek_render.h. A unity fragment after ek_render.c,
 // whose frame calls the ek_render3d_* functions here.
 //
 // Recording, on any lane inside a scene: a mesh draw (or a debug line)

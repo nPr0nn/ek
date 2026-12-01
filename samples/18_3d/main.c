@@ -15,7 +15,7 @@
 //   F           fly camera instead (hold right to look, WASD QE, shift faster)
 //   1           shadows on/off        2   the spiral       3   debug lines
 //   4           MSAA on/off           5   the sky (image-based lighting)
-//   6           the spiral's size: 2k, 10k, 100k cubes (the 3D numbers in perf.md)
+//   6           the spiral's size: 2k, 10k, 100k cubes
 //   7           render scale: 1, 0.75, 0.5 of the window (a slow GPU at fullscreen)
 //   P           pause the animation   H   the panel        Esc quit
 //

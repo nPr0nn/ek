@@ -11,6 +11,11 @@
 #define EK_STR(s) sp_fmt_str(s)
 #define EK_CSTR(s) sp_fmt_cstr(s)
 #define EK_F(b, ...) (sp_fmt((b)->mem, __VA_ARGS__).value)
+// Messages (ek_build_say.c): everything the builder says goes through these, so the loading bar stays whole.
+#define EK_SAY(b, ...) ek_build_say((b), EK_BUILD_PLAIN, EK_F((b), __VA_ARGS__))
+#define EK_ERROR(b, ...) ek_build_say((b), EK_BUILD_BAD, EK_F((b), __VA_ARGS__))
+
+typedef enum { EK_BUILD_PLAIN, EK_BUILD_GOOD, EK_BUILD_BAD, EK_BUILD_DIM } ek_build_tone_t;
 
 typedef enum { EK_STEP_WAITING, EK_STEP_RUNNING, EK_STEP_DONE, EK_STEP_FAILED, EK_STEP_SKIPPED } ek_build_state_t;
 
@@ -20,6 +25,8 @@ typedef struct {
   ek_build_strs_t inputs; // known beforehand
   sp_da(u32) after;       // steps whose output it reads
   sp_str_t depfile;       // what else it read, written by the compiler
+  const c8 *verb;         // what it says it is doing: "compile"
+  sp_str_t label;         // and to what; NULL and empty: worked out from the command
   bool color;             // takes -fcolor-diagnostics
   ek_build_state_t state;
   sp_ps_t ps;
@@ -49,9 +56,15 @@ typedef struct {
   ek_build_command_fn *fn;
 } ek_build_command_t;
 
+typedef struct {
+  const c8 *name, *help;
+} ek_build_flag_t;
+
 struct ek_build {
   sp_mem_t mem;
   // The command line.
+  int argc;
+  char **argv;
   ek_build_target_t target;
   ek_build_mode_t mode;
   u32 jobs, port;
@@ -59,11 +72,16 @@ struct ek_build {
   ek_build_strs_t words;   // the command, names and unclaimed options, in order
   ek_build_strs_t rest;    // after --
   ek_build_strs_t defines; // -D
-  sp_str_t help_flags;     // ek_build_flag's, for help
+  sp_da(ek_build_flag_t) flags; // ek_build_flag's, for help
   // Where.
   sp_str_t root, start_dir, exe;
+  sp_str_t me; // the program's name: "build"
   sp_str_t out; // out/linux
-  bool color;
+  // The terminal.
+  bool color, live; // live: there is a loading bar
+  bool bar_shown;
+  sp_tm_point_t bar_drawn, said;
+  bool explained; // why a name wasn't found has been said
   // What there is.
   sp_da(ek_build_program_t *) programs;
   sp_da(ek_build_command_t) commands;
@@ -82,6 +100,7 @@ struct ek_build {
   sp_str_ht(ek_build_file_t) files;
   bool loaded;
   u32 built, failed;
+  bool interrupted;
 };
 
 // ek_build_util.c
@@ -99,6 +118,9 @@ sp_err_t        ek_build_move(sp_str_t from, sp_str_t to);
 const c8       *ek_build_cstr(ek_build_t *b, sp_str_t s);
 s32             ek_build_exec_args(ek_build_t *b, ek_build_strs_t args, const c8 *env, sp_str_t cwd);
 void            ek_build_spawn(ek_build_t *b, ek_build_strs_t args); // and don't wait
+
+// ek_build_say.c
+void ek_build_say(ek_build_t *b, ek_build_tone_t tone, sp_str_t text);
 
 // ek_build_state.c
 ek_build_file_t *ek_build_file(ek_build_t *b, sp_str_t path);

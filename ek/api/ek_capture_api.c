@@ -1,4 +1,4 @@
-// ek.h's video capture (docs/plans/video.md, phases 1–3): every frame
+// ek.h's video capture: every frame
 // ek_draw_end shows, read back, turned into YUV 4:2:0 across lanes, encoded
 // (H.264, video/ek_h264.c) and kept with its sound until the end writes the
 // movie (video/ek_mp4.c, faststart):

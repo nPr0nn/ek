@@ -175,7 +175,7 @@ void ek_render_view_transform(ek_render_t *r, f32 *scale, f32 *rotation);
 void ek_render_quad(ek_render_t *r, ek_vec2_t a, ek_vec2_t b, ek_vec2_t c, ek_vec2_t d, ek_color_t color);
 
 // ---------------------------------------------------------------------------
-// Vector shapes (docs/plans/vector-2d.md): distances evaluated per
+// Vector shapes: distances evaluated per
 // pixel, so they are exact at any zoom. Antialiased unless the lane's state
 // says otherwise (hard edges, sampled at pixel centres).
 bool ek_render_set_antialias(ek_render_t *r, bool on); // returns the previous one
@@ -294,8 +294,7 @@ void ek_render_fill(ek_render_t *r, const ek_render_fill_part_t *parts, u32 coun
 void ek_render_rect(ek_render_t *r, ek_rect_t rect, ek_color_t color);
 
 // ---------------------------------------------------------------------------
-// 3D (docs/plans/renderer-3d.md and renderer-3d-v2.md; ek_math.h's
-// conventions: right-handed, +Y up, reverse-Z). A scene is a block of 3D
+// 3D (ek_math.h's conventions: right-handed, +Y up, reverse-Z). A scene is a block of 3D
 // draws through one camera into a viewport of the current view's target: it
 // renders before that target's 2D pass (shadow map, then a 4x MSAA HDR pass
 // with depth), and its image is a sprite of the 2D pass (tonemapped,

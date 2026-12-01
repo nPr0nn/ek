@@ -4,7 +4,7 @@
 #include "base/ek_math.h"
 
 // Animation, the L2 service: easing curves, tweens and timelines, pure
-// functions of time (docs/plans/math.md, phase A). Nothing here
+// functions of time. Nothing here
 // keeps a clock: a timeline is rebuilt every frame from the same calls at
 // the frame's time (ek_time, or a scrubbed one), so a sequence is
 // deterministic, replayable, scrubbable and capturable to video frame by

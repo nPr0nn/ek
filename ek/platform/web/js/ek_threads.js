@@ -1,8 +1,8 @@
 // @ts-check
 /// <reference lib="dom" />
 /// <reference lib="esnext" />
-// The main-thread side of the wasm threads runtime (see ek_platform_web.c and
-// docs/plans/wasm-threads.md). It makes the shared memory and starts
+// The main-thread side of the wasm threads runtime (see
+// ek_platform_web.c). It makes the shared memory and starts
 // the pool of workers that run lanes. Works in browsers and in Node (tests).
 //
 // Workers start asynchronously, so the pool starts before the engine and the

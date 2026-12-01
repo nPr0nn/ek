@@ -5,7 +5,7 @@
 
 // Input scripts: frames of input as text. One format for recordings
 // (EK_RECORD writes one), replays (EK_REPLAY plays one back) and the scripts
-// people and agents write by hand, so a recording can be read, diffed and
+// people write by hand, so a recording can be read, diffed and
 // edited like any script.
 //
 //   # a comment, to the end of the line

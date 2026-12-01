@@ -603,7 +603,7 @@ typedef enum {
 
 // Where saves go, before the first save request: the organisation and game
 // names (the user directory above; on the web, the IndexedDB database), or a
-// directory that overrides both (EK_SAVE_DIR: tests, agents). Unset, the
+// directory that overrides both (EK_SAVE_DIR: tests). Unset, the
 // game is the executable's name (the web: the page's sample).
 void ek_platform_io_set_app(ek_platform_t *p, sp_str_t org, sp_str_t app);
 void ek_platform_io_set_dir(ek_platform_t *p, sp_str_t dir);

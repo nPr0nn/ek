@@ -113,7 +113,7 @@ struct ek_x11 {
 
   bool key_held[256]; // by X keycode: a press while held is an auto-repeat
 
-  // Step 6.
+  // Key labels and text input.
   void *lib_xkbcommon; // optional: keysyms to Unicode for key labels
   u32 (*xkb_keysym_to_utf32)(u32 keysym);
   bool text_off;       // ek_platform_text_input_stop: keys skip the input method, no TEXT events

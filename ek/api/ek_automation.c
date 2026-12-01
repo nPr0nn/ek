@@ -7,7 +7,7 @@
 //   EK_REPLAY_THEN=live   ...or hand over to the real keyboard and mouse there
 //   EK_SCREENSHOT=60:a.png,120:b.png   PNGs after those frames render
 //   EK_HEADLESS=1         hidden window, offscreen rendering, no vsync (as fast
-//                         as the machine goes): CI and agents
+//                         as the machine goes): CI
 //
 // Input scripts are described in input/ek_input_script.h. A replay is exact
 // when the game reads time only through ek_frame_dt and input only through

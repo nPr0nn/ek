@@ -5,7 +5,7 @@
 #include "base/ek_math.h"
 
 // Pure L2 LaTeX math parser, TeX Appendix G layout engine, and formula morph
-// matcher (docs/plans/math.md).
+// matcher.
 //
 // No GPU, no OS, and no direct include of ek/text/ (obeying the L2 isolation
 // rule): the caller supplies an ek_math_font_iface_t backed by an OpenType

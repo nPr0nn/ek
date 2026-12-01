@@ -6,7 +6,8 @@ project; clang is the only thing it needs.
 ```sh
 clang build.c -o build      # once: it rebuilds itself when build.c or the builder changes
 ./build                     # build what changed
-./build run hello a b       # build one program and run it (arguments after its name are its own)
+./build run hello a b       # build one program and run it
+./build run hello -- -v     # after --, every argument is the program's
 ./build test                # build and run the tests
 ./build list                # what there is
 ./build clean               # ./build clean all
@@ -39,8 +40,8 @@ int main(int argc, char **argv) {
 ```
 
 ```sh
-./build run                 # dev: -O1, AddressSanitizer, UBSan
-./build run -fast           # -O0: the whole engine compiles in about 2 s
+./build run                 # -O0: quick to compile (the engine takes about 5 s, once)
+./build run -verification   # -O1, AddressSanitizer, UBSan: finds hidden bugs
 ./build run -web            # builds for the web, serves it, opens the browser
 ./build run -windows        # Wine, on Linux
 ./build -release            # out/linux-release/
@@ -105,6 +106,27 @@ static s32 deploy(ek_build_t *b, ek_build_strs_t args) {
 for build descriptions that differ by platform. A kind of program the builder doesn't know gets a `.plan` of its own
 (a function that adds its steps) and a `.run`; `ek_build_engine.c` is nothing but that, so read it as the example.
 
+## Modes
+
+| | Flags | For |
+| - | - | - |
+| (nothing) | `-O0` | trying things: quick to compile |
+| `-verification` | `-O1`, AddressSanitizer, UBSan | developing: finds bad memory use and undefined behaviour. Run your tests with it |
+| `-release` | `-O2` | players |
+| `-tsan` | `-O1`, ThreadSanitizer | finding data races (Linux) |
+
+Each has its own folder (`out/linux`, `out/linux-verification`, ...), so switching rebuilds nothing. A command that
+needs one mode starts with `if (ek_build_mode(b) != m) return ek_build_rerun(b, m);`.
+
+## What it says
+
+The builder always answers: a loading bar while steps run (a line every ten seconds when it isn't a terminal), what
+was done or that all was up to date, how the program it ran ended, and for a name or an option it doesn't know, the
+closest ones. A tool that isn't installed is named before anything is built, with where to get it:
+`ek_build_need(b, "python3", "it makes the version header")` does that for yours. Ctrl+C stops a build cleanly; the
+next one carries on. Messages go to standard error, so `./build run hello | sort` sorts only the program's output;
+`NO_COLOR` turns colours off.
+
 ## What is up to date
 
 A step runs again when its command, the compiler's version, the contents of anything it read (headers too) or its
@@ -127,6 +149,7 @@ step's `.args`); the native Windows build is untested.
 | `ek_build_programs.c` | programs, libraries and steps into a build |
 | `ek_build_steps.c` | running steps side by side |
 | `ek_build_state.c` | what is up to date |
+| `ek_build_say.c` | messages, the loading bar, suggestions |
 | `ek_build_cli.c` | options, commands, rebuilding itself |
 | `ek_build_util.c` | strings, files, processes |
 | `ek_build_internal.h` | for `.plan` functions |

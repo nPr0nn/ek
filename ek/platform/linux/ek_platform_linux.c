@@ -401,7 +401,7 @@ void ek_platform_log_write(ek_log_level_t level, sp_str_t line) {
 
 // ---------------------------------------------------------------------------
 // shortcut: blocking read on the calling thread; move to async requests on the
-// IO timeline (asset/ek_stream.c) with the asset milestone.
+// IO timeline when assets stream.
 // Files the kernel writes as they are read report a size that isn't theirs
 // (/proc: 0, /sys: 4096): read those to their end, doubling a buffer (an
 // outgrown one stays in the arena).
@@ -869,7 +869,7 @@ static void ek_linux_pads_poll(ek_platform_t *p);  // ek_platform_linux_pads.c
 static void ek_linux_pads_close(ek_platform_t *p);
 
 // ---------------------------------------------------------------------------
-// Step 6: window extras, monitors, waiting, layouts, text input, URLs, drops.
+// Window extras, monitors, waiting, layouts, text input, URLs, drops.
 
 bool ek_platform_window_position(ek_platform_t *p, s32 *x, s32 *y) {
   *x = *y = 0;

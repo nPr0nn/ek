@@ -3,7 +3,7 @@
 // report parsing and building; the backends move the bytes.
 //
 // Report layouts as documented by the Linux hid-playstation driver and SDL's
-// HIDAPI drivers (references/SDL, read for the protocol, not copied):
+// HIDAPI drivers (read for the protocol, not copied):
 //
 //   DualSense  input:  USB 0x01 (64 bytes, state from byte 1); Bluetooth 0x31 (78, state from byte 2),
 //                      or 0x01 (10) before the pad switches to full reports

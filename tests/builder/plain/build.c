@@ -8,6 +8,11 @@ static s32 say(ek_build_t *b, ek_build_strs_t args) {
   return 7;
 }
 
+static s32 verified(ek_build_t *b, ek_build_strs_t args) {
+  if (ek_build_mode(b) != EK_BUILD_VERIFICATION) return ek_build_rerun(b, EK_BUILD_VERIFICATION);
+  return ek_build_make(b, "hello") && sp_da_size(args) == 1 ? 5 : 1;
+}
+
 int main(int argc, char **argv) {
   ek_build_t *b = ek_build_start(argc, argv);
   bool loud = ek_build_flag(b, "-loud", "shout");
@@ -23,5 +28,6 @@ int main(int argc, char **argv) {
   });
   ek_build_program(b, &(ek_build_program_t){ .name = "check", .sources = { "src/check.c" }, .uses = { "greet" }, .test = true });
   ek_build_command(b, "say", "says what it is given", say);
+  ek_build_command(b, "verified", "a command that needs a mode", verified);
   return ek_build_finish(b);
 }

@@ -11,9 +11,10 @@
 #include "ek_build_internal.h"
 
 const c8 *const ek_build_target_names[EK_BUILD_TARGETS] = { "linux", "windows", "web" };
-const c8 *const ek_build_mode_names[EK_BUILD_MODES] = { "dev", "fast", "release", "tsan" };
+const c8 *const ek_build_mode_names[EK_BUILD_MODES] = { "default", "verification", "release", "tsan" };
 
 #include "ek_build_util.c"
+#include "ek_build_say.c"
 #include "ek_build_state.c"
 #include "ek_build_steps.c"
 #include "ek_build_programs.c"

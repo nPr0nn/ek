@@ -33,7 +33,7 @@ EK_WEB_IMPORT(ek_js_pointer_lock) void ek_js_pointer_lock(u32 on);
 EK_WEB_IMPORT(ek_js_clipboard_write) void ek_js_clipboard_write(const c8 *text, u32 len);
 EK_WEB_IMPORT(ek_js_pads_read) void ek_js_pads_read(void *pads, u32 count);
 EK_WEB_IMPORT(ek_js_pad_rumble) void ek_js_pad_rumble(u32 index, f32 low, f32 high);
-// Step 6: the page's icon (RGBA rows; NULL: the page's own), the canvas's
+// The page's icon (RGBA rows; NULL: the page's own), the canvas's
 // opacity, focus, the screen, key labels, the hidden text field, links, drops.
 EK_WEB_IMPORT(ek_js_set_icon) void ek_js_set_icon(const u8 *rgba, u32 width, u32 height);
 EK_WEB_IMPORT(ek_js_set_opacity) void ek_js_set_opacity(f32 opacity);
@@ -46,7 +46,7 @@ EK_WEB_IMPORT(ek_js_text_input) void ek_js_text_input(u32 on, f32 x, f32 y, f32 
 EK_WEB_IMPORT(ek_js_open_url) u32 ek_js_open_url(const c8 *url, u32 len);
 EK_WEB_IMPORT(ek_js_drop_size) s32 ek_js_drop_size(const c8 *name, u32 len);
 EK_WEB_IMPORT(ek_js_drop_copy) void ek_js_drop_copy(const c8 *name, u32 len, u8 *dst);
-// Step 7: a save request on IndexedDB (database "ek-saves:<db>", the page's
+// A save request on IndexedDB (database "ek-saves:<db>", the page's
 // sample when db is empty). It ends with ek_web_io_alloc (results) and
 // ek_web_io_done.
 EK_WEB_IMPORT(ek_js_io) void ek_js_io(u32 slot, u32 op, const c8 *db, u32 db_len, const c8 *name, u32 name_len,
@@ -479,7 +479,7 @@ void ek_platform_log_write(ek_log_level_t level, sp_str_t line) {
 
 // shortcut: JS fetches every file in data/manifest.txt before the engine
 // starts, and this copies from that; switch to async requests on the IO
-// timeline (fetch with range requests into a pack) with the asset milestone.
+// timeline (fetch with range requests into a pack) when assets stream.
 // No file system on the web. Later: recordings and screenshots through ek_serve.
 ek_err_t ek_platform_file_read(ek_platform_t *p, ek_arena_t *arena, sp_str_t path, sp_mem_slice_t *out) {
   (void)p;
@@ -953,7 +953,7 @@ u32 ek_platform_io_submit(ek_platform_t *p, ek_io_op_t op, sp_str_t name, sp_mem
 // browser finishes IndexedDB writes it has started even as the tab closes.
 
 // ---------------------------------------------------------------------------
-// Step 6
+// Window extras
 
 // No positions on the web: the page lays the canvas out.
 bool ek_platform_window_position(ek_platform_t *p, s32 *x, s32 *y) {

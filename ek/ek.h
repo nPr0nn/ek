@@ -357,7 +357,7 @@ typedef enum {
 // Whose saves: the user directory is <org>/<app> under the OS's data folder
 // ($XDG_DATA_HOME, %APPDATA%). Call before the first save request (after it,
 // a warning and nothing changes); unset, the game is the executable's name.
-// EK_SAVE_DIR=path overrides it (tests, agents).
+// EK_SAVE_DIR=path overrides it (tests).
 void         ek_save_set_app(ek_t *e, const char *org, const char *app);
 ek_request_t ek_save_write(ek_t *e, const char *name, const void *data, u64 size); // copies data now
 ek_request_t ek_save_read(ek_t *e, const char *name);   // EK_ERR_NOT_FOUND: no such save
@@ -792,8 +792,7 @@ typedef enum {
   EK_ALIGN_RIGHT,
 } ek_align_t;
 
-// How glyphs become pixels (docs/plans/text.md). AUTO: the atlas
-// for unrotated text at the target's own scale up to 48 px, Slug otherwise.
+// How glyphs become pixels. AUTO: the atlas for unrotated text at the target's own scale up to 48 px, Slug otherwise.
 typedef enum {
   EK_TEXT_AUTO = 0,
   EK_TEXT_ATLAS, // coverage rasterized at the exact size: the crispest small text
@@ -847,7 +846,7 @@ bool ek_shape_add_text(ek_t *e, ek_shape_t *shape, sp_str_t text, ek_vec2_t posi
 // positioned), ready for ek_morph_make / ek_draw_shape_morph / 3D extrusion.
 ek_shape_t ek_shape_from_text(ek_t *e, ek_arena_t *arena, sp_str_t text, ek_vec2_t position, const ek_text_style_t *style);
 
-// Math typesetting (docs/plans/math.md): LaTeX math rendered through
+// Math typesetting: LaTeX math rendered through
 // Latin Modern Math's OpenType MATH table & Slug (exact curves at any zoom).
 typedef struct {
   ek_font_t font;        // 0: ek_font_math(e) (Latin Modern Math)
@@ -957,7 +956,7 @@ void ek_view_end(ek_t *e);
        EK_SCOPE_VAR(ek_clip_once_); ek_draw_clip((e), EK_SCOPE_VAR(ek_clip_prev_)), EK_SCOPE_VAR(ek_clip_once_) = NULL)
 
 // ---------------------------------------------------------------------------
-// 3D (docs/plans/renderer-3d.md). Right-handed with +Y up, the
+// 3D. Right-handed with +Y up, the
 // camera looking down -Z (glTF's way); ek_math.h has the vectors, matrices,
 // quaternions, bounds and rays. Angles here are degrees.
 //
@@ -1179,7 +1178,7 @@ void ek_draw_billboard_pro(ek_t *e, ek_texture_t texture, ek_rect_t src, ek_vec3
 // node tree), loaded from packaged data with mipmapped textures and drawn in
 // one call (each primitive an instanced mesh draw, so many copies of a model
 // batch). Load and unload on lane 0 outside ek_draw_begin/end; draw inside a
-// 3D view from any lane. Skins and animations are later (milestone 6).
+// 3D view from any lane. No skins or animations yet.
 typedef struct { u32 v; } ek_model_t;
 
 ek_model_t ek_model_load(ek_t *e, const char *path); // 0 (and a log) on failure

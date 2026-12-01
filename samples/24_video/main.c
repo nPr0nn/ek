@@ -1,4 +1,4 @@
-// Sample 24: video playback (video.md, phase 4). MPEG-1 video + MP2 audio
+// Sample 24: video playback. MPEG-1 video + MP2 audio
 // (.mpg) decoded through pl_mpeg (ek/video/ek_mpeg1.c), converted I420 -> RGBA
 // wide across lanes, uploaded into an RGBA8_SRGB texture with zero GPU stalls,
 // and synced to the mixer's audio clock.

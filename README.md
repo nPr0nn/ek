@@ -64,15 +64,15 @@ int main(int argc, char **argv) {
 
 ```sh
 clang build.c -o build      # once: it rebuilds itself when build.c changes
-./build run                 # with AddressSanitizer and UBSan
-./build run -fast           # unoptimised: the whole engine compiles in a few seconds
+./build run                 # the whole engine compiles in about 5 seconds, once
+./build run -verification   # with AddressSanitizer and UBSan: finds hidden bugs
 ./build run -web            # builds for the web, serves it, opens the browser
 ./build -release            # optimised
 ./build -windows            # a Windows .exe, from Linux
 ```
 
 The engine compiles once and your game links it, so after the first build a change takes as long as compiling your
-own code. The builder works for any C project, engine or not: [its guide](ek/builder/README.md).
+own code. Develop with `-verification`: C hides its worst bugs until a sanitizer points at them. The builder works for any C project, engine or not: [its guide](ek/builder/README.md).
 
 ## Try the samples
 
@@ -80,7 +80,7 @@ own code. The builder works for any C project, engine or not: [its guide](ek/bui
 git clone https://github.com/nPr0nn/ek.git
 cd ek
 clang build.c -o build
-./build run -fast 25_math
+./build run 25_math
 ./build list                # all of them
 ./build test                # the unit tests
 ```

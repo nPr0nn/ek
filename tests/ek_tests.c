@@ -1768,7 +1768,7 @@ static void test_field(u32 *failures, ek_text_t *text, ek_font_h font, ek_arena_
 }
 
 
-// Step 6's pure parts: drops through scripts and the snapshot, key labels,
+// The platform's pure parts: drops through scripts and the snapshot, key labels,
 // the URL filter, the event queue's strings.
 static void test_platform_pure(u32 *failures) {
   ek_arena_t *arena = ek_arena_create(EK_MB(4));

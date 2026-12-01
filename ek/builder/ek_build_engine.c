@@ -60,7 +60,7 @@ ek_build_program_t *ek_build_game(ek_build_t *b, const ek_build_game_t *game) {
   *g = *game;
   if (!g->source && g->dir) g->source = ek_build_text(b, "{}/main.c", EK_CSTR(g->dir));
   if (!g->source) {
-    sp_log_err("a game needs a dir or a source");
+    EK_ERROR(b, "a game needs a dir or a source");
     sp_sys_exit(2);
   }
   if (!g->name) g->name = ek_build_cstr(b, sp_fs_get_name(sp_cstr_as_str(g->dir ? g->dir : g->source)));
@@ -83,14 +83,19 @@ static const ek_build_program_t *ek_build_find_game(ek_build_t *b, sp_str_t name
   sp_str_t path = sp_fs_is_absolute(name) ? name : EK_F(b, "{}/{}", EK_STR(b->start_dir), EK_STR(name));
   sp_str_t full = {0};
   if (!ek_build_has_dir(path) || sp_fs_canonicalize_path(b->mem, path, &full) != SP_OK) return SP_NULLPTR;
-  if (!ek_build_has_file(EK_F(b, "{}/main.c", EK_STR(full)))) return SP_NULLPTR;
+  if (!ek_build_has_file(EK_F(b, "{}/main.c", EK_STR(full)))) {
+    EK_ERROR(b, "{} is a folder, but there is no main.c in it", EK_STR(name));
+    b->explained = true;
+    return SP_NULLPTR;
+  }
   sp_str_t base = sp_fs_get_name(full);
   sp_da_for(b->programs, i) if (sp_str_equal_cstr(base, b->programs[i]->name)) {
     // The same folder named by its path, or another program with a taken name (both would be <out>/<name>).
     const ek_build_game_t *g = b->programs[i]->plan == ek_build_plan_game ? b->programs[i]->user : SP_NULLPTR;
     sp_str_t there = {0};
     if (g && g->dir && sp_fs_canonicalize_path(b->mem, sp_cstr_as_str(g->dir), &there) == SP_OK && sp_str_equal(there, full)) return b->programs[i];
-    sp_log_err("{}: there is already a program called {}", EK_STR(full), EK_STR(base));
+    EK_ERROR(b, "{}: there is already a program called {}", EK_STR(full), EK_STR(base));
+    b->explained = true;
     return SP_NULLPTR;
   }
   return ek_build_game(b, &(ek_build_game_t){ .name = ek_build_cstr(b, base), .dir = ek_build_cstr(b, full) });
@@ -115,7 +120,7 @@ static void ek_build_add_shaders(ek_build_t *b, sp_str_t dir, sp_str_t out_dir) 
     sp_str_t stem = sp_fs_get_stem(slang[i]);
     if (sp_str_ends_with(stem, EK_S("_shared"))) continue;
     ek_build_job_t s = { .out = EK_F(b, "{}/{}{}", EK_STR(out_dir), EK_STR(stem), EK_CSTR(web ? ".wgsl" : ".spv")),
-                         .args = ek_build_list(b), .inputs = ek_build_list(b) };
+                         .args = ek_build_list(b), .inputs = ek_build_list(b), .verb = "shader", .label = slang[i] };
     sp_da_push(s.args, ek_build_slangc(b));
     sp_da_push(s.args, slang[i]);
     ek_build_push_words(b, &s.args, web ? EK_S("-target wgsl -o") : EK_S("-target spirv -fvk-use-entrypoint-name -o"));
@@ -137,7 +142,7 @@ static void ek_build_push_dirs(ek_build_t *b, ek_build_engine_t *e, ek_build_str
 // Linux: X11 and Vulkan, loaded at runtime.
 static bool ek_build_plan_linux(ek_build_t *b, ek_build_engine_t *e) {
   if (ek_build_host() != EK_BUILD_LINUX) {
-    sp_log_err("Linux builds are made on Linux");
+    EK_ERROR(b, "Linux builds are made on Linux");
     return false;
   }
   // _DEFAULT_SOURCE: glibc hides MAP_ANONYMOUS and madvise under strict -std=c11.
@@ -152,8 +157,10 @@ static bool ek_build_plan_linux(ek_build_t *b, ek_build_engine_t *e) {
     sp_da_push(e->compile, sp_str_sub(dirs[i], 2, (s32)dirs[i].len - 2));
   }
   const c8 *const modes[EK_BUILD_MODES] = {
-    "-g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all -DEK_DEV", "-g -O0 -DEK_DEV", "-O2",
-    "-g -O1 -fno-omit-frame-pointer -fsanitize=thread -DEK_DEV"
+    [EK_BUILD_DEFAULT] = "-g -O0 -DEK_DEV",
+    [EK_BUILD_VERIFICATION] = "-g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all -DEK_DEV",
+    [EK_BUILD_RELEASE] = "-O2",
+    [EK_BUILD_TSAN] = "-g -O1 -fno-omit-frame-pointer -fsanitize=thread -DEK_DEV",
   };
   ek_build_push_words(b, &e->compile, sp_cstr_as_str(modes[b->mode]));
   return true;
@@ -164,7 +171,7 @@ static bool ek_build_plan_linux(ek_build_t *b, ek_build_engine_t *e) {
 // code (ek_win32_nocrt.c); the C library functions the compiler calls come from ucrtbase.dll, part of every
 // Windows 10/11. Without a CRT there are no stack probes (__chkstk), so every thread's stack is committed in full
 // (/stack). On Windows itself the SDK's headers and libraries are used (a developer prompt sets them up); untested.
-// Dev and fast builds are console programs; release builds are GUI programs.
+// Release builds are GUI programs, the others console programs.
 static bool ek_build_plan_windows(ek_build_t *b, ek_build_engine_t *e) {
   sp_str_t inc = sp_os_env_get(EK_S("WINE_INC"));
   e->wine_lib = sp_os_env_get(EK_S("WINE_LIB"));
@@ -172,7 +179,8 @@ static bool ek_build_plan_windows(ek_build_t *b, ek_build_engine_t *e) {
   if (!e->wine_lib.len) e->wine_lib = EK_S("/usr/lib/wine/x86_64-windows");
   bool cross = ek_build_host() != EK_BUILD_WINDOWS;
   if (cross && (!ek_build_has_dir(EK_F(b, "{}/windows", EK_STR(inc))) || !ek_build_has_file(EK_F(b, "{}/libkernel32.a", EK_STR(e->wine_lib))))) {
-    sp_log_err("Wine's Windows headers or import libraries not found (WINE_INC={}, WINE_LIB={})", EK_STR(inc), EK_STR(e->wine_lib));
+    EK_ERROR(b, "Windows builds need Wine's development files, and they aren't in {} and {}", EK_STR(inc), EK_STR(e->wine_lib));
+    EK_SAY(b, "  install Wine (with its headers), or say where they are with WINE_INC and WINE_LIB");
     return false;
   }
   // Windows 10 APIs; UTF-16 ("W") functions by default; no min/max macros.
@@ -190,7 +198,7 @@ static bool ek_build_plan_windows(ek_build_t *b, ek_build_engine_t *e) {
       sp_da_push(e->compile, dirs[i]);
     }
   }
-  const c8 *const modes[EK_BUILD_MODES] = { "-g -gcodeview -O1 -fno-omit-frame-pointer -DEK_DEV", "-g -gcodeview -O0 -DEK_DEV",
+  const c8 *const modes[EK_BUILD_MODES] = { "-g -gcodeview -O0 -DEK_DEV", "-g -gcodeview -O1 -fno-omit-frame-pointer -DEK_DEV",
                                             "-O2 -g -gcodeview", "" };
   ek_build_push_words(b, &e->compile, sp_cstr_as_str(modes[b->mode]));
   return true;
@@ -205,7 +213,7 @@ static bool ek_build_plan_web(ek_build_t *b, ek_build_engine_t *e) {
   ek_build_push_dirs(b, e, &e->compile);
   sp_da_push(e->compile, EK_S("-isystem"));
   sp_da_push(e->compile, EK_F(b, "{}/platform/web/libc", EK_STR(e->dir)));
-  const c8 *const modes[EK_BUILD_MODES] = { "-g -O1 -DEK_DEV", "-g -O0 -DEK_DEV", "-O2", "" };
+  const c8 *const modes[EK_BUILD_MODES] = { "-g -O0 -DEK_DEV", "-g -O1 -DEK_DEV", "-O2", "" };
   ek_build_push_words(b, &e->compile, sp_cstr_as_str(modes[b->mode]));
   ek_build_push_all(&e->compile_st, e->compile);
   sp_da_push(e->compile, EK_S("-matomics"));
@@ -213,6 +221,18 @@ static bool ek_build_plan_web(ek_build_t *b, ek_build_engine_t *e) {
   ek_build_add_copy_dir(b, EK_F(b, "{}/platform/web/js", EK_STR(e->dir)), EK_F(b, "{}/js", EK_STR(b->out)));
   ek_build_add_copy_dir(b, EK_F(b, "{}/gpu/webgpu/js", EK_STR(e->dir)), EK_F(b, "{}/js", EK_STR(b->out)));
   return true;
+}
+
+// What the steps run, checked before any of them does: all that is missing is said at once.
+static bool ek_build_engine_tools(ek_build_t *b) {
+  bool ok = ek_build_need(b, ek_build_cstr(b, ek_build_slangc(b)),
+                          "the Slang shader compiler: https://github.com/shader-slang/slang/releases; put it on PATH, in tools/bin/, or in SLANGC");
+  if (b->target == EK_BUILD_WEB) ok = ek_build_need(b, "wasm-ld", "it comes with LLVM's lld (often a package called lld)") && ok;
+  if (b->target == EK_BUILD_WINDOWS) {
+    ok = ek_build_need(b, "lld-link", "it comes with LLVM's lld (often a package called lld)") && ok;
+    ok = ek_build_need(b, "llvm-rc", "it comes with LLVM") && ok;
+  }
+  return ok;
 }
 
 // What every game of this build shares.
@@ -224,6 +244,7 @@ static bool ek_build_plan_engine(ek_build_t *b, ek_build_engine_t *e) {
   e->compile_st = ek_build_words(b, EK_BUILD_WARNINGS);
   e->ready = b->target == EK_BUILD_LINUX ? ek_build_plan_linux(b, e) : b->target == EK_BUILD_WINDOWS ? ek_build_plan_windows(b, e)
                                                                                                     : ek_build_plan_web(b, e);
+  e->ready = e->ready && ek_build_engine_tools(b);
   if (!e->ready) return false;
   ek_build_strs_t *lists[2] = { &e->compile, &e->compile_st };
   for (u32 i = 0; i < 2; i++) {
@@ -271,8 +292,8 @@ static ek_build_strs_t ek_build_game_objects(ek_build_t *b, ek_build_engine_t *e
 }
 
 static void ek_build_link_linux(ek_build_t *b, const ek_build_program_t *p, const ek_build_game_t *g, ek_build_strs_t objects) {
-  const c8 *const sanitizers[EK_BUILD_MODES] = { "-fsanitize=address,undefined", "", "", "-fsanitize=thread" };
-  ek_build_job_t s = { .out = ek_build_program_path(b, p), .args = ek_build_words(b, "clang"), .inputs = objects };
+  const c8 *const sanitizers[EK_BUILD_MODES] = { "", "-fsanitize=address,undefined", "", "-fsanitize=thread" };
+  ek_build_job_t s = { .verb = "link", .out = ek_build_program_path(b, p), .args = ek_build_words(b, "clang"), .inputs = objects };
   if (ek_build_is_file("/usr/bin/ld.lld")) sp_da_push(s.args, EK_S("-fuse-ld=lld"));
   ek_build_push_words(b, &s.args, sp_cstr_as_str(sanitizers[b->mode]));
   ek_build_push_all(&s.args, objects);
@@ -301,7 +322,7 @@ static void ek_build_link_windows(ek_build_t *b, ek_build_engine_t *e, const ek_
   ek_build_add(b, rc);
   sp_da_push(inputs, rc.out);
 
-  ek_build_job_t s = { .out = ek_build_program_path(b, p), .inputs = inputs,
+  ek_build_job_t s = { .verb = "link", .out = ek_build_program_path(b, p), .inputs = inputs,
     .args = ek_build_words(b, "lld-link /nologo /machine:x64 /entry:ek_win32_entry /nodefaultlib /stack:0x200000,0x200000 /dynamicbase "
                               "/highentropyva /nxcompat /release /brepro /opt:ref /pdbaltpath:%_PDB% /manifest:embed /debug:full") };
   sp_da_push(s.args, EK_F(b, "/manifestinput:{}", EK_STR(manifest)));
@@ -328,7 +349,7 @@ static void ek_build_link_windows(ek_build_t *b, ek_build_engine_t *e, const ek_
 static void ek_build_link_web(ek_build_t *b, const ek_build_program_t *p, const ek_build_game_t *g, ek_build_strs_t objects, bool st) {
   // --stack-first: the main thread's stack sits below the data, so overflowing it traps at address 0 instead of
   // corrupting statics.
-  ek_build_job_t s = { .out = EK_F(b, "{}/{}{}.wasm", EK_STR(b->out), EK_CSTR(p->name), EK_CSTR(st ? "-st" : "")), .inputs = objects,
+  ek_build_job_t s = { .verb = "link", .out = EK_F(b, "{}/{}{}.wasm", EK_STR(b->out), EK_CSTR(p->name), EK_CSTR(st ? "-st" : "")), .inputs = objects,
     .args = ek_build_words(b, "clang --target=wasm32 -nostdlib -Wl,--no-entry -Wl,--allow-undefined -Wl,-z,stack-size=1048576 -Wl,--stack-first") };
   // Threaded: one shared memory imported from the page, and the exports a worker needs to set itself up.
   if (!st) ek_build_push_words(b, &s.args, EK_S("-Wl,--shared-memory -Wl,--import-memory -Wl,--initial-memory=16777216 "
@@ -346,7 +367,7 @@ static bool ek_build_plan_game(ek_build_t *b, const ek_build_program_t *p) {
   const ek_build_game_t *g = p->user;
   if (!ek_build_plan_engine(b, e)) return false;
   if (!ek_build_is_file(g->source)) {
-    sp_log_err("{}: {} isn't there", EK_CSTR(p->name), EK_CSTR(g->source));
+    EK_ERROR(b, "{}: {} isn't there", EK_CSTR(p->name), EK_CSTR(g->source));
     return false;
   }
   ek_build_strs_t objects = ek_build_game_objects(b, e, g, false);
@@ -392,11 +413,11 @@ s32 ek_build_serve(ek_build_t *b, const c8 *path) {
   ek_serve_desc_t desc = { .root = b->out, .port = b->port, .port_tries = b->port ? 0 : 16, .quiet = !b->verbose };
   ek_serve_err_t err = ek_serve_open(&desc, &server);
   if (err != EK_SERVE_OK) {
-    sp_log_err("can't serve {}: {}", EK_STR(b->out), EK_CSTR(err == EK_SERVE_ERR_LISTEN ? "no free port (-port N picks one)" : "build it first"));
+    EK_ERROR(b, "can't serve {}: {}", EK_STR(b->out), EK_CSTR(err == EK_SERVE_ERR_LISTEN ? "no free port (-port N picks one)" : "build it first"));
     return 1;
   }
   sp_str_t url = EK_F(b, "http://localhost:{}/{}", sp_fmt_uint(ek_serve_port(server)), EK_CSTR(path ? path : ""));
-  sp_log("serving {} at {}   (Ctrl+C stops)", EK_STR(b->out), EK_STR(url));
+  EK_SAY(b, "Serving {} at {} (Ctrl+C stops)", EK_STR(b->out), EK_STR(url));
   if (!b->no_open) {
     ek_build_strs_t args = ek_build_words(b, ek_build_host() == EK_BUILD_WINDOWS ? "rundll32 url.dll,FileProtocolHandler" : "xdg-open");
     sp_da_push(args, url);
@@ -415,10 +436,11 @@ static s32 ek_build_cmd_serve(ek_build_t *b, ek_build_strs_t args) {
 
 // Under Wine, in a prefix of our own (out/wineprefix), never ~/.wine.
 static s32 ek_build_run_wine(ek_build_t *b, ek_build_strs_t args) {
+  if (!ek_build_need(b, "wine", "Windows programs run under it here")) return 127;
   sp_str_t prefix = sp_os_env_get(EK_S("EK_WINEPREFIX")), debug = sp_os_env_get(EK_S("WINEDEBUG"));
   if (!prefix.len) prefix = EK_F(b, "{}/out/wineprefix", EK_STR(b->root));
   if (!ek_build_has_dir(prefix)) {
-    sp_log("creating the Wine prefix in {} (once)", EK_STR(prefix));
+    EK_SAY(b, "Creating a Wine prefix in {}: this happens once and takes a moment", EK_STR(prefix));
     sp_ps_config_t config = { .command = EK_S("wineboot"), .args = { EK_S("--init") }, .io = SP_PS_NO_STDIO };
     config.env.extra[0] = (sp_env_var_t){ EK_S("WINEPREFIX"), prefix };
     config.env.extra[1] = (sp_env_var_t){ EK_S("WINEDEBUG"), EK_S("-all") };
@@ -430,11 +452,10 @@ static s32 ek_build_run_wine(ek_build_t *b, ek_build_strs_t args) {
   config.env.extra[0] = (sp_env_var_t){ EK_S("WINEPREFIX"), prefix };
   config.env.extra[1] = (sp_env_var_t){ EK_S("WINEDEBUG"), debug.len ? debug : EK_S("-all") };
   sp_ps_t ps = sp_ps_create(b->mem, config);
-  if (!ps.os) {
-    sp_log_err("can't run wine");
-    return 127;
-  }
-  return sp_ps_wait(&ps).exit_code;
+  ek_build_catch_interrupt(true);
+  s32 code = ps.os ? sp_ps_wait(&ps).exit_code : 127;
+  ek_build_catch_interrupt(false);
+  return code < 0 ? 128 - code : code;
 }
 
 static s32 ek_build_run_game(ek_build_t *b, const ek_build_program_t *p, ek_build_strs_t args) {

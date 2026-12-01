@@ -989,7 +989,7 @@ sp_str_t ek_platform_clipboard_get(ek_platform_t *p, ek_arena_t *arena) {
 // Events
 
 // ---------------------------------------------------------------------------
-// Step 6: position, icon, opacity, focus, monitors, waiting, layouts, IME, URLs
+// Position, icon, opacity, focus, monitors, waiting, layouts, IME, URLs
 
 bool ek_platform_window_position(ek_platform_t *p, s32 *x, s32 *y) {
   *x = *y = 0;

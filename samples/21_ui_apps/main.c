@@ -1,5 +1,4 @@
-// Sample 21: the UI for apps. CUI's demos (references/CUI, read for ideas)
-// rebuilt with ek_ui as one app with four pages:
+// Sample 21: the UI for apps. CUI's demos rebuilt with ek_ui as one app with four pages:
 //   Overview   metrics, a revenue chart, a donut, a sortable table of orders
 //   Inbox      messages, a reading pane, compose in a modal
 //   Components cards of CUI's component page: forms, toggles, a calendar,

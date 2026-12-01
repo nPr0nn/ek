@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Automation checks: replays are deterministic and input scripts drive the samples.
-# Needs a Linux dev build (./build) and a GPU; runs headless, so nothing shows.
+# Needs a Linux verification build (./build -verification) and a GPU; runs headless, so nothing shows.
 #
 #   tests/automation/run.sh            exit status = failed checks
 #   EK_LANES=2 tests/automation/run.sh "all lanes" is 2 lanes (default: all of the machine's)
 set -uo pipefail
 cd "$(dirname "$0")/../.."
-OUT=out/linux
+OUT=${OUT:-out/linux-verification}
 ALL=${EK_LANES:-}
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
@@ -173,7 +173,7 @@ for shot in main down settings audio slider credits keyboard typed closed; do cm
 check "17 game ui on 1 and all lanes, same pixels (every step)" "[[ $same17 == 1 ]]"
 check "17 each pad step changes the picture" "! cmp -s $TMP/s17_1_main.png $TMP/s17_1_down.png && ! cmp -s $TMP/s17_1_settings.png $TMP/s17_1_audio.png && ! cmp -s $TMP/s17_1_audio.png $TMP/s17_1_slider.png && ! cmp -s $TMP/s17_1_keyboard.png $TMP/s17_1_typed.png && ! cmp -s $TMP/s17_1_typed.png $TMP/s17_1_closed.png"
 
-# 21: the UI for apps (CUI's demos): a chart's tooltip, a segmented range, the command palette filtering and
+# 21: the UI for apps: a chart's tooltip, a segmented range, the command palette filtering and
 # choosing, a calendar day, toasts that leave on game time, the light theme, a modal with typed text.
 for i in 1 2; do
   lanes=$([[ $i == 1 ]] && echo 1 || echo "$ALL")
@@ -194,7 +194,7 @@ printf '%s\n' '0 resize 1440 900' '0 scale 1' '2 click left 110 190' '10 click l
 EK_HEADLESS=1 EK_REPLAY="$TMP/21_paste.ekin" "$OUT/21_ui_apps" > "$TMP/21_paste.log" 2>&1
 check "21 copy and paste between fields runs clean" "[[ -s $TMP/s21_paste.png ]] && ! grep -qiE 'error|sanitizer' $TMP/21_paste.log"
 
-# 22: motion (math phase A): Write, shape and text morphs, staggered steps, the easing gallery, all from one
+# 22: motion: Write, shape and text morphs, staggered steps, the easing gallery, all from one
 # timeline on game time; then pause and back to the start.
 for i in 1 2; do
   lanes=$([[ $i == 1 ]] && echo 1 || echo "$ALL")

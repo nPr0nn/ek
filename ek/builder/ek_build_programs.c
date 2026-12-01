@@ -25,8 +25,8 @@ sp_str_t ek_build_program_path(ek_build_t *b, const ek_build_program_t *p) {
 static const c8 *ek_build_mode_flags(const ek_build_t *b) {
   bool windows = ek_build_host() == EK_BUILD_WINDOWS; // no UBSan runtime to count on there
   switch (b->mode) {
-    case EK_BUILD_DEV: return windows ? "-g -O1" : "-g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all";
-    case EK_BUILD_FAST: return "-g -O0";
+    case EK_BUILD_VERIFICATION: return windows ? "-g -O1" : "-g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all";
+    case EK_BUILD_DEFAULT: return "-g -O0";
     case EK_BUILD_TSAN: return "-g -O1 -fno-omit-frame-pointer -fsanitize=thread";
     default: return "-O2";
   }
@@ -34,7 +34,7 @@ static const c8 *ek_build_mode_flags(const ek_build_t *b) {
 
 static const c8 *ek_build_mode_link(const ek_build_t *b) {
   if (ek_build_host() == EK_BUILD_WINDOWS) return "";
-  return b->mode == EK_BUILD_DEV ? "-fsanitize=address,undefined" : b->mode == EK_BUILD_TSAN ? "-fsanitize=thread" : "";
+  return b->mode == EK_BUILD_VERIFICATION ? "-fsanitize=address,undefined" : b->mode == EK_BUILD_TSAN ? "-fsanitize=thread" : "";
 }
 
 // The builder's own plan: clang on every source, then a link (or an archive).
@@ -54,11 +54,12 @@ static bool ek_build_plan(ek_build_t *b, const ek_build_program_t *p) {
     sp_da_push(inputs, ek_build_add_compile(b, sp_cstr_as_str(p->sources[i]), name, flags, ".o"));
   }
   if (!sp_da_size(inputs)) {
-    sp_log_err("{} has no sources", EK_CSTR(p->name));
+    EK_ERROR(b, "{} has no sources", EK_CSTR(p->name));
     return false;
   }
-  ek_build_job_t link = { .out = ek_build_program_path(b, p), .inputs = inputs };
+  ek_build_job_t link = { .out = ek_build_program_path(b, p), .inputs = inputs, .verb = "link" };
   if (p->library) {
+    if (!ek_build_need(b, "llvm-ar", "it comes with LLVM")) return false;
     link.args = ek_build_words(b, "llvm-ar rcs");
     sp_da_push(link.args, link.out);
     ek_build_push_all(&link.args, inputs);
@@ -68,7 +69,7 @@ static bool ek_build_plan(ek_build_t *b, const ek_build_program_t *p) {
   for (u32 i = 0; i < sizeof(p->uses) / sizeof(p->uses[0]) && p->uses[i]; i++) {
     const ek_build_program_t *lib = ek_build_find(b, sp_cstr_as_str(p->uses[i]));
     if (!lib || !lib->library) {
-      sp_log_err("{} uses {}, which isn't a library declared with ek_build_library", EK_CSTR(p->name), EK_CSTR(p->uses[i]));
+      EK_ERROR(b, "{} uses {}, which isn't a library declared with ek_build_library", EK_CSTR(p->name), EK_CSTR(p->uses[i]));
       return false;
     }
     if (!ek_build_plan(b, lib)) return false;
@@ -94,7 +95,7 @@ static void ek_build_json(sp_io_writer_t *w, sp_str_t s) {
   sp_io_write_str(w, EK_S("\""), SP_NULLPTR);
 }
 
-// For editors (clangd): from this machine's dev build of everything.
+// For editors (clangd): from this machine's default build of everything.
 static void ek_build_compile_commands(ek_build_t *b) {
   sp_io_dyn_mem_writer_t out;
   sp_io_dyn_mem_writer_init(b->mem, &out);
@@ -138,7 +139,11 @@ static bool ek_build_make_list(ek_build_t *b, ek_build_strs_t wanted) {
     }
     const ek_build_program_t *p = ek_build_find(b, wanted[i]);
     if (!p) {
-      sp_log_err("{}: nothing here is called that (see ./{} list)", EK_STR(wanted[i]), EK_STR(sp_fs_get_name(b->exe)));
+      if (!b->explained) ek_build_say_unknown(b, wanted[i], !i && sp_da_size(b->words) && sp_str_equal(b->words[0], wanted[i]));
+      return false;
+    }
+    if (!p->plan && b->target != ek_build_host()) {
+      EK_ERROR(b, "{} builds for this machine only, not for {}", EK_CSTR(p->name), EK_CSTR(ek_build_target_names[b->target]));
       return false;
     }
     sp_da_push(programs, p);
@@ -146,9 +151,10 @@ static bool ek_build_make_list(ek_build_t *b, ek_build_strs_t wanted) {
   if (all) sp_da_for(b->programs, i) if (!b->programs[i]->group) sp_da_push(programs, (const ek_build_program_t *)b->programs[i]);
 
   if (!b->loaded) {
+    if (!ek_build_need(b, "clang", "it is the compiler everything here is built with: install it, or put it on PATH")) return false;
     b->compiler = sp_cstr_as_str(ek_build_capture(b, "clang --version"));
     if (!b->compiler.len) {
-      sp_log_err("clang doesn't run: install it, or put it on PATH");
+      EK_ERROR(b, "clang is there but doesn't run (try clang --version)");
       return false;
     }
     sp_str_ht_init(b->mem, b->records);
@@ -167,7 +173,11 @@ static bool ek_build_make_list(ek_build_t *b, ek_build_strs_t wanted) {
   sp_da_for(programs, i) ok = ok && (programs[i]->plan ? programs[i]->plan : ek_build_plan)(b, programs[i]);
   b->planning = false;
   if (!ok) return false;
-  if (all && b->target == ek_build_host() && b->mode == EK_BUILD_DEV) ek_build_compile_commands(b);
+  if (!sp_da_size(b->jobs_list)) {
+    EK_SAY(b, "There is nothing to build{}.", EK_CSTR(sp_da_size(b->programs) ? " for this target" : ": build.c declares no programs"));
+    return true;
+  }
+  if (all && b->target == ek_build_host() && b->mode == EK_BUILD_DEFAULT) ek_build_compile_commands(b);
   return ek_build_run_jobs(b) && (!b->after || b->after(b));
 }
 
@@ -177,11 +187,11 @@ ek_build_program_t *ek_build_program(ek_build_t *b, const ek_build_program_t *pr
   ek_build_program_t *p = sp_alloc_type(b->mem, ek_build_program_t);
   *p = *program;
   if (!p->name || !p->name[0]) {
-    sp_log_err("a program has no name");
+    EK_ERROR(b, "a program has no name");
     sp_sys_exit(2);
   }
   sp_da_for(b->programs, i) if (sp_cstr_equal(b->programs[i]->name, p->name)) {
-    sp_log_err("two programs are called {}", EK_CSTR(p->name));
+    EK_ERROR(b, "two programs are called {}", EK_CSTR(p->name));
     sp_sys_exit(2);
   }
   sp_da_push(b->programs, p);

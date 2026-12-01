@@ -8,7 +8,7 @@
 // polylines for strokes, and SVG documents parsed into shapes with paints.
 // Pure: no GPU, no OS, no other service. The API layer fills shapes through
 // Slug (text/ek_slug.c builds records from ek_curve_t lists) and strokes them
-// through the renderer's polylines (docs/plans/vector-2d.md).
+// through the renderer's polylines.
 
 // ---------------------------------------------------------------------------
 // Shapes: contours of lines and quadratic curves in the caller's units

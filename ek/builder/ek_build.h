@@ -45,10 +45,10 @@
 typedef enum { EK_BUILD_LINUX, EK_BUILD_WINDOWS, EK_BUILD_WEB, EK_BUILD_TARGETS } ek_build_target_t;
 
 typedef enum {
-  EK_BUILD_DEV,     // -O1, AddressSanitizer and UBSan (where the target has them)
-  EK_BUILD_FAST,    // -O0, nothing else: quick to compile
-  EK_BUILD_RELEASE, // -O2
-  EK_BUILD_TSAN,    // -O1, ThreadSanitizer (Linux)
+  EK_BUILD_DEFAULT,      // -O0: quick to compile
+  EK_BUILD_VERIFICATION, // -O1, AddressSanitizer and UBSan (where the target has them): finds hidden bugs
+  EK_BUILD_RELEASE,      // -O2
+  EK_BUILD_TSAN,         // -O1, ThreadSanitizer (Linux)
   EK_BUILD_MODES,
 } ek_build_mode_t;
 
@@ -125,6 +125,11 @@ bool              ek_build_is_dir(const c8 *path);
 
 // --- doing (in commands, and in runs) ---
 
+// The same command line again in another mode, for a command that needs one: if (ek_build_mode(b) != m) return
+// ek_build_rerun(b, m). Everything is declared afresh for it.
+s32  ek_build_rerun(ek_build_t *b, ek_build_mode_t mode);
+// Is a tool there (on PATH, or at a path)? If not, says so, with a hint on how to get it.
+bool ek_build_need(ek_build_t *b, const c8 *tool, const c8 *hint);
 // Builds the programs named ("" or NULL: what a plain ./build does). Names are separated by spaces.
 bool ek_build_make(ek_build_t *b, const c8 *names);
 // Runs a command on this terminal. Its exit code. env: "KEY=VALUE KEY2=VALUE2" added to the environment, or NULL.
