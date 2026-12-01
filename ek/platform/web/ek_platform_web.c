@@ -340,6 +340,15 @@ void ek_platform_wait(u32 *addr, u32 expected) {
   }
 }
 
+void ek_platform_wait_for(u32 *addr, u32 expected, u64 timeout_ns) {
+  if (!ek_web_can_block) {
+    ek_platform_wait(addr, expected); // returns by itself
+    return;
+  }
+  sp_sys_timespec_t ts = { .tv_sec = (s64)(timeout_ns / 1000000000ull), .tv_nsec = (s64)(timeout_ns % 1000000000ull) };
+  sp_sys_futex_wait(addr, expected, &ts);
+}
+
 void ek_platform_wake_all(u32 *addr) {
   sp_sys_futex_wake_all(addr);
 }
@@ -451,6 +460,11 @@ void ek_platform_wait(u32 *addr, u32 expected) {
   (void)addr;
   (void)expected;
   EK_FATAL("platform", "ek_platform_wait in the single-threaded build: no other thread could wake us");
+}
+
+void ek_platform_wait_for(u32 *addr, u32 expected, u64 timeout_ns) {
+  (void)timeout_ns;
+  ek_platform_wait(addr, expected);
 }
 
 void ek_platform_wake_all(u32 *addr) {

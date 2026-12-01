@@ -99,6 +99,9 @@ struct ek {
   u64 perf_start_ns;
   u64 perf_frames;
   u64 perf_game_ns;
+  u64 perf_sync_ns; // when lane 0 reached the sync that ends Begin
+  // How late each lane left it: lanes asleep since the last frame wake there.
+  struct { u64 sum, max; } perf_wake[EK_LANE_MAX];
   ek_render_stats_t perf_render;
   bool running;   // lane 0 sets it in Begin; every lane reads it after the sync
   bool drawing;   // between ek_draw_begin and ek_draw_end
@@ -211,6 +214,17 @@ static void ek_engine_perf(ek_t *e) {
                  sp_fmt_float(ek_engine_perf_ms(r->prepare3d_ns, n)), sp_fmt_uint(r->meshes / n),
                  sp_fmt_uint(r->meshes_drawn / n), sp_fmt_uint(r->draws3d / n));
   }
+  if (ek_lane_count() > 1) {
+    u64 sum = 0, worst = 0, max = 0;
+    for (u32 i = 1; i < ek_lane_count(); i++) {
+      sum += e->perf_wake[i].sum;
+      worst = EK_MAX(worst, e->perf_wake[i].sum);
+      max = EK_MAX(max, e->perf_wake[i].max);
+    }
+    ek_log_write(EK_LOG_INFO, "perf", "lanes wake: {} us on average, the slowest lane {}, worst {}",
+                 sp_fmt_uint(sum / (n * (ek_lane_count() - 1u)) / 1000u), sp_fmt_uint(worst / n / 1000u), sp_fmt_uint(max / 1000u));
+    EK_MEM_ZERO(e->perf_wake, sizeof(e->perf_wake));
+  }
   e->perf_start_ns = now;
   e->perf_frames = 0;
   e->perf_game_ns = 0;
@@ -276,6 +290,7 @@ bool ek_engine_frame(ek_t *e) {
       f32 wait = pads ? EK_MIN(e->wait_seconds, 0.05f) : e->wait_seconds;
       ek_platform_wait_events(e->platform, (u64)((f64)wait * 1e9));
     }
+    ek_lane_wake(ek_platform_frame_driven());
     u64 now = ek_platform_time_ns();
     f32 live_dt = EK_MIN((f32)((f64)(now - e->frame_start_ns) * 1e-9), EK_FRAME_DT_MAX);
     e->frame_start_ns = now;
@@ -306,8 +321,15 @@ bool ek_engine_frame(ek_t *e) {
     if (e->quit_after && e->frame_index >= e->quit_after) e->quit = true;
     e->frame_index++;
     e->running = !e->quit;
+    if (e->perf) e->perf_sync_ns = ek_platform_time_ns();
   }
   ek_lane_sync();
+  if (e->perf && ek_lane_idx()) {
+    u64 late = ek_platform_time_ns(), since = e->perf_sync_ns;
+    late = late > since ? late - since : 0;
+    e->perf_wake[ek_lane_idx()].sum += late;
+    e->perf_wake[ek_lane_idx()].max = EK_MAX(e->perf_wake[ek_lane_idx()].max, late);
+  }
   if (!e->running) return false;
 
   // Simulate: the game on lane 0; the other lanes wait here and assist.

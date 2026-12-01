@@ -522,6 +522,7 @@ void ek_platform_thread_join(ek_thread_t *thread);
 // *addr == expected, until a wake on addr. It may return early, so callers
 // recheck their condition in a loop. Only lane barriers and rings use it.
 void ek_platform_wait(u32 *addr, u32 expected);
+void ek_platform_wait_for(u32 *addr, u32 expected, u64 timeout_ns); // at most that long, or a little more
 void ek_platform_wake_all(u32 *addr);
 
 // ---------------------------------------------------------------------------

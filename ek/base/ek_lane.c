@@ -9,6 +9,20 @@
 // costs tens of microseconds, about what a short phase takes, so lanes spin
 // through short waits and sleep through long ones (the game frame, vsync).
 #define EK_LANE_SPIN_NS 50000u
+// The longest ek_lane_wake keeps waiting lanes from sleeping, and how much
+// later than last time the first assist may come.
+#define EK_LANE_AWAKE_MAX_NS 1000000u
+#define EK_LANE_AWAKE_SLACK_NS 100000u
+// Alarms: how long before the next wake is due sleeping lanes get up by
+// themselves, and how long after it they give up waiting for it. The lead
+// covers a browser's timer and the thread's start (half of this left 40 to 50
+// us of Chromium's wake on 8 lanes, all of it 5 to 9); lanes spin through it,
+// so it costs each up to that much CPU time a frame.
+#define EK_LANE_ALARM_LEAD_NS 1000000u
+#define EK_LANE_ALARM_LATE_NS 1000000u
+// Wakes this much off the beat (or this slow) set no alarm.
+#define EK_LANE_BEAT_NS 2000000u
+#define EK_LANE_PERIOD_MAX_NS 40000000u
 #define EK_LANE_SCRATCH_RESERVE EK_MB(256)
 
 typedef struct {
@@ -33,6 +47,13 @@ struct ek_lane_group {
   sp_atomic_u32_t gate;
 
   u64 bcast;
+
+  // Waking ahead (ek_lane_wake): waiting lanes don't sleep before awake_until.
+  sp_atomic_u64_t awake_until;
+  u64 wake_ns;      // the last ek_lane_wake; lane 0's, like first_assist
+  u64 first_assist; // from then to the first assist after it; 0: none yet
+  u64 period;       // between wakes, smoothed
+  sp_atomic_u64_t alarm; // when the next wake is due; 0: not known
 
   // The posted assist task. Fields change only while active is 0 and no
   // helper is inside (users is 0).
@@ -195,13 +216,41 @@ void ek_lane_sync(void) {
       continue;
     }
     // The clock is cheap (vDSO) but not free: read it every 64 pauses.
-    if ((spins & 63u) != 63u || ek_platform_time_ns() - spin_start < EK_LANE_SPIN_NS) {
+    if ((spins & 63u) != 63u) {
       sp_spin_pause();
       continue;
     }
-    ek_platform_wait(&g->signal, signal);
+    u64 now = ek_platform_time_ns();
+    if (now - spin_start < EK_LANE_SPIN_NS || now < sp_atomic_u64_load(&g->awake_until, SP_ATOMIC_RELAXED)) continue;
+    u64 due = sp_atomic_u64_load(&g->alarm, SP_ATOMIC_RELAXED);
+    if (now + EK_LANE_ALARM_LEAD_NS >= due || !due) {
+      if (due && now < due + EK_LANE_ALARM_LATE_NS) continue;
+      ek_platform_wait(&g->signal, signal);
+    } else {
+      ek_platform_wait_for(&g->signal, signal, due - EK_LANE_ALARM_LEAD_NS - now);
+    }
     spin_start = ek_platform_time_ns();
   }
+}
+
+void ek_lane_wake(bool steady) {
+  ek_lane_group_t *g = ek_lane_current()->group;
+  EK_ASSERT(ek_lane_idx() == 0);
+  if (g->count == 1) return;
+  u64 now = ek_platform_time_ns();
+  // No assist since the last wake: nothing to be ready for.
+  u64 window = g->first_assist ? EK_MIN(g->first_assist + g->first_assist / 2u + EK_LANE_AWAKE_SLACK_NS, EK_LANE_AWAKE_MAX_NS) : 0;
+  u64 period = now - g->wake_ns, off = period > g->period ? period - g->period : g->period - period;
+  bool beat = steady && window && off < EK_LANE_BEAT_NS && period < EK_LANE_PERIOD_MAX_NS;
+  // Smoothed: one late frame would otherwise set the next alarm off twice as much.
+  g->period = beat ? g->period - g->period / 8u + period / 8u : period;
+  sp_atomic_u64_store(&g->alarm, beat ? now + g->period : 0, SP_ATOMIC_RELAXED);
+  g->wake_ns = now;
+  g->first_assist = 0;
+  sp_atomic_u64_store(&g->awake_until, now + window, SP_ATOMIC_RELAXED);
+  if (!window) return;
+  sp_atomic_u32_add(&g->signal, 1, SP_ATOMIC_RELEASE);
+  ek_platform_wake_all(&g->signal);
 }
 
 u64 ek_lane_order(void) {
@@ -224,6 +273,7 @@ void ek_lane_assist(ek_lane_task_fn_t *fn, void *ctx, u64 count) {
   }
   EK_ASSERT(!sp_atomic_u32_load(&g->task_active, SP_ATOMIC_SEQ_CST) && "one ek_lane_assist at a time per group");
 
+  if (!g->first_assist && g->wake_ns) g->first_assist = EK_MAX(ek_platform_time_ns() - g->wake_ns, 1u);
   g->task_fn = fn;
   g->task_ctx = ctx;
   g->task_count = count;

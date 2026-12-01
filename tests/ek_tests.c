@@ -1391,6 +1391,18 @@ static void lane_test_body(void *arg) {
     ek_lane_sync();
   }
 
+  // Waking ahead, as the frame loop does: on a steady beat (lanes sleep with an alarm), off it, and without one.
+  for (u32 r = 0; r < 40; r++) {
+    if (idx == 0) {
+      ek_lane_wake(r < 30);
+      ek_lane_assist(lane_test_hit, t, LANE_TEST_ITEMS);
+      lane_test_check_hits(t);
+      u64 until = ek_platform_time_ns() + (r == 20 ? 6000000u : 2000000u);
+      while (ek_platform_time_ns() < until) sp_spin_pause();
+    }
+    ek_lane_sync();
+  }
+
   // ek_lane_order: lane 0's code has an even round, an assist's items the
   // next (odd) one with their index, and lane 0's code after it the next.
   if (idx == 0) {

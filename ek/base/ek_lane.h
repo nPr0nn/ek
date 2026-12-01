@@ -78,6 +78,17 @@ u64 ek_lane_take(u64 *counter);
 typedef void ek_lane_task_fn_t(void *ctx, u64 index);
 void ek_lane_assist(ek_lane_task_fn_t *fn, void *ctx, u64 count);
 
+// Lane 0, when work for every lane is coming up: wakes the lanes that sleep at
+// a barrier and keeps them from sleeping until about when the first assist
+// came after the last call (1 ms at most; not at all if none did). Waking a
+// thread takes 100 us and more: called as the frame starts, that overlaps
+// what lane 0 does alone before it goes wide.
+//
+// steady: the calls come at a steady beat (a display's). Then lanes that sleep
+// also get up by themselves a millisecond before the next one is due: on
+// the web, where waking takes 300 us and more, that hides it.
+void ek_lane_wake(bool steady);
+
 // Where the calling code stands in the order the program wrote it, whichever
 // lane runs it: lane 0 between assists, or item i of an assist. Lane 0's
 // stretches and the assists alternate, items in index order inside one:

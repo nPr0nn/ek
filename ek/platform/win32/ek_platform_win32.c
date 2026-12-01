@@ -297,6 +297,10 @@ void ek_platform_wait(u32 *addr, u32 expected) {
   WaitOnAddress(addr, &expected, sizeof(expected), INFINITE);
 }
 
+void ek_platform_wait_for(u32 *addr, u32 expected, u64 timeout_ns) {
+  WaitOnAddress(addr, &expected, sizeof(expected), (DWORD)EK_MIN((timeout_ns + 999999ull) / 1000000ull, 0xFFFFFFFEull));
+}
+
 void ek_platform_wake_all(u32 *addr) {
   WakeByAddressAll(addr);
 }
