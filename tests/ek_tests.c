@@ -3872,6 +3872,68 @@ static bool test_mb_assembly(void *u, u32 g, bool v, ek_math_font_assembly_t *o)
   return true;
 }
 
+typedef struct { ek_vec3_t a, b; } morph_edge_t;
+
+static bool morph_same(ek_vec3_t a, ek_vec3_t b) { return a.x == b.x && a.y == b.y && a.z == b.z; }
+
+// A morph at many moments: a closed surface (every edge of a triangle is there once the other way round), finite,
+// in the boxes' reach, normals of length one; at the ends the meshes themselves.
+static void test_mesh_morph(u32 *failures, ek_arena_t *arena, const ek_mesh_data_t *from, const ek_mesh_data_t *to, const char *name) {
+  ek_temp_t temp = ek_temp_begin(arena);
+  ek_mesh_morph_t m = ek_mesh_morph_make(arena, from, to);
+  CHECK(m.vertex_count && m.vertex_count == m.tri_count * 3u && m.vertex_count < 200000u);
+  ek_vec3_t *pos = EK_PUSH_ARRAY(arena, ek_vec3_t, m.vertex_count), *norm = EK_PUSH_ARRAY(arena, ek_vec3_t, m.vertex_count);
+  u32 slots = 1;
+  while (slots < m.vertex_count * 2u) slots *= 2u;
+  morph_edge_t *table = EK_PUSH_ARRAY(arena, morph_edge_t, slots);
+  s32 *seen = EK_PUSH_ARRAY(arena, s32, slots);
+  bool *used = EK_PUSH_ARRAY(arena, bool, slots);
+  ek_aabb_t reach = { ek_vec3_min(m.box_a.min, m.box_b.min), ek_vec3_max(m.box_a.max, m.box_b.max) };
+  u32 open = 0, bad = 0, most = 0;
+  for (u32 step = 1; step < 20u; step++) {
+    f32 t = (f32)step / 20.0f;
+    ek_mesh_data_t d = ek_mesh_morph_eval(&m, t, pos, norm);
+    CHECK(d.vertex_count == m.vertex_count && ek_mesh_data_check(&d));
+    EK_MEM_ZERO(seen, (u64)slots * sizeof(s32));
+    EK_MEM_ZERO(used, slots);
+    u32 tris = 0;
+    for (u32 i = 0; i < m.vertex_count; i += 3u) {
+      bool flat = morph_same(pos[i], pos[i + 1u]) && morph_same(pos[i], pos[i + 2u]); // the filler at the end
+      tris += !flat;
+      for (u32 k = 0; k < 3u; k++) {
+        ek_vec3_t p = pos[i + k], n = norm[i + k], q = pos[i + (k + 1u) % 3u];
+        f32 slack = 0.1f * ek_vec3_length_sq(ek_vec3_sub(reach.max, reach.min));
+        bad += !(p.x >= reach.min.x - slack && p.x <= reach.max.x + slack && p.y >= reach.min.y - slack && p.y <= reach.max.y + slack &&
+                 p.z >= reach.min.z - slack && p.z <= reach.max.z + slack);
+        bad += ek_absf(ek_vec3_length_sq(n) - 1.0f) > 1e-3f;
+        if (flat || morph_same(p, q)) continue;
+        // Counted up one way, down the other: closed is all zeros.
+        bool swap = p.x > q.x || (p.x == q.x && (p.y > q.y || (p.y == q.y && p.z > q.z)));
+        morph_edge_t e = swap ? (morph_edge_t){ q, p } : (morph_edge_t){ p, q };
+        u32 h = (u32)sp_hash_bytes(&e, sizeof(e), 1) & (slots - 1u);
+        while (used[h] && !(morph_same(table[h].a, e.a) && morph_same(table[h].b, e.b))) h = (h + 1u) & (slots - 1u);
+        used[h] = true;
+        table[h] = e;
+        seen[h] += swap ? -1 : 1;
+      }
+    }
+    for (u32 i = 0; i < slots; i++) open += used[i] && seen[i] != 0;
+    most = EK_MAX(most, tris);
+    CHECK(tris > 100u);
+  }
+  if (open || bad) EK_LOG(EK_LOG_ERROR, "test", "mesh morph {}: {} open edges, {} bad vertices", sp_fmt_cstr(name), sp_fmt_uint(open), sp_fmt_uint(bad));
+  CHECK(open == 0 && bad == 0);
+  CHECK(most * 3u <= m.vertex_count);
+  for (u32 end = 0; end < 2u; end++) {
+    const ek_mesh_data_t *mesh = end ? to : from;
+    ek_mesh_morph_eval(&m, end ? 1.0f : 0.0f, pos, norm);
+    u32 n = mesh->indices ? mesh->index_count : mesh->vertex_count, wrong = 0;
+    for (u32 i = 0; i < n; i++) wrong += !morph_same(pos[i], mesh->positions[mesh->indices ? mesh->indices[i] : i]);
+    CHECK(wrong == 0);
+  }
+  ek_temp_end(temp);
+}
+
 static void test_math_and_morph(u32 *failures) {
   ek_arena_t *arena = ek_arena_create(EK_MB(128));
   ek_lane_group_t *one = ek_lane_group_create(arena, 1);
@@ -3988,6 +4050,19 @@ static void test_math_and_morph(u32 *failures) {
   f32 max_z = 0.0f;
   for (u32 i = 0; i < end.vertex_count; i++) max_z = EK_MAX(max_z, ek_absf(end.positions[i].z));
   CHECK(max_z < 1e-4f); // morphed all the way into the flat z = 0 2D shape!
+  test_mesh_morph(failures, arena, &torus, &ext_ring, "torus, ring");
+  test_mesh_morph(failures, arena, &ext_ring, &torus, "ring, torus");
+  test_mesh_morph(failures, arena, &torus, &flat_ring, "torus, flat ring");
+  ek_mesh_data_t cube = ek_mesh_gen_cube(arena, 2.0f, 0.5f, 1.0f), ball = ek_mesh_gen_sphere(arena, 0.7f, 12, 20);
+  test_mesh_morph(failures, arena, &cube, &ball, "cube, sphere");
+  test_mesh_morph(failures, arena, &cube, &cube, "cube, itself");
+  // Nothing to make one of: no morph, and evaluating it is safe.
+  ek_vec3_t dot[3] = { { 1, 1, 1 }, { 1, 1, 1 }, { 1, 1, 1 } };
+  ek_mesh_data_t point = { .positions = dot, .vertex_count = 3 }, empty = {0};
+  CHECK(!ek_mesh_morph_make(arena, &point, &point).vertex_count);
+  CHECK(!ek_mesh_morph_make(arena, &empty, &cube).vertex_count);
+  ek_mesh_morph_t none = {0};
+  CHECK(!ek_mesh_morph_eval(&none, 0.5f, mp, mn).vertex_count);
 
   ek_arena_destroy(arena);
 }

@@ -270,6 +270,54 @@ export async function createGpu(canvas) {
     write(new Uint8Array(buffer()).slice(ptr, ptr + size), 0);
   }
 
+  // The frame's memory goes up through mapped blocks: a copy into each, then
+  // a GPU copy into the transient buffer. queue.writeBuffer blocks the main
+  // thread two to four times as long (Firefox: 5.8 ms for 6.4 MB against
+  // 1.9; Chromium halves its frame rate at 24 MB). Blocks are small because
+  // unmapping flushes the whole of one, used or not: a single 64 MB block
+  // takes Firefox 50 ms a frame. A block is mapped again once the GPU is done
+  // with it; those nobody has needed for a while go.
+  const BLOCK = 2 << 20;
+  const BLOCKS_FROM = 128 << 10; // smaller frames: writeBuffer, as fast and no block needed
+  const BLOCK_IDLE = 600; // frames
+  /** @type {{ buffer: GPUBuffer, frame: number }[]} */
+  let freeBlocks = [];
+  let frameCount = 0;
+
+  /**
+   * Puts wasm memory [ptr, ptr + size) at the start of target, before what the encoder records next.
+   * @param {GPUCommandEncoder} encoder @param {GPUBuffer} target @param {number} ptr @param {number} size
+   * @returns {GPUBuffer[]} the blocks used: map them again after the submit
+   */
+  function upload(encoder, target, ptr, size) {
+    const d = /** @type {GPUDevice} */ (device);
+    /** @type {GPUBuffer[]} */
+    const used = [];
+    if (size < BLOCKS_FROM) {
+      queueWrite((src, at) => d.queue.writeBuffer(target, 0, src, at, size), ptr, size);
+      return used;
+    }
+    for (let at = 0; at < size; at += BLOCK) {
+      const n = Math.min(BLOCK, size - at);
+      const block = freeBlocks.pop()?.buffer ??
+        d.createBuffer({ size: BLOCK, usage: GPUBufferUsage.MAP_WRITE | GPUBufferUsage.COPY_SRC, mappedAtCreation: true });
+      new Uint8Array(block.getMappedRange(0, n)).set(new Uint8Array(buffer(), ptr + at, n));
+      block.unmap();
+      encoder.copyBufferToBuffer(block, 0, target, at, n);
+      used.push(block);
+    }
+    return used;
+  }
+
+  /** @param {GPUBuffer[]} used */
+  function recycle(used) {
+    const frame = ++frameCount;
+    // A lost device rejects: the block is gone with it.
+    for (const block of used) block.mapAsync(GPUMapMode.WRITE).then(() => freeBlocks.push({ buffer: block, frame }), () => {});
+    // Taken from the end: the ones at the front are the longest unused.
+    if (freeBlocks.length && frame - freeBlocks[0].frame > BLOCK_IDLE) freeBlocks.shift()?.buffer.destroy();
+  }
+
   /**
    * Reports validation errors from the calls in fn, which WebGPU only
    * delivers asynchronously.
@@ -536,26 +584,10 @@ export async function createGpu(canvas) {
      */
     ek_js_gpu_submit(ptr, count, transientPtr, transientUsed) {
       const d = /** @type {GPUDevice} */ (device);
-      if (transientUsed > 0) {
-        // Queue writes land before the commands submitted after them. Shared
-        // memory (threaded build) may not be accepted: then copy it out.
-        const target = /** @type {GPUBuffer} */ (transient);
-        if (writeShared) {
-          try {
-            d.queue.writeBuffer(target, 0, buffer(), transientPtr, transientUsed);
-          } catch (e) {
-            if (!(e instanceof TypeError)) throw e;
-            writeShared = false;
-            console.warn('[warn] webgpu: writeBuffer refuses shared memory here; copying transient data instead');
-          }
-        }
-        if (!writeShared) {
-          d.queue.writeBuffer(target, 0, new Uint8Array(buffer()).slice(transientPtr, transientPtr + transientUsed));
-        }
-      }
       const words = new Uint32Array(buffer(), ptr, count);
       const floats = new Float32Array(buffer(), ptr, count);
       const encoder = d.createCommandEncoder();
+      const blocks = transientUsed > 0 ? upload(encoder, /** @type {GPUBuffer} */ (transient), transientPtr, transientUsed) : [];
       /** @type {GPURenderPassEncoder | null} */
       let pass = null;
       /** @type {GPUTextureView | null} */
@@ -736,6 +768,7 @@ export async function createGpu(canvas) {
         }
       }
       d.queue.submit([encoder.finish()]);
+      recycle(blocks);
     },
   };
 

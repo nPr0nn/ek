@@ -94,6 +94,7 @@
 #endif
 #include "render/ek_mesh.h"
 #include "render/ek_mesh.c"
+#include "render/ek_mesh_morph.c"
 #include "render/ek_environment.h"
 #include "render/ek_environment.c"
 #include "asset/ek_model.h"

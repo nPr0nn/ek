@@ -93,16 +93,19 @@ typedef struct {
 
 ek_mesh_projection_t ek_mesh_project_2d(ek_arena_t *arena, const ek_mesh_data_t *mesh, ek_mat4_t mvp, ek_rect_t viewport);
 
-// Continuous morph between any two 3D meshes (e.g. a 3D torus/cube and a flat
-// or extruded 2D shape/text/formula mesh), even when their triangle counts
-// differ. Prepare once with ek_mesh_morph_make, evaluate each frame into
-// pre-allocated arrays with ek_mesh_morph_eval (t in 0..1).
+// A morph between any two meshes (a torus and an extruded shape or formula),
+// whatever their triangles and their holes: a closed surface at every moment
+// (ek_mesh_morph.c says how), the meshes themselves at 0 and 1. Make it once
+// (tens of milliseconds), evaluate it each frame into arrays of vertex_count
+// positions and normals (t in 0..1). Texture coordinates don't survive it.
 typedef struct {
   u32 tri_count;
-  u32 vertex_count; // tri_count * 3
-  ek_vec3_t *pos_a; // vertex_count
-  ek_vec3_t *pos_b; // vertex_count
-  ek_vec2_t *uvs;   // vertex_count
+  u32 vertex_count; // tri_count * 3: what ek_mesh_morph_eval always gives
+  ek_aabb_t box_a, box_b;
+  u32 cells[3], nodes[3];
+  f32 *field_a, *field_b; // signed distances at the grid's nodes, in cells
+  ek_vec3_t *pos_a, *norm_a, *pos_b, *norm_b; // the meshes, three vertices a triangle
+  u32 count_a, count_b;
 } ek_mesh_morph_t;
 
 ek_mesh_morph_t ek_mesh_morph_make(ek_arena_t *arena, const ek_mesh_data_t *from, const ek_mesh_data_t *to);
