@@ -1920,6 +1920,41 @@ static void test_text(u32 *failures) {
   // A ligature: "fi" is one glyph covering both characters.
   CHECK(ek_text_shape(text, sans, sp_str_lit("fi"), EK_TEXT_DIR_AUTO, &s));
   CHECK(s.glyph_count == 1 && s.glyphs[0].cluster == 0);
+  // Features: no kerning, no ligatures, both, then the defaults again (each cached apart); figures of one width.
+  CHECK(ek_text_shape_pro(text, sans, sp_str_lit("AV"), EK_TEXT_DIR_AUTO, sp_str_lit("-kern"), &s));
+  CHECK(shaped_width_count(&s, &w) == 2 && ek_absf(w - plain) < 1e-4f);
+  CHECK(ek_text_shape_pro(text, sans, sp_str_lit("fi"), EK_TEXT_DIR_AUTO, sp_str_lit("-liga"), &s));
+  CHECK(s.glyph_count == 2);
+  CHECK(ek_text_shape_pro(text, sans, sp_str_lit("AVfi"), EK_TEXT_DIR_AUTO, sp_str_lit("-liga, kern=0"), &s));
+  CHECK(shaped_width_count(&s, &w) == 4 && s.glyph_count == 4);
+  f32 unkerned = w;
+  CHECK(ek_text_shape_pro(text, sans, sp_str_lit("AVfi"), EK_TEXT_DIR_AUTO, sp_str_lit("-liga"), &s));
+  CHECK(shaped_width_count(&s, &w) == 4 && w < unkerned - 0.02f);
+  CHECK(ek_text_shape(text, sans, sp_str_lit("fi"), EK_TEXT_DIR_AUTO, &s) && s.glyph_count == 1);
+  f32 w1 = 0.0f, w8 = 0.0f;
+  CHECK(ek_text_shape_pro(text, sans, sp_str_lit("1111"), EK_TEXT_DIR_AUTO, sp_str_lit("tnum"), &s) && shaped_width_count(&s, &w1) == 4);
+  CHECK(ek_text_shape_pro(text, sans, sp_str_lit("8888"), EK_TEXT_DIR_AUTO, sp_str_lit("tnum"), &s) && shaped_width_count(&s, &w8) == 4);
+  CHECK(ek_absf(w1 - w8) < 1e-4f);
+  ek_text_feature_t fe[EK_TEXT_MAX_FEATURES];
+  CHECK(ek_text_features(sp_str_lit("tnum,-liga +kern ss01=2"), fe) == 4);
+  CHECK(fe[0].tag == ('t' | 'n' << 8 | 'u' << 16 | 'm' << 24) && fe[0].value == 1 && fe[1].value == 0 && fe[2].value == 1 && fe[3].value == 2);
+  CHECK(ek_text_features(sp_str_lit("no tnumx, ss01=, ss02=x -,,= ab=1 liga=12345"), fe) == 0); // none of them is one
+  CHECK(ek_text_features(sp_str_lit("aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk llll mmmm nnnn oooo pppp qqqq rrrr"), fe) == EK_TEXT_MAX_FEATURES);
+  // One-line labels are laid out on a path of their own: as the general one (here through a wrap width never reached).
+  const char *labels[] = { "hello world", "AV fi", " leading and trailing  ", "x", "   ", "a\tb", "caf\xC3\xA9 \xE2\x80\xA6", "" };
+  for (u32 i = 0; i < EK_ARRAY_COUNT(labels); i++) {
+    ek_layout_t one_line, general;
+    CHECK(ek_text_shape(text, sans, sp_cstr_as_str(labels[i]), EK_TEXT_DIR_AUTO, &s));
+    ek_text_layout(text, &s, &(ek_layout_desc_t){ .spacing = 0.05f }, arena, &one_line);
+    ek_text_layout(text, &s, &(ek_layout_desc_t){ .spacing = 0.05f, .wrap = 1e6f }, arena, &general);
+    CHECK(one_line.glyph_count == general.glyph_count && one_line.line_count == general.line_count && one_line.height == general.height);
+    CHECK(one_line.ascent == general.ascent && one_line.line_height == general.line_height && one_line.lines[0].width == general.lines[0].width);
+    CHECK(one_line.width == general.lines[0].width && one_line.lines[0].text_end == general.lines[0].text_end);
+    for (u32 k = 0; k < one_line.glyph_count && k < general.glyph_count; k++) {
+      const ek_placed_glyph_t *p = &one_line.glyphs[k], *q = &general.glyphs[k];
+      CHECK(p->x == q->x && p->y == q->y && p->glyph == q->glyph && p->font == q->font && p->flags == q->flags && p->cluster == q->cluster);
+    }
+  }
   // Break opportunities: before "world", not inside it.
   CHECK(ek_text_shape(text, sans, sp_str_lit("hello world"), EK_TEXT_DIR_AUTO, &s));
   CHECK(s.glyph_count == 11 && s.run_count == 1 && !s.runs[0].rtl);

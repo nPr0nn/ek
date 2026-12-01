@@ -63,7 +63,8 @@ static bool ek_kb_is_newline(u32 c) {
 // per em). Glyphs are pushed onto glyph_arena and runs onto run_arena, each
 // contiguous (nothing else may push onto them meanwhile). Returns kb's error.
 static kbts_shape_error ek_kb_shape(ek_kb_shaper_t *s, ek_kb_font_t *const *chain, const f32 *scales, u32 chain_count,
-                                    sp_str_t text, ek_text_dir_t dir, ek_arena_t *glyph_arena, ek_arena_t *run_arena,
+                                    sp_str_t text, ek_text_dir_t dir, const ek_text_feature_t *features, u32 feature_count,
+                                    ek_arena_t *glyph_arena, ek_arena_t *run_arena,
                                     ek_shaped_glyph_t **glyphs, u32 *glyph_count, ek_shaped_run_t **runs,
                                     u32 *run_count) {
   *glyphs = NULL;
@@ -87,7 +88,9 @@ static kbts_shape_error ek_kb_shape(ek_kb_shaper_t *s, ek_kb_font_t *const *chai
                              : dir == EK_TEXT_DIR_RTL ? KBTS_DIRECTION_RTL
                                                       : KBTS_DIRECTION_DONT_KNOW;
   kbts_ShapeBegin(s->ctx, direction, KBTS_LANGUAGE_DONT_KNOW);
+  for (u32 i = 0; i < feature_count; i++) kbts_ShapePushFeature(s->ctx, features[i].tag, (int)features[i].value);
   kbts_ShapeUtf8WithUserId(s->ctx, text.data, (int)text.len, 0, KBTS_USER_ID_GENERATION_MODE_SOURCE_INDEX);
+  for (u32 i = feature_count; i-- > 0;) kbts_ShapePopFeature(s->ctx, features[i].tag);
   kbts_ShapeEnd(s->ctx);
   kbts_shape_error error = kbts_ShapeError(s->ctx);
   if (error != KBTS_SHAPE_ERROR_NONE) return error;

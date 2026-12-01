@@ -186,7 +186,7 @@ static void ek_math_draw_rule(ek_t *e, f32 x, f32 y, f32 w, f32 h, ek_color_t c,
 static void ek_math_draw_one_glyph(ek_t *e, ek_font_h font, u32 glyph, f32 gx, f32 gy, f32 px_size, ek_color_t color,
                                    ek_text_method_t method, f32 view_scale) {
   if (!glyph || !color.a || px_size <= 0.1f) return;
-  ek_text_resolved_t ps = { .font = font, .size = px_size, .color = color, .method = method };
+  ek_text_resolved_t ps = { .font = font, .size = px_size, .color = color, .method = method, .contrast = ek_text_contrast(color, 1.0f) };
   ek_text_xform_t xf = {0};
   ek_text_method_t m = method;
   if (m == EK_TEXT_AUTO) m = e->slug ? EK_TEXT_SLUG : EK_TEXT_ATLAS;

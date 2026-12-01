@@ -113,6 +113,15 @@ static f32 ek_field_pseudo(const ek_field_edge_t *e, ek_vec2_t p, ek_field_hit_t
   return d;
 }
 
+// The box an edge stays in (its points' hull's), and how far p is from it: no
+// farther than the edge is.
+typedef struct { f32 x0, y0, x1, y1; } ek_field_box_t;
+
+static f32 ek_field_box_dist2(const ek_field_box_t *b, ek_vec2_t p) {
+  f32 dx = EK_MAX(EK_MAX(b->x0 - p.x, p.x - b->x1), 0.0f), dy = EK_MAX(EK_MAX(b->y0 - p.y, p.y - b->y1), 0.0f);
+  return dx * dx + dy * dy;
+}
+
 static bool ek_field_closer(ek_field_hit_t a, ek_field_hit_t b) {
   f32 da = ek_absf(a.dist), db = ek_absf(b.dist);
   return da < db || (da == db && a.ortho < b.ortho);
@@ -226,21 +235,58 @@ bool ek_text_field(const ek_glyph_outline_t *o, f32 size, f32 range, bool multi,
   u32 channels = multi ? 4u : 1u;
   f32 *field = EK_PUSH_ARRAY(temp.arena, f32, (u64)w * (u64)h * 4u);
   s64 agree = 0;
+  ek_field_box_t *boxes = EK_PUSH_ARRAY(temp.arena, ek_field_box_t, n);
+  for (u32 i = 0; i < n; i++) {
+    const ek_field_edge_t *e = &edges[i];
+    boxes[i] = (ek_field_box_t){ EK_MIN(e->p0.x, EK_MIN(e->p1.x, e->p2.x)), EK_MIN(e->p0.y, EK_MIN(e->p1.y, e->p2.y)),
+                                 EK_MAX(e->p0.x, EK_MAX(e->p1.x, e->p2.x)), EK_MAX(e->p0.y, EK_MAX(e->p1.y, e->p2.y)) };
+  }
+  // How far a channel's nearest edge (3: any edge) is expected to be from this
+  // texel at most: a step of one pixel changes it by one. Edges in boxes
+  // farther than that, or than what was found, are skipped, which is nearly
+  // all of them; the rest keep their order, so ties go as if none were. The
+  // nearest point on a curve is approximate and may jump: a texel whose
+  // nearest turns out beyond the expected is done again with every edge.
+  f32 reach[4], row_reach[4] = { 1e15f, 1e15f, 1e15f, 1e15f };
+  const f32 slack = 1.01f;
   for (s32 y = 0; y < h; y++) {
+    EK_MEM_COPY(reach, row_reach, sizeof(reach));
     for (s32 x = 0; x < w; x++) {
       ek_vec2_t p = ek_v2((f32)x + 0.5f, (f32)y + 0.5f);
-      ek_field_hit_t best_all = { 1e30f, 1.0f, 0.0f }, best[3] = { { 1e30f, 1.0f, 0.0f }, { 1e30f, 1.0f, 0.0f },
-                                                                      { 1e30f, 1.0f, 0.0f } };
+      const ek_field_hit_t none = { 1e30f, 1.0f, 0.0f };
+      ek_field_hit_t best_all = none, best[3] = { none, none, none };
       u32 best_edge[3] = { 0, 0, 0 };
-      for (u32 i = 0; i < n; i++) {
-        ek_field_hit_t hit = ek_field_nearest(&edges[i], p);
-        if (ek_field_closer(hit, best_all)) best_all = hit;
-        for (u32 ch = 0; ch < 3u && multi; ch++) {
-          if ((edges[i].color & (1u << ch)) && ek_field_closer(hit, best[ch])) {
-            best[ch] = hit;
-            best_edge[ch] = i;
+      f32 expected[4];
+      EK_MEM_COPY(expected, reach, sizeof(reach));
+      for (u32 pass = 0; pass < 2u; pass++) {
+        for (u32 i = 0; i < n; i++) {
+          f32 limit = reach[3];
+          for (u32 ch = 0; ch < 3u && multi; ch++) {
+            if (edges[i].color & (1u << ch)) limit = EK_MAX(limit, reach[ch]);
+          }
+          if (ek_field_box_dist2(&boxes[i], p) > limit * limit) continue;
+          ek_field_hit_t hit = ek_field_nearest(&edges[i], p);
+          f32 found = ek_absf(hit.dist) + 0.01f;
+          reach[3] = EK_MIN(reach[3], found);
+          if (ek_field_closer(hit, best_all)) best_all = hit;
+          for (u32 ch = 0; ch < 3u && multi; ch++) {
+            if (!(edges[i].color & (1u << ch))) continue;
+            reach[ch] = EK_MIN(reach[ch], found);
+            if (ek_field_closer(hit, best[ch])) {
+              best[ch] = hit;
+              best_edge[ch] = i;
+            }
           }
         }
+        bool surprised = ek_absf(best_all.dist) > expected[3];
+        for (u32 ch = 0; ch < 3u && multi; ch++) surprised = surprised || ek_absf(best[ch].dist) > expected[ch];
+        if (!surprised) break;
+        best_all = best[0] = best[1] = best[2] = none;
+        for (u32 k = 0; k < 4u; k++) reach[k] = expected[k] = 1e15f; // every edge
+      }
+      for (u32 k = 0; k < 4u; k++) {
+        if (x == 0) row_reach[k] = reach[k] + slack;
+        reach[k] += slack;
       }
       // The raster's box is its own: field texel (x, y) is its (x - cov.x, y - cov.y).
       s32 cx = x - cov.x, cy = y - cov.y;

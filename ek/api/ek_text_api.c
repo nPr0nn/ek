@@ -230,7 +230,24 @@ typedef struct {
   bool effects;        // any field effect asked for
   u32 extra;           // the fill pass's packed effects (ek_render_field_effects)
   ek_color_t outline_color;
+  u32 contrast;        // ek_text_contrast of the colour
+  sp_str_t features;
 } ek_text_resolved_t;
+
+#define EK_TEXT_CONTRAST 1.1f // black text's
+
+// How much a glyph's coverage grows, in hundredths (sprite.slang:
+// text_contrast), from how dark its colour is. Fitted to the ink of Chromium's
+// rendering of the same lines on light pages (12 to 32 px, greys and colours),
+// which is linear in it. What is under the text isn't known: from dark greys
+// to middle ones, as likely over a dark page, it fades out.
+static u32 ek_text_contrast(ek_color_t c, f32 amount) {
+  if (amount <= 0.0f) return 0;
+  f32 r = (f32)c.r / 255.0f, g = (f32)c.g / 255.0f, b = (f32)c.b / 255.0f;
+  f32 light = ek_sqrtf(0.2126f * r * r + 0.7152f * g * g + 0.0722f * b * b); // about as bright as it looks
+  f32 k = EK_TEXT_CONTRAST * amount * (1.0f - light) * EK_CLAMP((0.6f - light) / 0.3f, 0.0f, 1.0f);
+  return (u32)(EK_MIN(k, 2.55f) * 100.0f + 0.5f);
+}
 
 static bool ek_text_resolve(ek_t *e, const ek_text_style_t *style, ek_text_resolved_t *out) {
   const ek_text_style_t zero = {0};
@@ -258,6 +275,8 @@ static bool ek_text_resolve(ek_t *e, const ek_text_style_t *style, ek_text_resol
   out->extra = ek_render_field_effects(EK_MIN(style->outline * to_field, reach), EK_CLAMP(style->weight * to_field, -reach, reach),
                                        style->softness);
   out->outline_color = style->outline_color;
+  out->contrast = ek_text_contrast(out->color, style->contrast != 0.0f ? style->contrast : 1.0f);
+  out->features = style->features ? sp_cstr_as_str(style->features) : (sp_str_t){0};
   return true;
 }
 
@@ -266,15 +285,22 @@ _Static_assert((int)EK_ALIGN_RIGHT == (int)EK_TEXT_ALIGN_RIGHT && (int)EK_ALIGN_
 
 #define EK_TEXT_ATLAS_MAX_PX 48.0f // AUTO: the atlas up to this size (target pixels), Slug above
 
+// To whole numbers, down; what can't be on a target (huge, not a number) is kept in range.
+static s32 ek_text_floor(f32 x) {
+  x = EK_CLAMP(x, -1e9f, 1e9f);
+  s32 i = (s32)x;
+  return i - (x < (f32)i);
+}
+
 // One glyph through the atlas; false when the atlas can't take it.
 static bool ek_text_glyph_atlas(ek_t *e, const ek_text_resolved_t *st, const ek_text_xform_t *xf, ek_font_h font,
                                 u32 glyph, f32 gx, f32 gy) {
   // Pens snap to quarter pixels across (the atlas keeps four offsets) and
   // whole pixels down.
-  f32 q = ek_floorf(gx * (f32)EK_ATLAS_SUBPIXELS + 0.5f);
-  f32 ix = ek_floorf(q / (f32)EK_ATLAS_SUBPIXELS);
-  u32 sub = (u32)(q - ix * (f32)EK_ATLAS_SUBPIXELS);
-  f32 iy = ek_floorf(gy + 0.5f);
+  s32 q = ek_text_floor(gx * (f32)EK_ATLAS_SUBPIXELS + 0.5f);
+  u32 sub = (u32)q & (EK_ATLAS_SUBPIXELS - 1u);
+  f32 ix = (f32)((q - (s32)sub) / (s32)EK_ATLAS_SUBPIXELS);
+  f32 iy = (f32)ek_text_floor(gy + 0.5f);
   ek_atlas_glyph_t ag;
   ek_text_atlas_t *ta = &e->atlases[EK_ATLAS_COVERAGE];
   ek_atlas_result_t res = ek_glyph_atlas_get(ta->atlas, font, glyph, ek_glyph_atlas_size(st->size), sub, &ag);
@@ -286,7 +312,8 @@ static bool ek_text_glyph_atlas(ek_t *e, const ek_text_resolved_t *st, const ek_
                            ek_text_xform(xf, x0, y1) };
   const f32 texel = 1.0f / (f32)EK_ATLAS_PAGE_SIZE;
   f32 uv[4] = { (f32)ag.x * texel, (f32)ag.y * texel, (f32)(ag.x + ag.width) * texel, (f32)(ag.y + ag.height) * texel };
-  ek_render_sprite_pro(e->render, ta->pages[ag.page], corners, uv, st->color, EK_RENDER_KIND_COVERAGE, 0, 0);
+  ek_render_sprite_pro(e->render, ta->pages[ag.page], corners, uv, st->color,
+                       ek_render_kind_text(EK_RENDER_KIND_COVERAGE, st->contrast), 0, 0);
   return true;
 }
 
@@ -309,7 +336,8 @@ static bool ek_text_glyph_field(ek_t *e, const ek_text_resolved_t *st, const ek_
   const f32 texel = 1.0f / (f32)EK_ATLAS_PAGE_SIZE;
   f32 uv[4] = { (f32)ag.x * texel, (f32)ag.y * texel, (f32)(ag.x + ag.width) * texel, (f32)(ag.y + ag.height) * texel };
   ek_render_kind_t rk = kind == EK_ATLAS_MTSDF ? EK_RENDER_KIND_MTSDF : EK_RENDER_KIND_SDF;
-  ek_render_sprite_pro(e->render, ta->pages[ag.page], corners, uv, st->color, rk, oc, st->extra);
+  ek_render_sprite_pro(e->render, ta->pages[ag.page], corners, uv, st->color,
+                       ek_render_kind_text(rk, st->contrast), oc, st->extra);
   return true;
 }
 
@@ -329,7 +357,8 @@ static bool ek_text_glyph_slug(ek_t *e, const ek_text_resolved_t *st, const ek_t
   ek_vec2_t corners[4] = { ek_text_xform(xf, x0, y0), ek_text_xform(xf, x1, y0), ek_text_xform(xf, x1, y1),
                            ek_text_xform(xf, x0, y1) };
   f32 uv[4] = { ex0, ey1, ex1, ey0 };
-  ek_render_sprite_pro(e->render, (ek_gpu_texture_h){0}, corners, uv, st->color, EK_RENDER_KIND_SLUG, sg.offset, 0);
+  ek_render_sprite_pro(e->render, (ek_gpu_texture_h){0}, corners, uv, st->color,
+                       ek_render_kind_text(EK_RENDER_KIND_SLUG, st->contrast), sg.offset, 0);
   return true;
 }
 
@@ -355,7 +384,7 @@ static void ek_text_draw(ek_t *e, sp_str_t text, ek_vec2_t position, const ek_te
   ek_text_resolved_t st;
   if (!e->render || !ek_text_resolve(e, style, &st)) return;
   ek_shaped_t shaped;
-  if (!ek_text_shape(e->text, st.font, text, EK_TEXT_DIR_AUTO, &shaped) || !shaped.glyph_count) return;
+  if (!ek_text_shape_pro(e->text, st.font, text, EK_TEXT_DIR_AUTO, st.features, &shaped) || !shaped.glyph_count) return;
   ek_font_h chain[1 + EK_TEXT_MAX_FALLBACKS];
   ek_text_font_chain(e->text, st.font, chain);
   ek_temp_t temp = ek_scratch_begin(NULL);
@@ -388,12 +417,13 @@ static void ek_text_draw(ek_t *e, sp_str_t text, ek_vec2_t position, const ek_te
     f32 ox = 0.0f, oy = 0.0f;
     if (pass == 0) {
       ps.color = style->shadow_color;
+      ps.contrast = 0; // a shadow is as soft as it blends
       ps.outline_color = (ek_color_t){0};
       ps.extra = ek_render_field_effects(0.0f, 0.0f, style->shadow_softness) |
                  (st.extra & 0xFF00u); // the fill's weight, its outline folded in below
       if (style->outline > 0.0f) {
         f32 grow = EK_MIN(style->outline * EK_FIELD_SIZE / st.size, EK_FIELD_RANGE * 0.5f);
-        f32 w = (f32)(s32)(s8)((st.extra >> 8) & 0xFFu) / 32.0f + grow;
+        f32 w = (f32)(s32)(s8)((st.extra >> 8) & 0xFFu) / 16.0f + grow;
         ps.extra = ek_render_field_effects(0.0f, EK_MIN(w, EK_FIELD_RANGE * 0.5f), style->shadow_softness);
       }
       ox = style->shadow.x;
@@ -420,6 +450,7 @@ static void ek_text_draw(ek_t *e, sp_str_t text, ek_vec2_t position, const ek_te
             ls.color.a = (u8)((ls.color.a * ps.color.a + 127u) / 255u);
           }
           ls.extra &= 0xFF00u;
+          ls.contrast = 0; // a picture's colours, not ink
         }
         ek_text_glyph(e, &ls, &xf, f, layers[l].glyph, gx, gy, method, view_scale);
       }
@@ -453,7 +484,7 @@ bool ek_shape_add_text(ek_t *e, ek_shape_t *shape, sp_str_t text, ek_vec2_t posi
   ek_text_resolved_t st;
   if (!ek_text_resolve(e, style, &st)) return false;
   ek_shaped_t shaped;
-  if (!ek_text_shape(e->text, st.font, text, EK_TEXT_DIR_AUTO, &shaped)) return false;
+  if (!ek_text_shape_pro(e->text, st.font, text, EK_TEXT_DIR_AUTO, st.features, &shaped)) return false;
   ek_temp_t temp = ek_scratch_begin(NULL);
   ek_layout_t lay;
   ek_text_layout(e->text, &shaped, &st.layout, temp.arena, &lay);
@@ -487,7 +518,7 @@ ek_vec2_t ek_measure_text(ek_t *e, sp_str_t text, const ek_text_style_t *style) 
   ek_text_resolved_t st;
   if (!ek_text_resolve(e, style, &st)) return (ek_vec2_t){0};
   ek_shaped_t shaped;
-  if (!ek_text_shape(e->text, st.font, text, EK_TEXT_DIR_AUTO, &shaped)) return (ek_vec2_t){0};
+  if (!ek_text_shape_pro(e->text, st.font, text, EK_TEXT_DIR_AUTO, st.features, &shaped)) return (ek_vec2_t){0};
   ek_temp_t temp = ek_scratch_begin(NULL);
   ek_layout_t lay;
   ek_text_layout(e->text, &shaped, &st.layout, temp.arena, &lay);

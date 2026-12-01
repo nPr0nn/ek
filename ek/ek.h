@@ -815,7 +815,7 @@ typedef struct {
   f32 rotation;        // degrees, clockwise, about origin (raylib's DrawTextPro)
   ek_vec2_t origin;    // pixels in the text's box; with a rotation, position is where it lands
   // Effects (AUTO picks MTSDF when any is set). Pixels at the text's size;
-  // the field reaches about size / 10 past the outline, so keep them under that.
+  // the field reaches about size / 5 past the outline, so keep them under that.
   f32 weight;               // fields: thicker (> 0) or thinner (< 0)
   f32 outline;              // fields: an outline this wide around the glyphs...
   ek_color_t outline_color; // ...in this colour
@@ -823,6 +823,9 @@ typedef struct {
   ek_vec2_t shadow;         // a copy underneath, moved by this much (any method)...
   ek_color_t shadow_color;  // ...in this colour (alpha 0: no shadow)
   f32 shadow_softness;      // fields: the shadow's blur (a glow, with no offset)
+  f32 contrast;             // dark text is drawn heavier, as browsers do (blending in linear light thins it):
+                            // 0 the usual amount, 0.5 half of it, 2 twice, below 0 none. Light text never is
+  const char *features;     // OpenType features: "tnum, -liga, ss01=2" (on, off, a value); NULL: the font's defaults
 } ek_text_style_t;
 
 ek_font_t ek_font_load(ek_t *e, const char *path);

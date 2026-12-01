@@ -100,6 +100,12 @@ static void text_page_zoom(ek_t *e, text_t *t) {
                 sp_fmt_float((f64)t->zoom), sp_fmt_cstr(t->manual ? "(yours)" : "(animated)"));
 }
 
+static void text_dark(ek_t *e, ek_vec2_t at, f32 size, bool thin) {
+  c8 buf[96];
+  sp_str_r s = sp_fmt_buf(buf, sizeof(buf), "{} px{}: The quick brown fox, 0123456789.", sp_fmt_uint((u64)size), sp_fmt_cstr(thin ? ", contrast off" : ""));
+  ek_draw_text_pro(e, s.value, at, &(ek_text_style_t){ .size = size, .color = EK_COLOR(20, 20, 24, 255), .contrast = thin ? -1.0f : 0.0f });
+}
+
 void ek_game_frame(ek_t *e, void *state) {
   text_t *t = state;
   if (ek_key_pressed(e, EK_KEY_ESCAPE)) ek_quit(e);
@@ -172,6 +178,18 @@ void ek_game_frame(ek_t *e, void *state) {
   ek_draw_text_pro(e, sp_str_lit("24px {}[]"), (ek_vec2_t){ 880, 252 },
                   &(ek_text_style_t){ .font = pixel, .size = 24, .color = EK_COLOR(190, 255, 190, 255) });
 
+  // OpenType features: what the font has, switched on and off.
+  const struct { const char *text, *features; } features[] = {
+    { "1/2 3/4", "frac" }, { "Small Caps", "smcp" }, { "0123 old", "onum" }, { "H2O", "subs" }, { "AV fi", "-kern -liga" },
+  };
+  for (u32 i = 0; i < EK_ARRAY_COUNT(features); i++) {
+    f32 x = 40 + (f32)i * 165;
+    ek_draw_text_pro(e, sp_cstr_as_str(features[i].text), (ek_vec2_t){ x, 250 },
+                    &(ek_text_style_t){ .size = 20, .color = EK_COLOR(225, 225, 235, 255), .features = features[i].features });
+    ek_draw_text_pro(e, sp_cstr_as_str(features[i].features), (ek_vec2_t){ x, 276 },
+                    &(ek_text_style_t){ .font = t->mono, .size = 11, .color = EK_COLOR(130, 135, 150, 255) });
+  }
+
   // Wrapped and aligned in a box.
   const ek_align_t aligns[] = { EK_ALIGN_LEFT, EK_ALIGN_CENTER, EK_ALIGN_RIGHT };
   for (u32 i = 0; i < 3; i++) {
@@ -192,12 +210,12 @@ void ek_game_frame(ek_t *e, void *state) {
                   &(ek_text_style_t){ .font = t->mono, .size = 16, .color = EK_COLOR(150, 200, 255, 255) });
   ek_draw_textf(e, (ek_vec2_t){ 40, 670 }, 16, EK_COLOR(180, 180, 190, 255), "time {:.2} s, frame {}, {:.1} fps   Tab: the zoom page",
                 sp_fmt_float((f64)t->time), sp_fmt_uint(ek_frame_index(e)), sp_fmt_float((f64)ek_fps(e)));
-  // Dark on light: the case linear blending makes thin.
-  ek_draw_rect(e, (ek_rect_t){ 860, 560, 380, 120 }, EK_COLOR(240, 238, 230, 255));
-  ek_draw_text_pro(e, sp_str_lit("Dark text on a light page, 13 and 16 px. The quick brown fox."),
-                  (ek_vec2_t){ 870, 570 }, &(ek_text_style_t){ .size = 13, .wrap = 360, .color = EK_COLOR(20, 20, 24, 255) });
-  ek_draw_text_pro(e, sp_str_lit("Dark text on a light page, 13 and 16 px. The quick brown fox."),
-                  (ek_vec2_t){ 870, 615 }, &(ek_text_style_t){ .size = 16, .wrap = 360, .color = EK_COLOR(20, 20, 24, 255) });
+  // Dark on light: linear blending thins it, so it is drawn heavier (contrast); the last line without.
+  ek_draw_rect(e, (ek_rect_t){ 860, 560, 380, 130 }, EK_COLOR(240, 238, 230, 255));
+  const f32 dark_sizes[] = { 11, 13, 16, 13 };
+  for (u32 i = 0; i < 4; i++) {
+    text_dark(e, (ek_vec2_t){ 870, 566 + (f32)i * 30 }, dark_sizes[i], i == 3);
+  }
   ek_draw_end(e);
 }
 

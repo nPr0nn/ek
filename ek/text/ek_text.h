@@ -206,7 +206,7 @@ bool ek_text_raster(const ek_glyph_outline_t *outline, f32 size, f32 shift_x, f3
 // multi: MTSDF (RGBA: multi-channel pseudo-distances, the true distance in
 // alpha); else SDF (one channel, the true distance). False past 1024 a side.
 #define EK_FIELD_SIZE 40.0f // pixels per em the atlas builds fields at
-#define EK_FIELD_RANGE 8.0f // pixels of distance a field spans (outlines and glows up to ~4 field pixels)
+#define EK_FIELD_RANGE 16.0f // pixels of distance a field spans (outlines and glows reach half of it past the outline)
 bool ek_text_field(const ek_glyph_outline_t *outline, f32 size, f32 range, bool multi, ek_arena_t *arena,
                    ek_glyph_bitmap_t *out);
 
@@ -367,6 +367,12 @@ typedef enum {
 // lane's next ek_text_shape. False (and empty) when the font is dead or the
 // shaper fails (logged); empty text is true with no glyphs.
 bool ek_text_shape(ek_text_t *t, ek_font_h font, sp_str_t text, ek_text_dir_t dir, ek_shaped_t *out);
+// With OpenType features: "tnum, -liga, ss01=2" (on, off, a value). What
+// isn't a feature in it, and features the font doesn't have, do nothing.
+bool ek_text_shape_pro(ek_text_t *t, ek_font_h font, sp_str_t text, ek_text_dir_t dir, sp_str_t features, ek_shaped_t *out);
+#define EK_TEXT_MAX_FEATURES 16u
+typedef struct { u32 tag, value; } ek_text_feature_t; // the tag's first character lowest
+u32  ek_text_features(sp_str_t list, ek_text_feature_t out[EK_TEXT_MAX_FEATURES]);
 
 // Cache counters for this lane since its last reset (EK_PERF, tests).
 typedef struct {

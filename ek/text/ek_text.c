@@ -259,8 +259,9 @@ static ek_text_lane_t *ek_text_lane(ek_text_t *t) {
   return lane;
 }
 
-static u64 ek_text_key(ek_text_t *t, ek_font_h font, ek_text_dir_t dir, sp_str_t text) {
+static u64 ek_text_key(ek_text_t *t, ek_font_h font, ek_text_dir_t dir, sp_str_t features, sp_str_t text) {
   u64 seed = t->epoch * 0x9E3779B97F4A7C15ull ^ ((u64)font.v << 8) ^ (u64)dir;
+  if (features.len) seed = sp_hash_bytes(features.data, features.len, seed);
   return sp_hash_bytes(text.data, text.len, seed);
 }
 
@@ -280,7 +281,44 @@ static void ek_text_entry_view(ek_text_lane_t *lane, const ek_text_cache_entry_t
   };
 }
 
+u32 ek_text_features(sp_str_t list, ek_text_feature_t out[EK_TEXT_MAX_FEATURES]) {
+  u32 n = 0;
+  for (u32 i = 0; i < list.len && n < EK_TEXT_MAX_FEATURES;) {
+    c8 c = list.data[i];
+    if (c == ',' || c == ' ') {
+      i++;
+      continue;
+    }
+    u32 end = i;
+    while (end < list.len && list.data[end] != ',' && list.data[end] != ' ') end++;
+    u32 value = c == '-' ? 0u : 1u;
+    if (c == '-' || c == '+') i++;
+    bool ok = end - i >= 4u;
+    u32 tag = 0; // the four characters as the font file has them, the first one lowest
+    for (u32 k = 0; ok && k < 4u; k++) {
+      c8 x = list.data[i + k];
+      ok = (x >= 'a' && x <= 'z') || (x >= 'A' && x <= 'Z') || (x >= '0' && x <= '9');
+      tag |= (u32)(u8)x << (8u * k);
+    }
+    if (ok && end - i > 4u) { // "=value"
+      ok = list.data[i + 4u] == '=' && end - i > 5u && end - i <= 8u;
+      value = 0;
+      for (u32 k = i + 5u; ok && k < end; k++) {
+        ok = list.data[k] >= '0' && list.data[k] <= '9';
+        value = value * 10u + (u32)(list.data[k] - '0');
+      }
+    }
+    if (ok) out[n++] = (ek_text_feature_t){ tag, value }; // what isn't a feature is skipped
+    i = end;
+  }
+  return n;
+}
+
 bool ek_text_shape(ek_text_t *t, ek_font_h font, sp_str_t text, ek_text_dir_t dir, ek_shaped_t *out) {
+  return ek_text_shape_pro(t, font, text, dir, (sp_str_t){0}, out);
+}
+
+bool ek_text_shape_pro(ek_text_t *t, ek_font_h font, sp_str_t text, ek_text_dir_t dir, sp_str_t features, ek_shaped_t *out) {
   *out = (ek_shaped_t){ .font = font };
   ek_font_h chain[1 + EK_TEXT_MAX_FALLBACKS];
   u32 chain_count = ek_text_font_chain(t, font, chain);
@@ -290,7 +328,7 @@ bool ek_text_shape(ek_text_t *t, ek_font_h font, sp_str_t text, ek_text_dir_t di
   if (!lane) return false;
   ek_arena_clear(lane->big);
 
-  u64 hash = ek_text_key(t, font, dir, text);
+  u64 hash = ek_text_key(t, font, dir, features, text);
   u32 home = (u32)hash & (EK_TEXT_CACHE_ENTRIES - 1u);
   u32 victim = home;
   u64 oldest = UINT64_MAX;
@@ -312,6 +350,8 @@ bool ek_text_shape(ek_text_t *t, ek_font_h font, sp_str_t text, ek_text_dir_t di
   }
   lane->stats.misses++;
 
+  ek_text_feature_t feature_list[EK_TEXT_MAX_FEATURES];
+  u32 feature_count = ek_text_features(features, feature_list);
   ek_kb_font_t *kb[1 + EK_TEXT_MAX_FALLBACKS];
   f32 scales[1 + EK_TEXT_MAX_FALLBACKS];
   for (u32 i = 0; i < chain_count; i++) {
@@ -332,8 +372,8 @@ bool ek_text_shape(ek_text_t *t, ek_font_h font, sp_str_t text, ek_text_dir_t di
   u32 glyph_count, run_count;
   kbts_shape_error error;
   for (;;) {
-    error = ek_kb_shape(lane->shaper, kb, scales, chain_count, text, dir, glyph_temp.arena, run_temp.arena, &glyphs,
-                        &glyph_count, &runs, &run_count);
+    error = ek_kb_shape(lane->shaper, kb, scales, chain_count, text, dir, feature_list, feature_count, glyph_temp.arena,
+                        run_temp.arena, &glyphs, &glyph_count, &runs, &run_count);
     if (error != KBTS_SHAPE_ERROR_OUT_OF_MEMORY || lane->shaper->size >= EK_TEXT_SHAPER_MAX) break;
     // A larger shaper; the old block stays in the lane's arena (bounded: sizes double).
     ek_kb_shaper_t *bigger = ek_kb_shaper_place(lane->arena, lane->shaper->size * 2u);
@@ -432,6 +472,34 @@ typedef struct {
   f32 width;
 } ek_text_span_t;
 
+// Labels: one left-to-right run on one line, at the start. What the general
+// way gives, without its passes. False: it isn't one.
+static bool ek_text_layout_label(const ek_shaped_t *shaped, const ek_layout_desc_t *desc, ek_arena_t *arena, ek_layout_t *out) {
+  if (shaped->run_count != 1 || shaped->runs[0].rtl || shaped->runs[0].paragraph_rtl || desc->wrap > 0.0f) return false;
+  u32 n = shaped->glyph_count;
+  // A newline, or a required break, is another line.
+  u16 flags = 0;
+  for (u32 i = 0; i < n; i++) flags |= shaped->glyphs[i].flags & (u16)(i ? EK_SHAPED_NEWLINE | EK_SHAPED_HARD : EK_SHAPED_NEWLINE);
+  if (flags || !n) return false;
+  out->lines = EK_PUSH(arena, ek_text_line_t);
+  out->line_count = 1;
+  out->glyphs = EK_PUSH_ARRAY_NO_ZERO(arena, ek_placed_glyph_t, n);
+  f32 pen = 0.0f, ink = 0.0f;
+  for (u32 i = 0; i < n; i++) {
+    const ek_shaped_glyph_t *g = &shaped->glyphs[i];
+    if (!(g->flags & EK_SHAPED_SPACE)) {
+      out->glyphs[out->glyph_count++] = (ek_placed_glyph_t){ .glyph = g->glyph, .font = g->font, .flags = g->flags,
+                                                             .cluster = g->cluster, .x = pen + g->dx, .y = 0.0f - g->dy };
+      ink = pen + g->advance; // spacing after the last glyph isn't ink
+    }
+    pen += g->advance + desc->spacing;
+  }
+  out->width = ink;
+  // Every alignment is the same in a box as wide as the line.
+  out->lines[0] = (ek_text_line_t){ .count = out->glyph_count, .text_start = shaped->glyphs[0].cluster, .text_end = shaped->text_len, .width = ink };
+  return true;
+}
+
 void ek_text_layout(ek_text_t *t, const ek_shaped_t *shaped, const ek_layout_desc_t *desc, ek_arena_t *arena,
                     ek_layout_t *out) {
   *out = (ek_layout_t){0};
@@ -439,6 +507,10 @@ void ek_text_layout(ek_text_t *t, const ek_shaped_t *shaped, const ek_layout_des
   f32 line_height = desc->line_height > 0.0f ? desc->line_height : info.ascent - info.descent + info.line_gap;
   out->ascent = info.ascent;
   out->line_height = line_height;
+  if (ek_text_layout_label(shaped, desc, arena, out)) {
+    out->height = info.ascent - info.descent;
+    return;
+  }
   u32 n = shaped->glyph_count;
   ek_temp_t temp = ek_scratch_begin(arena);
 

@@ -155,7 +155,7 @@ typedef enum {
 // field pixels (EK_FIELD_SIZE per em), softness target pixels.
 static inline u32 ek_render_field_effects(f32 outline, f32 weight, f32 softness) {
   u32 o = (u32)EK_CLAMP(outline * 32.0f + 0.5f, 0.0f, 255.0f);
-  u32 w = (u32)(s32)EK_CLAMP(weight * 32.0f + (weight >= 0.0f ? 0.5f : -0.5f), -127.0f, 127.0f) & 0xFFu;
+  u32 w = (u32)(s32)EK_CLAMP(weight * 16.0f + (weight >= 0.0f ? 0.5f : -0.5f), -127.0f, 127.0f) & 0xFFu;
   u32 s = (u32)EK_CLAMP(softness * 16.0f + 0.5f, 0.0f, 255.0f);
   return o | w << 8 | s << 16;
 }
@@ -166,6 +166,10 @@ static inline u32 ek_render_field_effects(f32 outline, f32 weight, f32 softness)
 // half resolution (two passes) and puts it back: keep them few. A frame with
 // any draws the window through an offscreen texture.
 void ek_render_blur(ek_render_t *r, ek_rect_t rect, f32 radius, const f32 radii[4]);
+// A glyph's kind word: its coverage grows by contrast (hundredths, up to 255; 0 none).
+static inline ek_render_kind_t ek_render_kind_text(ek_render_kind_t kind, u32 contrast) {
+  return (ek_render_kind_t)((u32)kind | contrast << 16);
+}
 // ek_render_sprite with everything: the kind and its data and extra words.
 void ek_render_sprite_pro(ek_render_t *r, ek_gpu_texture_h texture, const ek_vec2_t corners[4], const f32 uv[4],
                           ek_color_t color, ek_render_kind_t kind, u32 data, u32 extra);

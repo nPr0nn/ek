@@ -32,6 +32,7 @@ struct Sprite {
            // w: fields' effects (outline | weight << 8 | softness << 16; ek_render_field_effects)
 };
 static const uint WIDE = 0x100u;
+// Bits 16 to 23 of the kind word: a glyph's contrast (ek_render_kind_text).
 static const uint SLUG_FRAME = 0x200u; // the Slug record is in frame memory (data: its word offset there)
 
 EK_UNIFORM(Batch) batch;
@@ -68,7 +69,7 @@ struct VertexOut {
   // (zw). The quad is affine, so this is exact and constant (no derivatives in
   // control flow that varies per sprite, which WGSL forbids).
   nointerpolation float4 em_per_px : JACOBIAN;
-  nointerpolation uint frame : FRAMEDATA; // Slug: the record is in frame memory
+  nointerpolation uint frame : FRAMEDATA; // bit 0 Slug: the record is in frame memory; bits 8 to 15 a glyph's contrast
 };
 
 // Sprite kinds (ek_render_kind_t).
@@ -83,7 +84,7 @@ static const uint KIND_SCENE = 8;    // a 3D scene's HDR image (premultiplied, l
 static const uint KIND_BLUR = 7;     // the renderer's blurs: data 0/1 a Gaussian pass along x/y (extra: the tap step in uv), 2 the result in a rounded rect (extra: its record)
 // Distance fields span FIELD_RANGE field texels on atlas pages of PAGE_SIZE
 // (EK_FIELD_RANGE and EK_ATLAS_PAGE_SIZE in ek/text/ek_text.h).
-static const float FIELD_RANGE = 8.0;
+static const float FIELD_RANGE = 16.0;
 static const float PAGE_SIZE = 1024.0;
 
 float4 unpack_color(uint c) {
@@ -134,7 +135,7 @@ VertexOut vertex_main(uint vertex_id : SV_VertexID, uint instance_id : SV_Instan
   float4 oc = unpack_color(data);
   o.outline = float4(srgb_to_linear(oc.rgb) * oc.a, oc.a);
   o.em_per_px = float4(0.0);
-  o.frame = (s.c.y & SLUG_FRAME) != 0u ? 1u : 0u;
+  o.frame = ((s.c.y & SLUG_FRAME) != 0u ? 1u : 0u) | ((s.c.y >> 8) & 0xFF00u);
   if (kind >= KIND_SLUG) {
     // uv = E * Q^-1, from the edges on the target (Q) and in uv (E): the
     // camera is linear, so only the edges matter.
@@ -237,6 +238,14 @@ float slug_coverage(bool frame, uint g, float2 em, float2 ppe, bool eo) {
   float c = abs(cov[0] * wgt[0] + cov[1] * wgt[1]) / max(wgt[0] + wgt[1], 1.0 / 65536.0);
   c = max(c, min(abs(cov[0]), abs(cov[1])));
   return saturate(c);
+}
+
+// Blending in linear light thins dark text: half-covered pixels of black on
+// white come out lighter than the eye's middle. The coverage grows by the
+// contrast the text's colour asks for (0 for light text).
+float text_contrast(float c, uint frame) {
+  float k = float((frame >> 8) & 0xFFu) / 100.0;
+  return min(c + k * c * (1.0 - c), 1.0);
 }
 
 // ---------------------------------------------------------------------------
@@ -571,10 +580,14 @@ float4 fragment_main(VertexOut i) : SV_Target {
     return float4(c, 1.0) * min(hdr.a, 1.0) * i.color;
   }
   if (i.kind == KIND_SLUG) {
-    // Pixels per em along each axis: a pixel step moves |dx| + |dy| ems.
-    float2 ppe = 1.0 / max(abs(i.em_per_px.xy) + abs(i.em_per_px.zw), float2(1e-9));
+    // Pixels per em along each em axis: the pixel's width there. Its
+    // footprint's box (|dx| + |dy|) would blur turned text to half again as
+    // wide an edge; the length keeps every angle as sharp as upright.
+    float2 ppe = 1.0 / max(float2(length(i.em_per_px.xz), length(i.em_per_px.yw)), float2(1e-9));
     // Solid: a quad wholly inside a cut fill (ek_render_fill_part_t), no curves to evaluate.
-    float c = (i.extra & 4u) != 0u ? 1.0 : slug_coverage(i.frame != 0u, i.data, i.uv, ppe, (i.extra & 2u) != 0u);
+    float c = 1.0;
+    if ((i.extra & 4u) == 0u) c = slug_coverage((i.frame & 1u) != 0u, i.data, i.uv, ppe, (i.extra & 2u) != 0u);
+    c = text_contrast(c, i.frame);
     if ((i.extra & 1u) != 0u) c = c >= 0.5 ? 1.0 : 0.0; // hard edges
     uint paint = i.extra >> 3;
     float4 color = i.color;
@@ -614,7 +627,7 @@ float4 fragment_main(VertexOut i) : SV_Target {
     return float4(c.rgb, 1.0) * cover;
   }
   float4 t = sample_slot(i.slot, i.uv);
-  if (i.kind == KIND_COVERAGE) t = t.rrrr;
+  if (i.kind == KIND_COVERAGE) return i.color * text_contrast(t.r, i.frame);
   if (i.kind >= KIND_SDF) {
     // Distances in field pixels, positive inside: the fill from the median
     // (MTSDF) or the field; outlines from the true distance (MTSDF's alpha),
@@ -625,14 +638,14 @@ float4 fragment_main(VertexOut i) : SV_Target {
     float2 tex_per_px = (abs(i.em_per_px.xy) + abs(i.em_per_px.zw)) * PAGE_SIZE;
     float scale = max(0.5 * dot(float2(1.0), 1.0 / max(tex_per_px, float2(1e-6))), 1.0 / FIELD_RANGE);
     float outline = float(i.extra & 0xFFu) / 32.0;
-    float weight = float(int((i.extra >> 8) & 0xFFu) - ((i.extra & 0x8000u) != 0u ? 256 : 0)) / 32.0;
+    float weight = float(int((i.extra >> 8) & 0xFFu) - ((i.extra & 0x8000u) != 0u ? 256 : 0)) / 16.0;
     // A blur wider than the field's reach (FIELD_RANGE / 2 field pixels, less
     // what weight and outline already spend) would never fade out inside the
     // quad: cap it so alpha meets 0 at the field's last distance.
     float room = max(FIELD_RANGE * 0.5 - max(weight, 0.0) - outline, 0.25);
     float soft = min(1.0 + float((i.extra >> 16) & 0xFFu) / 16.0, max(2.0 * room * scale, 1.0));
     float df = ((fill - 0.5) * FIELD_RANGE + weight) * scale;
-    float a_fill = saturate(df / soft + 0.5);
+    float a_fill = text_contrast(saturate(df / soft + 0.5), i.frame);
     if (outline <= 0.0) return i.color * a_fill;
     float db = ((body - 0.5) * FIELD_RANGE + weight + outline) * scale;
     float a_body = max(saturate(db / soft + 0.5), a_fill);
