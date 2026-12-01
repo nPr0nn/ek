@@ -21,7 +21,7 @@
 #define EK_MIXER_COMMANDS     2048u // the command ring; a power of two
 #define EK_MIXER_MAX_STEP     64.0f // pitch times rate ratio, at most
 #define EK_MIXER_DECLICK      0.005f // seconds: stops, pauses and parameter changes ramp over this
-#define EK_VORBIS_MEMORY      EK_KB(256) // a streamed Vorbis voice's decoder memory
+#define EK_AUDIO_DECODER_MEMORY EK_KB(256) // a streamed Vorbis or MP3 voice's decoder memory
 #define EK_QOA_FRAME          5120u // samples per channel in a QOA frame
 
 // Every callback the audio thread runs: count stereo frames, interleaved, in
@@ -36,6 +36,7 @@ typedef enum {
   EK_AUDIO_PCM16 = 0, // decoded: pcm holds the frames
   EK_AUDIO_QOA,       // streamed: file holds a QOA file, decoded while playing
   EK_AUDIO_VORBIS,    // streamed: file holds an Ogg Vorbis file
+  EK_AUDIO_MP3,       // streamed: file holds an MP3 file
 } ek_audio_codec_t;
 
 typedef struct {
@@ -44,11 +45,19 @@ typedef struct {
   u64 frames;
 } ek_audio_info_t;
 
+// Where an MP3's frames are, for seeks (dr_mp3's seek points).
+typedef struct { u64 words[3]; } ek_mp3_seek_t;
+typedef struct {
+  ek_mp3_seek_t *points;
+  u32 count;
+} ek_mp3_table_t;
+
 typedef struct {
   ek_audio_codec_t codec;
   ek_audio_info_t info;
   const s16 *pcm;      // EK_AUDIO_PCM16: info.frames x info.channels samples
-  sp_mem_slice_t file; // QOA, VORBIS
+  sp_mem_slice_t file; // QOA, VORBIS, MP3
+  ek_mp3_table_t table; // MP3
 } ek_audio_sound_t;
 
 // ---------------------------------------------------------------------------
@@ -79,13 +88,47 @@ void    *ek_vorbis_open(sp_mem_slice_t file, void *mem, u32 mem_size); // NULL: 
 u32      ek_vorbis_read(void *vorbis, s16 *out, u32 frames, u32 channels);
 bool     ek_vorbis_seek(void *vorbis, u64 frame);
 
+// MP3 (dr_mp3: layers I to III, MPEG 1, 2 and 2.5). A decoder lives in
+// EK_MP3_MEMORY bytes of mem and allocates nothing. The encoder's delay and
+// padding are cut when the file says how long they are (a LAME tag).
+#define EK_MP3_MEMORY EK_KB(48)
+bool           ek_mp3_is(sp_mem_slice_t file); // by its first bytes
+ek_err_t       ek_mp3_info(ek_arena_t *scratch, sp_mem_slice_t file, ek_audio_info_t *info);
+// At most count points spread over the file: a seek decodes from the nearest one before. Without a table seeks
+// decode from the start.
+ek_mp3_table_t ek_mp3_seek_table(ek_arena_t *arena, ek_arena_t *scratch, sp_mem_slice_t file, u32 count);
+void          *ek_mp3_open(sp_mem_slice_t file, const ek_mp3_table_t *table, void *mem); // table: NULL for none
+u32            ek_mp3_read(void *mp3, s16 *out, u32 frames); // channels: the file's
+bool           ek_mp3_seek(void *mp3, u64 frame);
+
+// The encoder, ours (ek_mp3_encode.c). Rates: 44.1, 48 and 32 kHz, and their halves and quarters. A constant bit
+// rate, or with vbr a quality: each frame takes what it needs (about kbps on average for usual music). The file says
+// how much to cut at its ends, so it plays gapless. Empty when it can't (the rate, no memory).
+typedef struct {
+  u32 kbps; // 0: 192. Constant rates: 32 to 320 (8 to 160 below 32 kHz), the next one up
+  bool vbr;
+} ek_mp3_desc_t;
+sp_mem_slice_t ek_mp3_encode(ek_arena_t *arena, ek_arena_t *scratch, const s16 *frames, u64 count, u32 channels, u32 rate,
+                             const ek_mp3_desc_t *desc);
+
+// Samples into a file. MP3 at a rate it doesn't have is resampled (to the next rate up). Empty when it can't.
+typedef enum { EK_AUDIO_FORMAT_WAV = 0, EK_AUDIO_FORMAT_QOA, EK_AUDIO_FORMAT_MP3 } ek_audio_format_kind_t;
+typedef struct {
+  ek_audio_format_kind_t format;
+  u32 kbps; // MP3: 0: 192
+  bool vbr; // MP3: each frame takes what it needs, about kbps on average
+} ek_audio_encode_t;
+sp_mem_slice_t ek_pcm_encode(ek_arena_t *arena, ek_arena_t *scratch, const s16 *frames, u64 count, u32 channels, u32 rate,
+                             const ek_audio_encode_t *how);
+
 // A streamed sound's decoder, as a voice plays it. Lane 0 prepares it (Vorbis
 // opens there: its setup is the slow part), the audio thread reads it.
 typedef struct {
   const ek_audio_sound_t *sound;
   u64 next;          // the frame the next read returns
   void *vorbis;      // Vorbis: the open decoder, in mem
-  u8 *mem;           // EK_VORBIS_MEMORY
+  void *mp3;         // MP3: the same
+  u8 *mem;           // EK_AUDIO_DECODER_MEMORY
   u32 qoa_frame;     // QOA: the frame in samples (EK_QOA_FRAME + 1: none)
   u32 qoa_have;      // its frames
   s16 *qoa_samples;  // EK_QOA_FRAME x 2

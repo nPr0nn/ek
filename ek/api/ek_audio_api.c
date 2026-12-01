@@ -98,7 +98,7 @@ static ek_audio_api_t *ek_audio(ek_t *e) {
   ek_pool_init(&a->stream_pool, arena, EK_MIXER_STREAMS);
   ek_pool_alloc(&a->bus_pool); // slot 0: the master
   for (u32 i = 0; i < EK_MIXER_DECODERS; i++) {
-    a->decoders[i].mem = ek_arena_push(arena, EK_VORBIS_MEMORY, 16);
+    a->decoders[i].mem = ek_arena_push(arena, EK_AUDIO_DECODER_MEMORY, 16);
     a->decoders[i].qoa_samples = ek_arena_push(arena, EK_QOA_FRAME * 2 * sizeof(s16), 16);
   }
   a->tap_buf = EK_PUSH_ARRAY(arena, s16, EK_AUDIO_TAP_CAP * 2u);
@@ -197,7 +197,12 @@ static void ek_audio_shutdown(ek_t *e) {
   if (a->offline && a->dump) {
     if (a->dump_path.len) {
       ek_temp_t scratch = ek_scratch_begin(NULL);
-      sp_mem_slice_t wav = ek_wav_encode(scratch.arena, a->dump_base, a->dump_frames, 2, EK_AUDIO_RATE);
+      ek_audio_encode_t how = { .format = ek_path_has_ext(a->dump_path, sp_str_lit(".mp3"))   ? EK_AUDIO_FORMAT_MP3
+                                          : ek_path_has_ext(a->dump_path, sp_str_lit(".qoa")) ? EK_AUDIO_FORMAT_QOA
+                                                                                               : EK_AUDIO_FORMAT_WAV };
+      ek_temp_t work = ek_scratch_begin(scratch.arena);
+      sp_mem_slice_t wav = ek_pcm_encode(scratch.arena, work.arena, a->dump_base, a->dump_frames, 2, EK_AUDIO_RATE, &how);
+      ek_temp_end(work);
       ek_err_t err = wav.len ? ek_platform_file_write_atomic(e->platform, scratch.arena, a->dump_path, wav) : EK_ERR_OUT_OF_MEMORY;
       EK_LOG(err == EK_OK ? EK_LOG_INFO : EK_LOG_ERROR, "audio", "dump {}: {} frames, {}", sp_fmt_str(a->dump_path),
              sp_fmt_uint(a->dump_frames), sp_fmt_cstr(ek_err_name(err)));
@@ -218,18 +223,19 @@ static void ek_audio_shutdown(ek_t *e) {
 // ---------------------------------------------------------------------------
 // Sounds
 
-enum { EK_AUDIO_FILE_UNKNOWN = 0, EK_AUDIO_FILE_WAV, EK_AUDIO_FILE_QOA, EK_AUDIO_FILE_OGG };
+enum { EK_AUDIO_FILE_UNKNOWN = 0, EK_AUDIO_FILE_WAV, EK_AUDIO_FILE_QOA, EK_AUDIO_FILE_OGG, EK_AUDIO_FILE_MP3 };
 
 static u32 ek_audio_file_kind(sp_mem_slice_t f) {
   if (f.len >= 12 && EK_MEM_EQ(f.data, "RIFF", 4) && EK_MEM_EQ(f.data + 8, "WAVE", 4)) return EK_AUDIO_FILE_WAV;
   if (f.len >= 8 && EK_MEM_EQ(f.data, "qoaf", 4)) return EK_AUDIO_FILE_QOA;
   if (f.len >= 4 && EK_MEM_EQ(f.data, "OggS", 4)) return EK_AUDIO_FILE_OGG;
+  if (ek_mp3_is(f)) return EK_AUDIO_FILE_MP3; // last: without a tag it is only a guess from frame headers
   return EK_AUDIO_FILE_UNKNOWN;
 }
 
 // Decoding spread over the lanes: QOA by groups of frames (each frame
-// decodes on its own), Vorbis by ranges (each item opens its own decoder and
-// seeks). Seeks go by the file's granule positions, and some files' don't
+// decodes on its own), Vorbis and MP3 by ranges (each item opens its own
+// decoder and seeks). Vorbis seeks go by the file's granule positions, and some files' don't
 // match their audio (ffmpeg's -stream_loop makes such files), so every item
 // after the first also decodes the EK_AUDIO_SEAM frames before its start:
 // when they equal the end of the item before, every item sits where it
@@ -242,10 +248,12 @@ typedef struct {
   sp_mem_slice_t file;
   ek_audio_info_t info;
   s16 *out;
-  u64 chunk;       // Vorbis: frames per item
-  u32 memory;      // Vorbis: a decoder's memory
-  u64 last_frames; // Vorbis: what the last item really decoded (the length is an estimate)
-  s16 *seams;      // Vorbis: EK_AUDIO_SEAM frames per item, decoded just before its start
+  bool mp3;        // else Vorbis, for the fields below
+  u64 chunk;       // frames per item
+  u32 memory;      // a decoder's memory
+  ek_mp3_table_t table;
+  u64 last_frames; // what the last item really decoded (the length is an estimate)
+  s16 *seams;      // EK_AUDIO_SEAM frames per item, decoded just before its start
   sp_atomic_u32_t failed;
 } ek_audio_decode_job_t;
 
@@ -259,19 +267,27 @@ static void ek_audio_qoa_item(void *ctx, u64 index) {
   }
 }
 
-static void ek_audio_vorbis_item(void *ctx, u64 index) {
+static void *ek_audio_job_open(const ek_audio_decode_job_t *job, ek_arena_t *arena) {
+  void *mem = ek_arena_push(arena, job->memory, 16);
+  return job->mp3 ? ek_mp3_open(job->file, &job->table, mem) : ek_vorbis_open(job->file, mem, job->memory);
+}
+
+static u32 ek_audio_job_read(const ek_audio_decode_job_t *job, void *decoder, s16 *out, u64 frames) {
+  return job->mp3 ? ek_mp3_read(decoder, out, (u32)frames) : ek_vorbis_read(decoder, out, (u32)frames, job->info.channels);
+}
+
+static void ek_audio_range_item(void *ctx, u64 index) {
   ek_audio_decode_job_t *job = ctx;
   u64 start = index * job->chunk;
   u64 count = EK_MIN(job->chunk, job->info.frames - start);
   ek_temp_t t = ek_scratch_begin(NULL);
-  void *mem = ek_arena_push(t.arena, job->memory, 16);
-  void *v = ek_vorbis_open(job->file, mem, job->memory);
+  void *v = ek_audio_job_open(job, t.arena);
   u32 got = 0;
   u32 ch = job->info.channels;
   u64 seam = index ? EK_AUDIO_SEAM : 0;
-  if (v && ek_vorbis_seek(v, start - seam) &&
-      ek_vorbis_read(v, job->seams + index * EK_AUDIO_SEAM * ch, (u32)seam, ch) == seam) {
-    got = ek_vorbis_read(v, job->out + start * ch, (u32)count, ch);
+  if (v && (job->mp3 ? ek_mp3_seek(v, start - seam) : ek_vorbis_seek(v, start - seam)) &&
+      ek_audio_job_read(job, v, job->seams + index * EK_AUDIO_SEAM * ch, seam) == seam) {
+    got = ek_audio_job_read(job, v, job->out + start * ch, count);
   }
   ek_temp_end(t);
   bool last = start + count >= job->info.frames;
@@ -308,7 +324,7 @@ static ek_sound_t ek_audio_sound_from_file(ek_t *e, sp_mem_slice_t file, const e
   if (!a) return (ek_sound_t){0};
   u32 kind = ek_audio_file_kind(file);
   if (!kind) {
-    EK_LOG(EK_LOG_WARN, "audio", "{}: not WAV, QOA or Ogg Vorbis", sp_fmt_str(name));
+    EK_LOG(EK_LOG_WARN, "audio", "{}: not WAV, QOA, Ogg Vorbis or MP3", sp_fmt_str(name));
     return (ek_sound_t){0};
   }
   u64 start_ns = ek_platform_time_ns();
@@ -318,8 +334,12 @@ static ek_sound_t ek_audio_sound_from_file(ek_t *e, sp_mem_slice_t file, const e
   ek_err_t err = EK_OK;
   if (kind == EK_AUDIO_FILE_QOA) err = ek_qoa_info(file, &info);
   if (kind == EK_AUDIO_FILE_OGG) err = ek_vorbis_info(file, scratch.arena, &info, &memory);
+  if (kind == EK_AUDIO_FILE_MP3) {
+    memory = EK_MP3_MEMORY;
+    err = ek_mp3_info(scratch.arena, file, &info);
+  }
   bool stream = desc && desc->stream && kind != EK_AUDIO_FILE_WAV && err == EK_OK;
-  if (stream && memory > EK_VORBIS_MEMORY) {
+  if (stream && memory > EK_AUDIO_DECODER_MEMORY) {
     EK_LOG(EK_LOG_WARN, "audio", "{}: its decoder needs {} KB, more than a streamed voice has; decoding it now",
            sp_fmt_str(name), sp_fmt_uint(memory / 1024));
     stream = false;
@@ -329,12 +349,14 @@ static ek_sound_t ek_audio_sound_from_file(ek_t *e, sp_mem_slice_t file, const e
   if (err != EK_OK) {
     // reported below
   } else if (stream) {
-    s = ek_audio_sound_new(a, file.len);
+    u32 points = (u32)EK_CLAMP(info.frames * 2u / info.rate, 16u, 8192u); // one each half second
+    s = ek_audio_sound_new(a, file.len + (kind == EK_AUDIO_FILE_MP3 ? (u64)points * sizeof(ek_mp3_seek_t) : 0u));
     u8 *copy = s ? ek_arena_push(s->arena, file.len, 16) : NULL;
     if (copy) {
       EK_MEM_COPY(copy, file.data, file.len);
-      s->sound = (ek_audio_sound_t){ .codec = kind == EK_AUDIO_FILE_QOA ? EK_AUDIO_QOA : EK_AUDIO_VORBIS, .info = info,
-                                     .file = { .data = copy, .len = file.len } };
+      s->sound = (ek_audio_sound_t){ .codec = kind == EK_AUDIO_FILE_QOA ? EK_AUDIO_QOA : kind == EK_AUDIO_FILE_MP3 ? EK_AUDIO_MP3 : EK_AUDIO_VORBIS,
+                                     .info = info, .file = { .data = copy, .len = file.len } };
+      if (kind == EK_AUDIO_FILE_MP3) s->sound.table = ek_mp3_seek_table(s->arena, scratch.arena, s->sound.file, points);
     } else {
       err = EK_ERR_OUT_OF_MEMORY;
     }
@@ -349,7 +371,7 @@ static ek_sound_t ek_audio_sound_from_file(ek_t *e, sp_mem_slice_t file, const e
     u64 bytes = 0;
     if (!ek_mul_ok(frames, (u64)info.channels * sizeof(s16), &bytes)) err = EK_ERR_INVALID_DATA;
     if (err == EK_OK) s = ek_audio_sound_new(a, bytes);
-    ek_audio_decode_job_t job = { .file = file, .info = info, .memory = memory };
+    ek_audio_decode_job_t job = { .file = file, .info = info, .memory = memory, .mp3 = kind == EK_AUDIO_FILE_MP3 };
     job.out = s ? ek_arena_push(s->arena, bytes, 16) : NULL;
     if (err == EK_OK && !job.out) err = EK_ERR_OUT_OF_MEMORY;
     if (err == EK_OK) {
@@ -362,8 +384,9 @@ static ek_sound_t ek_audio_sound_from_file(ek_t *e, sp_mem_slice_t file, const e
         // Two items per lane, each at least two seconds: a decoder's setup isn't free.
         job.chunk = EK_MAX(info.frames / ((u64)lanes * 2u) + 1u, (u64)info.rate * 2u);
         items = (info.frames + job.chunk - 1) / job.chunk;
+        if (job.mp3 && items > 1) job.table = ek_mp3_seek_table(scratch.arena, scratch.arena, file, (u32)EK_MIN(items * 8u, 4096u));
         job.seams = ek_arena_push(scratch.arena, items * EK_AUDIO_SEAM * info.channels * sizeof(s16), 16);
-        if (job.seams) ek_lane_assist(ek_audio_vorbis_item, &job, items);
+        if (job.seams) ek_lane_assist(ek_audio_range_item, &job, items);
         bool seamless = job.seams && !sp_atomic_u32_load(&job.failed, SP_ATOMIC_RELAXED);
         for (u64 k = 1; k < items && seamless; k++) {
           const s16 *before = job.out + (k * job.chunk - EK_AUDIO_SEAM) * info.channels;
@@ -372,10 +395,10 @@ static ek_sound_t ek_audio_sound_from_file(ek_t *e, sp_mem_slice_t file, const e
         }
         if (seamless) {
           info.frames = job.last_frames;
-        } else { // granules that don't match the audio: one decoder, start to end
+        } else { // seek points that don't match the audio: one decoder, start to end
           EK_LOG(EK_LOG_INFO, "audio", "{}: its seek points don't match its audio; decoding on one lane", sp_fmt_str(name));
-          void *v = ek_vorbis_open(file, ek_arena_push(scratch.arena, memory, 16), memory);
-          info.frames = v ? ek_vorbis_read(v, job.out, (u32)info.frames, info.channels) : 0;
+          void *v = ek_audio_job_open(&job, scratch.arena);
+          info.frames = v ? ek_audio_job_read(&job, v, job.out, info.frames) : 0;
           sp_atomic_u32_store(&job.failed, info.frames ? 0u : 1u, SP_ATOMIC_RELAXED);
           items = 1;
         }
@@ -440,10 +463,48 @@ ek_sound_t ek_sound_create(ek_t *e, const f32 *frames, u64 count, u32 channels, 
   return (ek_sound_t){ s->handle };
 }
 
+sp_mem_slice_t ek_audio_encode(ek_t *e, ek_arena_t *arena, const f32 *frames, u64 count, u32 channels, u32 rate,
+                               const ek_audio_encode_t *how) {
+  (void)e;
+  u64 bytes = 0;
+  if (!frames || !count || (channels != 1 && channels != 2) || !ek_mul_ok(count, (u64)channels * sizeof(s16), &bytes)) return (sp_mem_slice_t){0};
+  ek_temp_t scratch = ek_scratch_begin(arena);
+  s16 *pcm = ek_arena_push(scratch.arena, bytes, 16);
+  for (u64 i = 0; pcm && i < count * channels; i++) pcm[i] = ek_audio_to_s16(frames[i]);
+  sp_mem_slice_t out = ek_pcm_encode(arena, scratch.arena, pcm, count, channels, rate, how);
+  if (!out.len) EK_LOG(EK_LOG_WARN, "audio", "can't encode {} frames at {} Hz", sp_fmt_uint(count), sp_fmt_uint(rate));
+  ek_temp_end(scratch);
+  return out;
+}
+
 static ek_audio_sound_slot_t *ek_audio_sound(ek_audio_api_t *a, ek_sound_t sound) {
   if (!sound.v || !ek_pool_alive(&a->sound_pool, sound.v)) return NULL;
   ek_audio_sound_slot_t *s = &a->sounds[ek_handle_index(sound.v)];
   return s->dying ? NULL : s;
+}
+
+sp_mem_slice_t ek_sound_encode(ek_t *e, ek_arena_t *arena, ek_sound_t sound, const ek_audio_encode_t *how) {
+  ek_audio_api_t *a = ek_audio(e);
+  ek_audio_sound_slot_t *s = a ? ek_audio_sound(a, sound) : NULL;
+  if (!s) return (sp_mem_slice_t){0};
+  ek_audio_info_t info = s->sound.info;
+  ek_temp_t scratch = ek_scratch_begin(arena);
+  const s16 *pcm = s->sound.pcm;
+  if (!pcm) { // streamed: decoded now
+    ek_audio_decoder_t d = { .mem = ek_arena_push(scratch.arena, EK_AUDIO_DECODER_MEMORY, 16),
+                             .qoa_samples = ek_arena_push(scratch.arena, EK_QOA_FRAME * 2 * sizeof(s16), 16) };
+    s16 *all = ek_arena_push(scratch.arena, info.frames * info.channels * sizeof(s16), 16);
+    u64 got = 0;
+    for (u32 n = 1; all && n && got < info.frames && (got || ek_audio_decoder_start(&d, &s->sound)); got += n) {
+      n = ek_audio_decoder_read(&d, all + got * info.channels, (u32)EK_MIN(info.frames - got, (u64)65536));
+    }
+    info.frames = got;
+    pcm = all;
+  }
+  sp_mem_slice_t out = ek_pcm_encode(arena, scratch.arena, pcm, info.frames, info.channels, info.rate, how);
+  if (!out.len) EK_LOG(EK_LOG_WARN, "audio", "can't encode a sound of {} frames at {} Hz", sp_fmt_uint(info.frames), sp_fmt_uint(info.rate));
+  ek_temp_end(scratch);
+  return out;
 }
 
 void ek_sound_unload(ek_t *e, ek_sound_t sound) {

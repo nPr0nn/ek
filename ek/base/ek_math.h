@@ -49,6 +49,24 @@ static inline f32 ek_exp2f(f32 x) {
   return p * scale;
 }
 
+// log2(x), ours for the same reason: the exponent, and the mantissa about 1
+// by the series of atanh (error under 2e-7). -127 for 0 and below.
+static inline f32 ek_log2f(f32 x) {
+  if (!(x > 1.17549435e-38f)) return -127.0f;
+  u32 bits;
+  __builtin_memcpy(&bits, &x, 4);
+  s32 e = (s32)(bits >> 23) - 127;
+  bits = (bits & 0x7FFFFFu) | 0x3F800000u;
+  f32 m;
+  __builtin_memcpy(&m, &bits, 4);
+  if (m > 1.41421356f) {
+    m *= 0.5f;
+    e++;
+  }
+  f32 s = (m - 1.0f) / (m + 1.0f), z = s * s;
+  return (f32)e + s * (2.885390082f + z * (0.9617966939f + z * (0.5770780164f + z * (0.4121985831f + z * 0.3205989f))));
+}
+
 // asin(x) for x in [-1, 1] (clamped).
 static inline f32 ek_asinf(f32 x) {
   x = x < -1.0f ? -1.0f : x > 1.0f ? 1.0f : x;

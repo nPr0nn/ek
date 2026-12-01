@@ -17,7 +17,7 @@ A credits file generated from this list ships with every build.
 | Latin Modern Math | `fonts/` | built-in OpenType `MATH` font (`ek_font_math`, LaTeX typesetting) | runtime data (`data/fonts/`) | GUST Font License (LPPL 1.3c; `fonts/GUST-FONT-LICENSE.txt`, shipped beside it; unmodified, so no rename) | `latinmodern-math.otf` v1.959 (TeX Live `lm-math`) | none |
 | qoa.h              | `qo/`      | QOA decoding (frame API) and encoding (`ek_audioconv`, tests) | runtime + tools | MIT                | copied 2026-11-23, commit not recorded | none |
 | dr_wav.h           | `dr/`      | WAV decoding              | runtime + tools           | public domain or MIT-0           | v0.14.7 (dev), commit not recorded | none |
-| dr_mp3.h           | `dr/`      | MP3 decoding              | not used yet (planned)    | public domain or MIT-0           | v0.7.5 (dev), commit not recorded | none |
+| dr_mp3.h           | `dr/`      | MP3 decoding              | runtime                   | public domain or MIT-0           | v0.7.5 (dev), commit not recorded | none |
 | dr_flac.h          | `dr/`      | FLAC decoding             | not used yet              | public domain or MIT-0           | v0.13.5 (dev), commit not recorded | none |
 | stb_vorbis.h       | `stb/`     | Ogg Vorbis decoding       | runtime + tools           | public domain or MIT             | v1.25, commit not recorded | none |
 | stb_image.h        | `stb/`     | image decoding            | runtime (desktop; web later) + tools | public domain or MIT  | v2.34, commit not recorded | none |

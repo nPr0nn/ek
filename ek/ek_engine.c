@@ -107,6 +107,9 @@
 #include "audio/ek_wav.c"
 #include "audio/ek_qoa.c"
 #include "audio/ek_vorbis.c"
+#include "audio/ek_mp3.c"
+#include "audio/ek_mp3_encode.c"
+#include "audio/ek_audio_encode.c"
 #include "audio/ek_audio_decoder.c"
 #include "audio/ek_mixer.c"
 // The UI's core and widgets are pure too (L4, but no engine calls): tests

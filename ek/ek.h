@@ -446,9 +446,9 @@ void ek_mouse_set_relative(ek_t *e, bool relative);
 // the clock) is as of the frame's start. Lane 0. The device opens on the
 // first audio call (EK_AUDIO=pipewire|alsa|wasapi|null picks one; headless
 // runs use null; EK_AUDIO_DUMP=path.wav mixes offline, frame by frame, into
-// a file: the same file on every run of a replay).
+// a file: the same file on every run of a replay; .mp3 and .qoa too).
 //
-// Formats: WAV, QOA and Ogg Vorbis. Loading decodes the whole sound into
+// Formats: WAV, QOA, Ogg Vorbis and MP3. Loading decodes the whole sound into
 // memory, spread over every lane; streamed sounds (.stream) keep the file
 // and decode as they play, for music: they load at once and use little
 // memory, and up to EK_MIXER_DECODERS of them play at a time.
@@ -472,13 +472,20 @@ typedef struct {
 // From packaged data. 0 (and a log) when it can't.
 ek_sound_t      ek_sound_load(ek_t *e, const char *path);
 ek_sound_t      ek_sound_load_pro(ek_t *e, const char *path, const ek_sound_desc_t *desc);
-// A WAV, QOA or Ogg Vorbis file already in memory (copied).
+// A WAV, QOA, Ogg Vorbis or MP3 file already in memory (copied).
 ek_sound_t      ek_sound_load_memory(ek_t *e, const void *data, u64 size, const ek_sound_desc_t *desc);
 // Samples made by the program: count frames of channels (1 or 2) interleaved floats, -1..1 (copied).
 ek_sound_t      ek_sound_create(ek_t *e, const f32 *frames, u64 count, u32 channels, u32 rate);
 // Voices playing it stop at once; its memory comes back a period later.
 void            ek_sound_unload(ek_t *e, ek_sound_t sound);
 ek_sound_info_t ek_sound_info(ek_t *e, ek_sound_t sound);
+
+// The other way: a file's bytes, in arena, to save (ek_save_write, ek_fs_write). Empty (and a log) when it can't.
+// how: WAV, QOA, or MP3 with its rate (ek_audio_encode_t in audio/ek_audio.h); NULL: WAV.
+sp_mem_slice_t  ek_sound_encode(ek_t *e, ek_arena_t *arena, ek_sound_t sound, const ek_audio_encode_t *how);
+// The same from samples made by the program: count frames of channels (1 or 2) interleaved floats.
+sp_mem_slice_t  ek_audio_encode(ek_t *e, ek_arena_t *arena, const f32 *frames, u64 count, u32 channels, u32 rate,
+                                const ek_audio_encode_t *how);
 
 // How a voice plays. Zeroed fields are the defaults.
 typedef struct {

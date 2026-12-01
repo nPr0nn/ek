@@ -105,7 +105,7 @@ You need:
 | **Math** | LaTeX formulas typeset with TeX's rules; formulas that write themselves and morph into each other |
 | **UI** | immediate mode, with layout, docking, tables, forms, charts, text editing, themes and skins; mouse, keyboard, gamepad and touch |
 | **Animation** | easings, tweens and timelines as pure functions of time |
-| **Audio** | our mixer: buses, effects, streaming, sample-exact scheduling; WAV, QOA and Ogg |
+| **Audio** | our mixer: buses, effects, streaming, sample-exact scheduling; WAV, QOA, Ogg and MP3, saving WAV, QOA and MP3 with our own encoder |
 | **Video** | recording to `.mp4` (H.264 and AAC) while you play or offline from a replay; `.mpg` playback |
 | **Input** | keyboard, mouse, text and IME, gamepads with motion, rumble and lights |
 | **Files** | packaged data, atomic saves (IndexedDB on the web), async requests |
@@ -125,7 +125,7 @@ ek is young and its API still changes. There is no physics, skeletal animation, 
   where it must. The result is the same on any number of them.
 - **Arenas only.** No `malloc` or `free` in the engine: every allocation belongs to an arena with a clear lifetime.
 - **Explicit context.** No globals: calls take an `ek_t *`. Plain structs, one flat `ek_` namespace.
-- **Own code first.** Windowing, input, the UI, the mixer, the AAC encoder and the build system are ours;
+- **Own code first.** Windowing, input, the UI, the mixer, the AAC and MP3 encoders and the build system are ours;
   dependencies are single files, vendored and pinned.
 
 ```

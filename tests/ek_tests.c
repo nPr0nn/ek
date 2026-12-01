@@ -2271,7 +2271,7 @@ static void test_audio_codecs(u32 *failures, ek_arena_t *arena) {
   u32 memory = 0;
   CHECK(ek_vorbis_info(ogg, arena, &info, &memory) == EK_OK);
   CHECK(info.channels == 2 && info.rate == 44100 && info.frames == 66150);
-  CHECK(memory > 0 && memory <= EK_VORBIS_MEMORY);
+  CHECK(memory > 0 && memory <= EK_AUDIO_DECODER_MEMORY);
   void *mem = ek_arena_push(arena, memory, 16);
   void *v = ek_vorbis_open(ogg, mem, memory); // exactly what info said is enough
   CHECK(v != NULL);
@@ -2289,6 +2289,153 @@ static void test_audio_codecs(u32 *failures, ek_arena_t *arena) {
   CHECK(crossings >= 436 && crossings <= 444);
   CHECK(ek_vorbis_open((sp_mem_slice_t){ .data = ogg.data, .len = 100 }, mem, memory) == NULL);
   CHECK(ek_vorbis_open(ogg, mem, 1024) == NULL); // too little memory: fails, never writes past it
+}
+
+// SNR of got against want, dB.
+static f32 audio_snr(const s16 *want, const s16 *got, u64 n) {
+  f64 sig = 1e-9, err = 1e-9;
+  for (u64 i = 0; i < n; i++) {
+    f64 d = (f64)want[i] - (f64)got[i];
+    sig += (f64)want[i] * (f64)want[i];
+    err += d * d;
+  }
+  return 3.0103f * (ek_log2f((f32)(sig * 1e-9)) - ek_log2f((f32)(err * 1e-9)));
+}
+
+// MP3: what our encoder writes, dr_mp3 reads back with the same length, in place, and close, at every rate, for
+// one and two channels, constant and variable rates, tones, noise, attacks, silence and full-scale squares.
+static void test_mp3(u32 *failures) {
+  ek_arena_t *arena = ek_arena_create(EK_MB(512)), *scratch = ek_arena_create(EK_MB(512));
+  const u32 rates[] = { 44100, 48000, 32000, 22050, 24000, 16000, 11025, 12000, 8000 };
+  for (u32 r = 0; r < EK_ARRAY_COUNT(rates); r++) {
+    for (u32 kind = 0; kind < 4u; kind++) {
+      ek_temp_t temp = ek_temp_begin(arena);
+      u32 ch = 1u + (kind & 1u), kbps = (rates[r] >= 32000 ? 128u : rates[r] >= 16000 ? 64u : 32u) * ch;
+      u64 n = rates[r] / 2u + 777u * kind; // not a whole number of frames
+      s16 *src = ek_arena_push(arena, n * ch * sizeof(s16), 16);
+      for (u64 i = 0; i < n; i++) {
+        f32 t = (f32)i / (f32)rates[r];
+        for (u32 c = 0; c < ch; c++) {
+          src[i * ch + c] = (s16)(9000.0f * ek_sinf(2764.6f * t * (c ? 1.5f : 1.0f)) + 4000.0f * ek_sinf(8293.8f * t) + 2000.0f * ek_hash_rand_f32(7, i / 2u));
+        }
+      }
+      sp_mem_slice_t mp3 = ek_mp3_encode(arena, scratch, src, n, ch, rates[r], &(ek_mp3_desc_t){ .kbps = kbps, .vbr = kind >= 2u });
+      ek_audio_info_t info;
+      CHECK(mp3.len > 100 && ek_mp3_is(mp3));
+      CHECK(ek_mp3_info(scratch, mp3, &info) == EK_OK && info.channels == ch && info.rate == rates[r] && info.frames == n);
+      s16 *back = ek_arena_push(arena, (n + 2000) * ch * sizeof(s16), 16);
+      void *d = ek_mp3_open(mp3, NULL, ek_arena_push(arena, EK_MP3_MEMORY, 16));
+      CHECK(d && ek_mp3_read(d, back, (u32)n + 2000u) == n); // gapless: exactly as long
+      f32 snr = audio_snr(src, back, n * ch);
+      if (snr < 12.0f) EK_LOG(EK_LOG_ERROR, "test", "mp3 {} Hz kind {}: {} dB", sp_fmt_uint(rates[r]), sp_fmt_uint(kind), sp_fmt_float((f64)snr));
+      CHECK(snr >= 12.0f);
+      ek_temp_end(temp);
+    }
+  }
+  // Attacks, silence, full-scale squares, starved: nothing breaks, and the file's size is what its rate says.
+  u64 n = 44100;
+  s16 *src = ek_arena_push(arena, n * 2 * sizeof(s16), 16);
+  for (u32 kind = 0; kind < 4u; kind++) {
+    for (u64 i = 0; i < n * 2; i++) {
+      u64 t = i / 2u;
+      f32 env = ek_exp2f(-(f32)(t % 9000u) / 180.0f);
+      src[i] = kind == 0 ? (s16)(28000.0f * env * (ek_hash_rand_f32(3, i) * 2.0f - 1.0f)) : kind == 1 ? 0 : kind == 2 ? ((t / 60u) & 1u ? 32767 : -32768) : (s16)(t < 22050 ? 0 : 20000);
+    }
+    const u32 kbps[] = { 32, 128, 320 };
+    for (u32 k = 0; k < 6u; k++) {
+      ek_temp_t temp = ek_temp_begin(arena);
+      sp_mem_slice_t mp3 = ek_mp3_encode(arena, scratch, src, n, 2, 44100, &(ek_mp3_desc_t){ .kbps = kbps[k % 3u], .vbr = k >= 3u });
+      ek_audio_info_t info;
+      CHECK(mp3.len && ek_mp3_info(scratch, mp3, &info) == EK_OK && info.frames == n);
+      u64 want = (u64)kbps[k % 3u] * 125u;
+      if (k < 3u) CHECK(mp3.len > want && mp3.len < want + want / 16u + 2000u); // one second, and the ends
+      s16 *back = ek_arena_push(arena, n * 2 * sizeof(s16), 16);
+      void *d = ek_mp3_open(mp3, NULL, ek_arena_push(arena, EK_MP3_MEMORY, 16));
+      CHECK(d && ek_mp3_read(d, back, (u32)n) == n);
+      if (kind == 1) CHECK(audio_snr(src, back, n * 2) == 0.0f); // silence stays silence
+      if (kind == 0 && k) { // before an attack it is quiet: short blocks keep its noise close
+        f64 loud = 0, before = 0;
+        for (u64 i = 0; i < 800u; i++) {
+          f64 a = (f64)back[(27000u + i) * 2u], b = (f64)back[(27000u - 1400u + i) * 2u];
+          loud += a * a;
+          before += b * b;
+        }
+        CHECK(before < loud * 1e-3);
+      }
+      ek_temp_end(temp);
+    }
+  }
+  // The streaming decoder: pieces and seeks (with a table and without) give what reading straight through gives.
+  for (u64 i = 0; i < n; i++) {
+    src[i * 2] = (s16)(12000.0f * ek_sinf((f32)i * 0.0627f));
+    src[i * 2 + 1] = (s16)(9000.0f * ek_sinf((f32)i * 0.0191f));
+  }
+  sp_mem_slice_t mp3 = ek_mp3_encode(arena, scratch, src, n, 2, 44100, NULL);
+  ek_audio_info_t info = {0};
+  CHECK(ek_mp3_info(scratch, mp3, &info) == EK_OK);
+  s16 *whole = ek_arena_push(arena, n * 2 * sizeof(s16), 16), got[3000 * 2];
+  void *straight = ek_mp3_open(mp3, NULL, ek_arena_push(arena, EK_MP3_MEMORY, 16));
+  CHECK(straight && ek_mp3_read(straight, whole, (u32)n) == n);
+  CHECK(audio_snr(src, whole, n * 2) > 30.0f);
+  for (u32 table = 0; table < 2u; table++) {
+    ek_audio_sound_t ms = { .codec = EK_AUDIO_MP3, .info = info, .file = mp3 };
+    if (table) ms.table = ek_mp3_seek_table(arena, scratch, mp3, 8);
+    CHECK(!table || ms.table.count > 1u);
+    ek_audio_decoder_t dec = { .mem = ek_arena_push(arena, EK_AUDIO_DECODER_MEMORY, 16) };
+    CHECK(ek_audio_decoder_start(&dec, &ms));
+    const u64 seeks[] = { 30000, 5, 0, 1151, 41000, 20000 };
+    for (u32 i = 0; i < EK_ARRAY_COUNT(seeks); i++) {
+      CHECK(ek_audio_decoder_seek(&dec, seeks[i]) && ek_audio_decoder_read(&dec, got, 3000) == 3000);
+      CHECK(EK_MEM_EQ(got, whole + seeks[i] * 2, sizeof(got)));
+    }
+    CHECK(ek_audio_decoder_seek(&dec, n - 10) && ek_audio_decoder_read(&dec, got, 3000) == 10);
+  }
+  // The same file on every platform, from encoder and decoder both.
+  u32 crc_file = ek_crc32(0, mp3.data, mp3.len), crc_pcm = ek_crc32(0, whole, n * 2 * sizeof(s16));
+  if (crc_file != 2881002663u || crc_pcm != 3186777636u) {
+    EK_LOG(EK_LOG_ERROR, "test", "mp3: crc {} and {}", sp_fmt_uint(crc_file), sp_fmt_uint(crc_pcm));
+  }
+  CHECK(crc_file == 2881002663u && crc_pcm == 3186777636u); // the encoder changed? listen, then put the new ones here
+  // Rates it doesn't have are resampled; the same input gives the same bytes; junk and nothing are refused.
+  sp_mem_slice_t odd = ek_pcm_encode(arena, scratch, src, n, 2, 37800, &(ek_audio_encode_t){ .format = EK_AUDIO_FORMAT_MP3 });
+  CHECK(ek_mp3_info(scratch, odd, &info) == EK_OK && info.rate == 44100 && info.frames == n * 44100u / 37800u);
+  odd = ek_pcm_encode(arena, scratch, src, n, 2, 96000, &(ek_audio_encode_t){ .format = EK_AUDIO_FORMAT_MP3, .vbr = true });
+  CHECK(ek_mp3_info(scratch, odd, &info) == EK_OK && info.rate == 48000);
+  sp_mem_slice_t again = ek_mp3_encode(arena, scratch, src, n, 2, 44100, NULL);
+  CHECK(again.len == mp3.len && EK_MEM_EQ(again.data, mp3.data, mp3.len));
+  CHECK(!ek_mp3_encode(arena, scratch, src, n, 2, 44101, NULL).len && !ek_mp3_encode(arena, scratch, src, 0, 2, 44100, NULL).len);
+  CHECK(!ek_mp3_encode(arena, scratch, src, n, 3, 44100, NULL).len);
+  u8 junk[2000];
+  for (u32 i = 0; i < sizeof(junk); i++) junk[i] = (u8)ek_hash_rand(11, i);
+  CHECK(!ek_mp3_is((sp_mem_slice_t){ .data = junk, .len = sizeof(junk) }));
+  CHECK(ek_mp3_info(scratch, (sp_mem_slice_t){ .data = junk, .len = sizeof(junk) }, &info) != EK_OK);
+  // Cut anywhere, or with bytes flipped: less sound, never a read past the end (the sanitizers watch).
+  for (u32 i = 0; i < 60u; i++) {
+    ek_temp_t temp = ek_temp_begin(arena);
+    u64 len = i < 30u ? (u64)i * mp3.len / 30u : mp3.len;
+    u8 *copy = ek_arena_push(arena, len + 1u, 1);
+    EK_MEM_COPY(copy, mp3.data, len);
+    for (u32 k = 0; i >= 30u && k < 40u; k++) copy[(u64)ek_hash_rand(i, k) % len] ^= (u8)(1u << (k & 7u));
+    sp_mem_slice_t bad = { .data = copy, .len = len };
+    if (ek_mp3_info(scratch, bad, &info) == EK_OK && info.frames < 10u * n) {
+      void *d = ek_mp3_open(bad, NULL, ek_arena_push(arena, EK_MP3_MEMORY, 16));
+      while (d && ek_mp3_read(d, got, 3000) > 0) {}
+    }
+    ek_temp_end(temp);
+  }
+  // A file LAME made (tests/data/tone.mp3, 1.5 s: 440 Hz left, 660 Hz right): its length is the source's.
+  sp_mem_slice_t lame;
+  if (ek_platform_file_read(NULL, arena, sp_str_lit("tests/data/tone.mp3"), &lame) == EK_OK) { // not on the web
+    CHECK(ek_mp3_is(lame) && ek_mp3_info(scratch, lame, &info) == EK_OK && info.rate == 44100 && info.frames == 66150);
+    s16 *all = ek_arena_push(arena, info.frames * 2 * sizeof(s16), 16);
+    void *d = ek_mp3_open(lame, NULL, ek_arena_push(arena, EK_MP3_MEMORY, 16));
+    CHECK(d && ek_mp3_read(d, all, (u32)info.frames) == info.frames);
+    u32 crossings = 0;
+    for (u32 i = 4410; i < 4410 + 22050; i++) crossings += (all[i * 2] < 0) != (all[(i + 1) * 2] < 0);
+    CHECK(crossings >= 436 && crossings <= 444);
+  }
+  ek_arena_destroy(arena);
+  ek_arena_destroy(scratch);
 }
 
 static void test_mixer(u32 *failures, ek_arena_t *arena) {
@@ -2476,6 +2623,7 @@ static void test_mixer(u32 *failures, ek_arena_t *arena) {
 static void test_audio(u32 *failures) {
   ek_arena_t *arena = ek_arena_create(EK_MB(64));
   test_audio_codecs(failures, arena);
+  test_mp3(failures);
   test_mixer(failures, arena);
   ek_arena_destroy(arena);
 }

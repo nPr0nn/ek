@@ -1,7 +1,7 @@
 // Audio conversion through the engine's own decoders and encoders, until
 // ek_cook does this for asset folders:
 //
-//   out/tools/ek_audioconv in.(wav|qoa|ogg) out.(qoa|wav)
+//   out/tools/ek_audioconv in.(wav|qoa|ogg|mp3) out.(qoa|wav|mp3) [kbps[v]]
 //
 // QOA is the format to ship: a fifth of 16-bit PCM, decoded in parallel at
 // load and cheaply while streaming. More than two channels are folded to stereo.
@@ -9,8 +9,8 @@
 #include "ek_engine.c"
 
 int main(int argc, char **argv) {
-  if (argc != 3) {
-    EK_LOG(EK_LOG_ERROR, "audioconv", "usage: ek_audioconv in.(wav|qoa|ogg) out.(qoa|wav)");
+  if (argc != 3 && argc != 4) {
+    EK_LOG(EK_LOG_ERROR, "audioconv", "usage: ek_audioconv in.(wav|qoa|ogg|mp3) out.(qoa|wav|mp3) [kbps, with a v after it for a variable rate]");
     return 2;
   }
   ek_arena_t *arena = ek_arena_create(EK_GB(4));
@@ -39,6 +39,13 @@ int main(int argc, char **argv) {
     } else if (err == EK_OK) {
       err = EK_ERR_INVALID_DATA;
     }
+  } else if (!(file.len >= 4 && EK_MEM_EQ(file.data, "RIFF", 4)) && ek_mp3_is(file)) {
+    err = ek_mp3_info(arena, file, &info);
+    void *d = err == EK_OK ? ek_mp3_open(file, NULL, ek_arena_push(arena, EK_MP3_MEMORY, 16)) : NULL;
+    if (d) {
+      pcm = ek_arena_push(arena, info.frames * info.channels * sizeof(s16), 16);
+      info.frames = ek_mp3_read(d, pcm, (u32)info.frames);
+    }
   } else {
     err = ek_wav_decode(arena, arena, file, &info, &pcm);
   }
@@ -46,9 +53,18 @@ int main(int argc, char **argv) {
     EK_LOG(EK_LOG_ERROR, "audioconv", "{}: {}", sp_fmt_str(in), sp_fmt_cstr(ek_err_name(err)));
     return 1;
   }
-  sp_mem_slice_t encoded = ek_path_has_ext(out, sp_str_lit(".qoa"))
-                               ? ek_qoa_encode(arena, pcm, info.frames, info.channels, info.rate)
-                               : ek_wav_encode(arena, pcm, info.frames, info.channels, info.rate);
+  ek_audio_encode_t how = { .format = ek_path_has_ext(out, sp_str_lit(".qoa"))   ? EK_AUDIO_FORMAT_QOA
+                                      : ek_path_has_ext(out, sp_str_lit(".mp3")) ? EK_AUDIO_FORMAT_MP3
+                                                                                  : EK_AUDIO_FORMAT_WAV };
+  if (argc == 4) {
+    sp_str_t k = sp_cstr_as_str(argv[3]);
+    how.vbr = k.len && k.data[k.len - 1u] == 'v';
+    if (!sp_parse_u32_ex(sp_str_sub(k, 0, (s32)k.len - (how.vbr ? 1 : 0)), &how.kbps)) {
+      EK_LOG(EK_LOG_ERROR, "audioconv", "{}: not a bit rate (like 192, or 192v)", sp_fmt_str(k));
+      return 2;
+    }
+  }
+  sp_mem_slice_t encoded = ek_pcm_encode(arena, arena, pcm, info.frames, info.channels, info.rate, &how);
   err = encoded.len ? ek_platform_file_write_atomic(NULL, arena, out, encoded) : EK_ERR_INVALID_DATA;
   if (err != EK_OK) {
     EK_LOG(EK_LOG_ERROR, "audioconv", "{}: {}", sp_fmt_str(out), sp_fmt_cstr(ek_err_name(err)));
