@@ -105,7 +105,7 @@ You need:
 | **Math** | LaTeX formulas typeset with TeX's rules; formulas that write themselves and morph into each other |
 | **UI** | immediate mode, with layout, docking, tables, forms, charts, text editing, themes and skins; mouse, keyboard, gamepad and touch |
 | **Animation** | easings, tweens and timelines as pure functions of time |
-| **Audio** | our mixer: buses, effects, streaming, sample-exact scheduling; WAV, QOA, Ogg and MP3, saving WAV, QOA and MP3 with our own encoder |
+| **Audio** | our mixer: buses, effects, streaming, sample-exact scheduling; WAV, QOA, Ogg and MP3, saving WAV, QOA and MP3 with our own encoder; oscillators, filters, effects and a 32-voice synthesizer to build sound in code |
 | **Video** | recording to `.mp4` (H.264 and AAC) while you play or offline from a replay; `.mpg` playback |
 | **Input** | keyboard, mouse, text and IME, gamepads with motion, rumble and lights |
 | **Files** | packaged data, atomic saves (IndexedDB on the web), async requests |

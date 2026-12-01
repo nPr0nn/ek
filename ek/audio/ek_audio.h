@@ -178,6 +178,7 @@ typedef struct {
   u64 loop_end;
   u64 at;          // the mixer clock frame to start at; 0 (or past): the next period
   u32 fade_in;     // frames
+  s32 priority;    // lane 0's: who gives way
 } ek_mix_play_t;
 
 typedef struct {

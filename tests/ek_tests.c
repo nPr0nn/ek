@@ -2438,6 +2438,331 @@ static void test_mp3(u32 *failures) {
   ek_arena_destroy(scratch);
 }
 
+// The loudest bin of a spectrum outside the ones near multiples of `every`, against the loudest of all, dB.
+static f32 dsp_stray(const f32 *bins, u32 count, u32 every) {
+  f32 top = 1e-9f, stray = 1e-9f;
+  for (u32 i = 4; i < count; i++) {
+    u32 m = i % every;
+    top = EK_MAX(top, bins[i]);
+    if (m > 3u && m < every - 3u) stray = EK_MAX(stray, bins[i]);
+  }
+  return ek_gain_db(stray / top);
+}
+
+static f32 dsp_rms(const f32 *frames, u32 from, u32 to, u32 channel) {
+  f64 sum = 0;
+  for (u32 i = from; i < to; i++) sum += (f64)frames[i * 2u + channel] * (f64)frames[i * 2u + channel];
+  return ek_sqrtf((f32)(sum / (f64)EK_MAX(to - from, 1u)));
+}
+
+static void test_dsp(u32 *failures) {
+  ek_arena_t *arena = ek_arena_create(EK_MB(64));
+  const u32 N = 8192;
+  f32 *mono = EK_PUSH_ARRAY(arena, f32, N), *scratch = EK_PUSH_ARRAY(arena, f32, N * 2u), *bins = EK_PUSH_ARRAY(arena, f32, N / 2u);
+  // Numbers.
+  CHECK(ek_absf(ek_note_hz(69) - 440.0f) < 0.01f && ek_absf(ek_note_hz(57) - 220.0f) < 0.01f && ek_absf(ek_note_hz(60) - 261.626f) < 0.02f);
+  CHECK(ek_absf(ek_db_gain(-20.0f) - 0.1f) < 1e-5f && ek_absf(ek_gain_db(10.0f) - 20.0f) < 1e-3f && ek_gain_db(0.0f) == -120.0f);
+  f32 before = -2.0f;
+  for (f32 x = -8.0f; x <= 8.0f; x += 0.01f) {
+    f32 y = ek_soft_clip(x);
+    CHECK(y >= before - 1e-6f && y >= -1.0f && y <= 1.0f);
+    before = y;
+  }
+  CHECK(ek_absf(ek_soft_clip(0.01f) - 0.01f) < 1e-5f);
+  for (f32 x = 0.001f; x < 1000.0f; x *= 1.37f) CHECK(ek_absf(ek_exp2f(ek_log2f(x)) / x - 1.0f) < 3e-5f);
+  // The FFT: a sine is in its bin, a constant in the first, and the energy is kept.
+  for (u32 i = 0; i < N; i++) mono[i] = 0.5f * ek_sinf(2.0f * EK_PI * (f32)((i * 100u) % N) / (f32)N);
+  ek_spectrum(mono, N, scratch, bins);
+  CHECK(ek_absf(bins[100] - 0.5f) < 1e-3f && bins[90] < 1e-4f && bins[110] < 1e-4f);
+  f32 e0 = 0, e1 = 0;
+  for (u32 i = 0; i < 256u; i++) {
+    scratch[i * 2u] = ek_hash_rand_f32(1, i) - 0.5f;
+    scratch[i * 2u + 1u] = ek_hash_rand_f32(2, i) - 0.5f;
+    e0 += scratch[i * 2u] * scratch[i * 2u] + scratch[i * 2u + 1u] * scratch[i * 2u + 1u];
+  }
+  ek_fft(scratch, 256);
+  for (u32 i = 0; i < 512u; i++) e1 += scratch[i] * scratch[i];
+  CHECK(ek_absf(e1 / 256.0f / e0 - 1.0f) < 1e-3f);
+  // Oscillators at 500 bins of 8192 (2.9 kHz): what isn't a harmonic is alias, the loudest just under 24 kHz. A plain
+  // saw's ninth harmonic folds back at -19 dB, a plain triangle's at -38: rounded corners are 9 dB better there.
+  const ek_osc_wave_t waves[] = { EK_OSC_SINE, EK_OSC_TRIANGLE, EK_OSC_SAW, EK_OSC_PULSE };
+  const f32 most[] = { -80.0f, -47.0f, -28.0f, -28.0f }, level[] = { 0.7071f, 0.577f, 0.577f, 1.0f };
+  for (u32 w = 0; w < 4u; w++) {
+    ek_osc_t o = {0};
+    for (u32 i = 0; i < N; i++) mono[i] = ek_osc_next(&o, waves[w], 500.0f / (f32)N, 0.0f);
+    ek_spectrum(mono, N, scratch, bins);
+    f32 stray = dsp_stray(bins, N / 2u, 500);
+    if (stray > most[w]) EK_LOG(EK_LOG_ERROR, "test", "oscillator {}: alias at {} dB", sp_fmt_uint(w), sp_fmt_float((f64)stray));
+    CHECK(stray <= most[w]);
+    o = (ek_osc_t){0};
+    f32 sum = 0, mean = 0, peak = 0;
+    for (u32 i = 0; i < N; i++) {
+      f32 x = ek_osc_next(&o, waves[w], 16.0f / (f32)N, 0.0f); // slow: its shape as it is
+      sum += x * x;
+      mean += x;
+      peak = EK_MAX(peak, ek_absf(x));
+    }
+    CHECK(ek_absf(ek_sqrtf(sum / (f32)N) - level[w]) < 0.02f && ek_absf(mean / (f32)N) < 0.01f && peak < 1.02f);
+  }
+  // Noise: white is as loud in every octave's bins; pink falls 3 dB from one to the next.
+  for (u32 pink = 0; pink < 2u; pink++) {
+    ek_noise_t n = {0};
+    f32 octave[8] = {0};
+    for (u32 round = 0; round < 24u; round++) {
+      for (u32 i = 0; i < N; i++) mono[i] = pink ? ek_noise_pink(&n) : ek_noise_white(&n);
+      ek_spectrum(mono, N, scratch, bins);
+      for (u32 k = 0; k < 8u; k++) for (u32 i = 16u << k; i < 32u << k && i < N / 2u; i++) octave[k] += bins[i] * bins[i] / (f32)(16u << k);
+    }
+    for (u32 k = 0; k + 1u < 8u; k++) {
+      f32 fall = 10.0f * (ek_log2f(octave[k]) - ek_log2f(octave[k + 1u])) * 0.30103f;
+      CHECK(ek_absf(fall - (pink ? 3.01f : 0.0f)) < 1.0f);
+    }
+  }
+  // Envelope: the attack arrives in its time, release is a thousandth after its own, a gate again goes on smoothly.
+  ek_adsr_t env = {0};
+  ek_adsr_set(&env, &(ek_adsr_params_t){ 0.1f, 0.2f, 0.5f, 0.3f }, 48000.0f);
+  CHECK(ek_adsr_done(&env) && ek_adsr_next(&env) == 0.0f);
+  ek_adsr_gate(&env, true);
+  u32 rise = 0;
+  while (ek_adsr_next(&env) < 1.0f && rise < 48000u) rise++;
+  CHECK(rise > 4700u && rise < 4900u);
+  for (u32 i = 0; i < 9600u; i++) ek_adsr_next(&env);
+  CHECK(ek_absf(env.level - 0.5f) < 0.002f);
+  ek_adsr_gate(&env, false);
+  for (u32 i = 0; i < 14400u; i++) ek_adsr_next(&env);
+  CHECK(env.level < 0.0006f);
+  ek_adsr_gate(&env, true);
+  f32 jump = 0, last = env.level;
+  for (u32 i = 0; i < 2000u; i++) {
+    f32 v = ek_adsr_next(&env);
+    jump = EK_MAX(jump, ek_absf(v - last));
+    last = v;
+  }
+  CHECK(jump < 0.001f);
+  ek_adsr_gate(&env, false);
+  for (u32 i = 0; i < 48000u; i++) ek_adsr_next(&env);
+  CHECK(ek_adsr_done(&env));
+  // Nothing shrinks forever: a glide arrives, a pluck held ends, a level turned down to 0 is 0.
+  f32 glide = 1.0f;
+  for (u32 i = 0; i < 200000u; i++) ek_glide_next(&glide, 0.0f, ek_glide(0.01f, 48000.0f));
+  CHECK(glide == 0.0f);
+  ek_adsr_set(&env, &(ek_adsr_params_t){ 0.01f, 0.1f, 0.0f, 0.1f }, 48000.0f);
+  ek_adsr_gate(&env, true);
+  for (u32 i = 0; i < 48000u; i++) ek_adsr_next(&env);
+  CHECK(ek_adsr_done(&env) && env.level == 0.0f);
+  ek_synth_t *quiet = ek_synth_create(arena, 48000);
+  f32 *hush = EK_PUSH_ARRAY(arena, f32, 48000u * 2u);
+  ek_synth_patch_t none = ek_synth_preset(6);
+  none.noise = 0.0f;
+  ek_synth_set(quiet, &none);
+  ek_synth_note_on(quiet, 60, 1, 0);
+  ek_synth_process(quiet, hush, 48000, 48000);
+  CHECK(quiet->patch.osc[0].level == 0.0f && quiet->patch.osc[1].level == 0.0f && quiet->patch.noise == 0.0f && quiet->patch.sub == 0.0f);
+  ek_adsr_set(&env, &(ek_adsr_params_t){ 0, 0, 1, 0 }, 48000.0f); // no times at all
+  ek_adsr_gate(&env, true);
+  CHECK(ek_adsr_next(&env) == 1.0f);
+  // Filters: what they say they do (ek_biquad_gain) is what they do to a sine; the marks are where they should be.
+  for (u32 kind = 0; kind <= (u32)EK_PASS_HIGH_SHELF; kind++) {
+    ek_biquad_t f = {0};
+    ek_biquad_set(&f, (ek_pass_t)kind, 1000.0f, 0.0f, 9.0f, 48000.0f);
+    const f32 hz[] = { 100, 700, 1000, 3000, 15000 };
+    for (u32 k = 0; k < EK_ARRAY_COUNT(hz); k++) {
+      EK_MEM_ZERO(f.z, sizeof(f.z));
+      ek_osc_t o = {0};
+      f32 in = 0, out = 0;
+      for (u32 i = 0; i < 24000u; i++) {
+        f32 x = ek_osc_next(&o, EK_OSC_SINE, hz[k] / 48000.0f, 0.0f), y = ek_biquad_next(&f, 1, x);
+        if (i >= 12000u) in += x * x, out += y * y;
+      }
+      CHECK(ek_absf(ek_sqrtf(out / in) - ek_biquad_gain(&f, hz[k], 48000.0f)) < 0.01f);
+    }
+    f32 low = ek_gain_db(ek_biquad_gain(&f, 20, 48000)), at = ek_gain_db(ek_biquad_gain(&f, 1000, 48000)), high = ek_gain_db(ek_biquad_gain(&f, 20000, 48000));
+    const f32 want[7][3] = { { 0, -3, -99 }, { -99, -3, 0 }, { -99, 0, -99 }, { 0, -99, 0 }, { 0, 9, 0 }, { 9, 4.5f, 0 }, { 0, 4.5f, 9 } };
+    const f32 got3[3] = { low, at, high };
+    for (u32 k = 0; k < 3u; k++) CHECK(want[kind][k] < -90.0f ? got3[k] < -20.0f : ek_absf(got3[k] - want[kind][k]) < 0.6f);
+  }
+  ek_svf_t sv = {0};
+  ek_svf_set_t set = ek_svf_make(1000.0f, 0.3f, 48000.0f);
+  for (u32 kind = 0; kind < 4u; kind++) {
+    const f32 hz[] = { 60, 12000 };
+    for (u32 k = 0; k < 2u; k++) {
+      sv = (ek_svf_t){0};
+      ek_osc_t o = {0};
+      f32 in = 0, out = 0;
+      for (u32 i = 0; i < 24000u; i++) {
+        f32 x = ek_osc_next(&o, EK_OSC_SINE, hz[k] / 48000.0f, 0.0f), y = ek_svf_next(&sv, set, (ek_pass_t)kind, x);
+        if (i >= 12000u) in += x * x, out += y * y;
+      }
+      bool passes = kind == (u32)EK_PASS_NOTCH || (kind == (u32)EK_PASS_LOW && k == 0) || (kind == (u32)EK_PASS_HIGH && k == 1);
+      CHECK(passes ? ek_absf(out / in - 1.0f) < 0.1f : out / in < 0.02f);
+    }
+  }
+  sv = (ek_svf_t){0};
+  f32 worst = 0;
+  for (u32 i = 0; i < 200000u; i++) { // cutoff and resonance thrown about on every sample, at full resonance half the time
+    set = ek_svf_make(20.0f + 22000.0f * ek_hash_rand_f32(5, i), i & 1u ? 1.0f : ek_hash_rand_f32(6, i), 48000.0f);
+    worst = EK_MAX(worst, ek_absf(ek_svf_next(&sv, set, EK_PASS_LOW, ek_hash_rand_f32(7, i) * 2.0f - 1.0f)));
+  }
+  CHECK(worst < 200.0f);
+  // Effects. An echo: the copy is where and as loud as asked, the next one feedback times that.
+  const u32 M = 48000u * 4u;
+  f32 *st = EK_PUSH_ARRAY(arena, f32, M * 2u);
+  st[0] = st[1] = 1.0f;
+  ek_fx_t *fx = ek_fx_create(arena, &(ek_fx_params_t){ .kind = EK_FX_DELAY, .mix = 0.5f, .delay = { .seconds = 0.25f, .feedback = 0.5f, .damp = 0.0001f } }, 1, 48000);
+  ek_fx_process(fx, st, M, 48000);
+  CHECK(st[0] == 1.0f && ek_absf(st[12000u * 2u] - 0.5f) < 0.01f && ek_absf(st[24000u * 2u + 1u] - 0.25f) < 0.01f && ek_absf(st[11000u * 2u]) < 1e-6f);
+  // Ping-pong: left, then right.
+  EK_MEM_ZERO(st, M * 2u * sizeof(f32));
+  st[0] = st[1] = 1.0f;
+  fx = ek_fx_create(arena, &(ek_fx_params_t){ .kind = EK_FX_DELAY, .mix = 1.0f, .delay = { .seconds = 0.25f, .feedback = 0.5f, .damp = 0.0001f, .ping_pong = true } }, 1, 48000);
+  ek_fx_process(fx, st, M, 48000);
+  CHECK(st[12000u * 2u] > 0.9f && ek_absf(st[12000u * 2u + 1u]) < 0.01f && st[24000u * 2u + 1u] > 0.4f && ek_absf(st[24000u * 2u]) < 0.01f);
+  // Reverb: 60 dB down in the time asked for (from the -5 to -35 dB of its decaying energy), nearly alike left and right.
+  const f32 times[] = { 0.6f, 2.0f };
+  for (u32 k = 0; k < 2u; k++) {
+    EK_MEM_ZERO(st, M * 2u * sizeof(f32));
+    st[0] = st[1] = 1.0f;
+    fx = ek_fx_create(arena, &(ek_fx_params_t){ .kind = EK_FX_REVERB, .mix = 1.0f, .reverb = { .seconds = times[k], .damp = 0.001f } }, 1, 48000);
+    ek_fx_process(fx, st, M, 48000);
+    f64 total = 0, rest = 0;
+    for (u32 i = 1; i < M; i++) total += (f64)st[i * 2u] * (f64)st[i * 2u];
+    rest = total;
+    u32 t5 = 0, t35 = 0;
+    for (u32 i = 1; i < M; i++) {
+      rest -= (f64)st[i * 2u] * (f64)st[i * 2u];
+      if (!t5 && rest < total * 0.3162) t5 = i;
+      if (!t35 && rest < total * 0.0003162) t35 = i;
+    }
+    f32 rt = (f32)(t35 - t5) * 2.0f / 48000.0f, l = dsp_rms(st, 1, 48000, 0), r = dsp_rms(st, 1, 48000, 1);
+    if (ek_absf(rt / times[k] - 1.0f) > 0.2f) EK_LOG(EK_LOG_ERROR, "test", "reverb: {} s asked, {} s", sp_fmt_float((f64)times[k]), sp_fmt_float((f64)rt));
+    CHECK(ek_absf(rt / times[k] - 1.0f) <= 0.2f && l > 0.0f && ek_absf(l / r - 1.0f) < 0.3f);
+  }
+  // Compressor: 12 dB over at 4 to 1 comes out 3 dB over. (Peak detector, so a sine's peak.)
+  ek_osc_t tone = {0};
+  for (u32 i = 0; i < 48000u; i++) st[i * 2u] = st[i * 2u + 1u] = 0.5012f * ek_osc_next(&tone, EK_OSC_SINE, 997.0f / 48000.0f, 0.0f);
+  fx = ek_fx_create(arena, &(ek_fx_params_t){ .kind = EK_FX_COMPRESSOR, .compressor = { .threshold_db = -18.0f, .ratio = 4.0f, .attack = 0.001f, .release = 0.3f } }, 1, 48000);
+  ek_fx_process(fx, st, 48000, 48000);
+  f32 out_db = ek_gain_db(dsp_rms(st, 24000, 48000, 0) * 1.41421356f);
+  CHECK(ek_absf(out_db + 15.0f) < 1.0f);
+  // Parameters glide: 24 dB of equaliser switched on doesn't jump; switched off, the sound is what came in, bit for bit.
+  tone = (ek_osc_t){0};
+  fx = ek_fx_create(arena, (ek_fx_params_t[]){ { .kind = EK_FX_EQ }, { .kind = EK_FX_DRIVE, .off = true }, { .kind = EK_FX_CHORUS, .off = true },
+                                               { .kind = EK_FX_REVERB, .off = true }, { .kind = EK_FX_COMPRESSOR, .off = true } }, 5, 48000);
+  f32 *dry = EK_PUSH_ARRAY(arena, f32, 96000u * 2u);
+  for (u32 i = 0; i < 96000u; i++) dry[i * 2u] = dry[i * 2u + 1u] = 0.05f * ek_osc_next(&tone, EK_OSC_SINE, 300.0f / 48000.0f, 0.0f);
+  EK_MEM_COPY(st, dry, 96000u * 2u * sizeof(f32));
+  for (u32 b = 0; b < 96000u / 480u; b++) {
+    if (b == 50u) ek_fx_set(fx, 0, &(ek_fx_params_t){ .eq = { .low_db = 24.0f, .low_hz = 800.0f } });
+    if (b == 100u) ek_fx_set(fx, 0, &(ek_fx_params_t){ .off = true, .eq = { .low_db = 24.0f, .low_hz = 800.0f } });
+    ek_fx_process(fx, st + b * 960u, 480, 48000);
+  }
+  jump = 0;
+  for (u32 i = 1; i < 96000u; i++) jump = EK_MAX(jump, ek_absf(st[i * 2u] - st[i * 2u - 2u]));
+  CHECK(jump < 0.06f); // a full-sized 300 Hz sine of what comes out moves 0.03 a sample
+  CHECK(dsp_rms(st, 40000, 47000, 0) > 10.0f * dsp_rms(dry, 40000, 47000, 0));
+  CHECK(EK_MEM_EQ(st + 80000u * 2u, dry + 80000u * 2u, 16000u * 2u * sizeof(f32)));
+  // Whatever is thrown at a whole chain, what comes out is a number of a sane size.
+  fx = ek_fx_create(arena, (ek_fx_params_t[]){ { .kind = EK_FX_FILTER }, { .kind = EK_FX_EQ }, { .kind = EK_FX_DRIVE }, { .kind = EK_FX_CHORUS },
+                                               { .kind = EK_FX_DELAY }, { .kind = EK_FX_REVERB }, { .kind = EK_FX_COMPRESSOR } }, 7, 44100);
+  f32 sane = 0;
+  for (u32 round = 0; round < 300u; round++) {
+    u32 i = round % 7u;
+    ek_fx_params_t p = {0};
+    f32 *v = (f32 *)&p.filter;
+    for (u32 k = 0; k < 4u; k++) {
+      f32 x = ek_hash_rand_f32(round, k), big = ek_hash_rand_f32(round, k + 9u) < 0.3f ? 1000.0f : 2.0f;
+      if ((i != 0 || k) && (i != 4u || k < 3u)) v[k] = (x * 2.0f - 1.0f) * big;
+    }
+    if (i == 1u || i == 2u || i == 6u) for (u32 k = 0; k < 4u; k++) v[k] = EK_CLAMP(v[k], -24.0f, 24.0f); // gains in dB
+    if (i == 0u) p.filter.kind = (ek_pass_t)(round % 4u);
+    if (i == 4u) p.delay.ping_pong = round & 1u;
+    ek_fx_set(fx, i, &p);
+    for (u32 k = 0; k < 512u; k++) st[k] = ek_hash_rand_f32(8, round * 512u + k) * 2.0f - 1.0f;
+    ek_fx_process(fx, st, 256, 44100);
+    for (u32 k = 0; k < 512u; k++) sane = ek_absf(st[k]) < 1e6f ? EK_MAX(sane, ek_absf(st[k])) : 1e9f;
+  }
+  CHECK(sane < 1e6f);
+  // The synthesizer: notes start on their frame, whatever sizes the blocks come in, and end.
+  ek_synth_t *a = ek_synth_create(arena, 48000), *b = ek_synth_create(arena, 48000);
+  ek_synth_patch_t patch = ek_synth_preset(3);
+  ek_synth_t *both[2] = { a, b };
+  f32 *one = EK_PUSH_ARRAY(arena, f32, 96000u * 2u), *two = EK_PUSH_ARRAY(arena, f32, 96000u * 2u);
+  for (u32 k = 0; k < 2u; k++) {
+    ek_synth_set(both[k], &patch);
+    ek_synth_start_at(both[k], 1000);
+    CHECK(ek_synth_note_on(both[k], 69, 0.8f, 1000 + 4801) && ek_synth_note_off(both[k], 69, 1000 + 20000));
+    for (u32 i = 0; i < 40u; i++) ek_synth_note_on(both[k], 40.0f + (f32)i, 0.5f, 1000 + 24000 + i * 37u);
+    for (u32 i = 0; i < 40u; i++) ek_synth_note_off(both[k], 40.0f + (f32)i, 1000 + 48000 + i * 3u);
+  }
+  ek_synth_process(a, one, 96000, 48000);
+  for (u32 at = 0, k = 0; at < 96000u; k++) {
+    u32 n = EK_MIN(1u + ek_hash_rand(4, k) % 700u, 96000u - at);
+    ek_synth_process(b, two + at * 2u, n, 48000);
+    at += n;
+  }
+  CHECK(EK_MEM_EQ(one, two, 96000u * 2u * sizeof(f32)));
+  u32 first = 0;
+  while (first < 96000u && one[first * 2u] == 0.0f) first++;
+  CHECK(first >= 4801u && first <= 4803u);
+  CHECK(dsp_rms(one, 5000, 12000, 0) > 0.005f && dsp_rms(one, 94000, 96000, 0) < 0.001f);
+  EK_MEM_ZERO(one, 96000u * 2u * sizeof(f32));
+  ek_synth_note_on(a, 60, 1, 0);
+  ek_synth_process(a, one, 1000, 48000);
+  CHECK(ek_synth_playing(a) >= 1u);
+  ek_synth_all_off(a, 0);
+  for (u32 i = 0; i < 4u; i++) ek_synth_process(a, one, 48000, 48000);
+  CHECK(ek_synth_playing(a) == 0u);
+  for (u32 p = 0; p < EK_SYNTH_PRESETS; p++) { // every preset sounds its note (the wind's is a band of noise), and isn't too loud
+    ek_synth_t *s = ek_synth_create(arena, 48000);
+    patch = ek_synth_preset(p);
+    patch.lfo_pitch = 0.0f;
+    ek_synth_set(s, &patch);
+    ek_synth_process(s, one, 4800, 48000); // the patch settles
+    EK_MEM_ZERO(one, 96000u * 2u * sizeof(f32));
+    for (u32 i = 0; i < 3u; i++) ek_synth_note_on(s, 69.0f + (p == 1u || p == 4u ? 0.0f : (f32)(i * 12u)), 1.0f, 0);
+    ek_synth_process(s, one, 60000, 48000);
+    f32 peak = 0;
+    for (u32 i = 0; i < 120000u; i++) peak = EK_MAX(peak, ek_absf(one[i]));
+    CHECK(peak > 0.02f && peak < 1.6f);
+    for (u32 i = 0; i < N; i++) mono[i] = one[(i + 4800u) * 2u] + one[(i + 4800u) * 2u + 1u];
+    ek_spectrum(mono, N, scratch, bins);
+    f32 near_note = 0, all = 1e-9f;
+    for (u32 i = 4; i < N / 2u; i++) {
+      f32 hz = (f32)i * 48000.0f / (f32)N, k = hz / 220.0f, d = ek_absf(k - ek_floorf(k + 0.5f));
+      all += bins[i] * bins[i];
+      if (d < 0.06f) near_note += bins[i] * bins[i];
+    }
+    CHECK(p == 6u || p == 5u || near_note > 0.8f * all); // the bell's second oscillator isn't a harmonic
+    CHECK(ek_synth_preset_name(p)[0]);
+  }
+  for (u32 i = 0; i < 1024u; i++) CHECK(ek_synth_note_on(a, 60, 1, UINT64_MAX));
+  CHECK(!ek_synth_note_on(a, 60, 1, UINT64_MAX)); // full: refused, nothing lost
+  // The same sound on every platform.
+  ek_synth_t *s = ek_synth_create(arena, 48000);
+  patch = ek_synth_preset(2);
+  ek_synth_set(s, &patch);
+  fx = ek_fx_create(arena, (ek_fx_params_t[]){ { .kind = EK_FX_CHORUS }, { .kind = EK_FX_DELAY }, { .kind = EK_FX_REVERB }, { .kind = EK_FX_COMPRESSOR } }, 4, 48000);
+  EK_MEM_ZERO(one, 96000u * 2u * sizeof(f32));
+  for (u32 i = 0; i < 4u; i++) ek_synth_note_on(s, 48.0f + (f32)i * 5.0f, 0.7f, i * 6000u);
+  ek_synth_process(s, one, 48000, 48000);
+  ek_fx_process(fx, one, 48000, 48000);
+  u32 crc = ek_crc32(0, one, 48000u * 2u * sizeof(f32));
+  CHECK(crc == 3912353884u);
+  // A note for now doesn't wait behind one for later.
+  s = ek_synth_create(arena, 48000);
+  ek_synth_note_on(s, 60, 1, 40000);
+  ek_synth_process(s, one, 4800, 48000);
+  ek_synth_note_on(s, 64, 1, 0);
+  ek_synth_process(s, one, 64, 48000);
+  CHECK(ek_synth_playing(s) == 1u);
+  ek_synth_note_on(s, 67, 1, 20000);
+  ek_synth_process(s, one, 20000, 48000);
+  CHECK(ek_synth_playing(s) == 2u);
+  ek_synth_process(s, one, 20000, 48000);
+  CHECK(ek_synth_playing(s) == 3u);
+  ek_arena_destroy(arena);
+}
+
 static void test_mixer(u32 *failures, ek_arena_t *arena) {
   enum { RATE = 48000 };
   f32 out[4096 * 2];
@@ -2624,6 +2949,7 @@ static void test_audio(u32 *failures) {
   ek_arena_t *arena = ek_arena_create(EK_MB(64));
   test_audio_codecs(failures, arena);
   test_mp3(failures);
+  test_dsp(failures);
   test_mixer(failures, arena);
   ek_arena_destroy(arena);
 }

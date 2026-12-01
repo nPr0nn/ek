@@ -16,6 +16,7 @@
 #include "base/ek_sort.h"
 #include "input/ek_input.h"
 #include "audio/ek_audio.h"
+#include "audio/ek_dsp.h"
 #include "render/ek_mesh.h"
 #include "vector/ek_vector.h"
 #include "math/ek_math_typeset.h"
@@ -500,10 +501,12 @@ typedef struct {
   f32 loop_start;      // seconds; with loop_end 0 the loop runs to the end
   f32 loop_end;
   u64 at;              // the ek_audio_clock frame to start on, exactly; 0 (or past): as soon as it can
+  s32 priority;        // when too many play, this one may stop one whose priority isn't higher (the lowest, then
+                       // the oldest; it fades out over a few milliseconds)
 } ek_play_t;
 
-// A voice, or 0 (and a log) when all EK_MIXER_VOICES are busy. Fire and
-// forget is fine: a voice that ends gives its slot back.
+// A voice, or 0 (and a log) when too many play and all of them matter more.
+// Fire and forget is fine: a voice that ends gives its slot back.
 ek_voice_t ek_sound_play(ek_t *e, ek_sound_t sound);
 ek_voice_t ek_sound_play_pro(ek_t *e, ek_sound_t sound, const ek_play_t *play);
 
@@ -535,6 +538,10 @@ void     ek_bus_set_lowpass(ek_t *e, ek_bus_t bus, f32 hz); // 0: off (muffled u
 // processors): filters, delays, meters. NULL removes it. Bus 0 is the whole mix.
 void     ek_bus_set_effect(ek_t *e, ek_bus_t bus, ek_audio_fn_t *fn, void *user);
 
+// A chain of effects (audio/ek_dsp.h: equaliser, reverb, delay, ...) on a bus; NULL: none. The arena it is in has to
+// outlive it there.
+void     ek_bus_set_fx(ek_t *e, ek_bus_t bus, ek_fx_t *fx);
+
 // The master volume (the master bus's).
 void ek_audio_set_volume(ek_t *e, f32 volume);
 f32  ek_audio_volume(ek_t *e);
@@ -544,6 +551,9 @@ f32  ek_audio_volume(ek_t *e);
 // procedural sound. It plays until stopped; share state with it through
 // atomics or rings, never locks. play may be NULL.
 ek_voice_t ek_audio_play_fn(ek_t *e, ek_audio_fn_t *fn, void *user, const ek_play_t *play);
+// A synthesizer (audio/ek_dsp.h), as a generator. It starts a moment ahead, on a frame it knows: notes stamped with
+// ek_audio_clock frames then land on them.
+ek_voice_t ek_synth_play(ek_t *e, ek_synth_t *synth, const ek_play_t *play);
 // A stream: a ring the game writes samples into each frame (emulators,
 // sound made on the game's side); a voice plays it at its own rate and
 // plays silence while it runs dry. frames: the ring's size (rounded up to a

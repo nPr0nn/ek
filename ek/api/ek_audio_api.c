@@ -33,7 +33,12 @@ typedef struct {
   u32 rate;
   s32 decoder; // -1: none
   bool paused;
+  s32 priority;
+  u64 started; // counts plays
+  bool going;  // told to stop to make room: no longer anybody's
 } ek_audio_voice_slot_t;
+
+#define EK_AUDIO_RESERVE 16u // voice slots kept for the fades of those that make room
 
 struct ek_audio_api {
   ek_arena_t *arena;
@@ -51,6 +56,8 @@ struct ek_audio_api {
   u64 clock;       // as of this frame's start
   ek_vec2_t peak;
   u64 warned_frame;
+  u64 plays;
+  u32 voice_count, going_count;
   // EK_AUDIO_DUMP
   sp_str_t dump_path;
   ek_arena_t *dump;  // s16 stereo frames, appended: one reservation, so contiguous from dump_base
@@ -145,6 +152,8 @@ static void ek_audio_begin(ek_t *e) {
     if (!v->handle || ek_mixer_voice_ended(a->mixer, i) != v->handle) continue;
     if (v->decoder >= 0) a->decoder_busy[v->decoder] = false;
     ek_pool_free(&a->voice_pool, v->handle);
+    a->voice_count--;
+    a->going_count -= v->going;
     *v = (ek_audio_voice_slot_t){ .decoder = -1 };
   }
   u32 applied = ek_mixer_applied(a->mixer);
@@ -553,12 +562,30 @@ static ek_mix_play_t ek_audio_params(ek_audio_api_t *a, const ek_play_t *play, u
   };
 }
 
+// Stops the voice that matters least, to make room for one of this priority. False: none matters as little.
+static bool ek_audio_make_room(ek_audio_api_t *a, s32 priority) {
+  ek_audio_voice_slot_t *least = NULL;
+  for (u32 i = 0; i < EK_MIXER_VOICES; i++) {
+    ek_audio_voice_slot_t *v = &a->voices[i];
+    if (!v->handle || v->going || v->priority > priority) continue;
+    if (!least || v->priority < least->priority || (v->priority == least->priority && v->started < least->started)) least = v;
+  }
+  if (!least) return false;
+  ek_mix_cmd_t c = { .op = EK_MIX_STOP, .slot = (u16)ek_handle_index(least->handle), .handle = least->handle };
+  if (!ek_audio_send(a, &c)) return false;
+  least->going = true;
+  a->going_count++;
+  return true;
+}
+
 // Takes a voice slot and sends the play; 0 when it can't.
 static ek_voice_t ek_audio_voice_start(ek_t *e, ek_audio_api_t *a, ek_mix_cmd_t cmd, u32 sound, u32 rate, s32 decoder) {
-  u32 handle = ek_pool_alloc(&a->voice_pool);
+  bool room = a->voice_count < EK_MIXER_VOICES; // a slot that a fade isn't still using
+  if (room) room = a->voice_count - a->going_count < EK_MIXER_VOICES - EK_AUDIO_RESERVE || ek_audio_make_room(a, cmd.play.params.priority);
+  u32 handle = room ? ek_pool_alloc(&a->voice_pool) : 0u;
   if (!handle) {
     if (a->warned_frame != e->frame_index) {
-      EK_LOG(EK_LOG_WARN, "audio", "all {} voices are playing; not starting another", sp_fmt_uint(EK_MIXER_VOICES));
+      EK_LOG(EK_LOG_WARN, "audio", "{} voices are playing and none can give way; not starting another", sp_fmt_uint(a->voice_count));
       a->warned_frame = e->frame_index;
     }
     if (decoder >= 0) a->decoder_busy[decoder] = false;
@@ -574,7 +601,9 @@ static ek_voice_t ek_audio_voice_start(ek_t *e, ek_audio_api_t *a, ek_mix_cmd_t 
     return (ek_voice_t){0};
   }
   a->voices[slot] = (ek_audio_voice_slot_t){ .handle = handle, .sound = sound, .rate = rate, .decoder = decoder,
-                                             .paused = cmd.play.params.paused };
+                                             .paused = cmd.play.params.paused, .priority = cmd.play.params.priority,
+                                             .started = ++a->plays };
+  a->voice_count++;
   return (ek_voice_t){ handle };
 }
 
@@ -609,7 +638,7 @@ ek_voice_t ek_sound_play_pro(ek_t *e, ek_sound_t sound, const ek_play_t *play) {
 static ek_audio_voice_slot_t *ek_audio_voice(ek_audio_api_t *a, ek_voice_t voice) {
   if (!a || !voice.v) return NULL;
   u32 slot = ek_handle_index(voice.v);
-  if (slot >= EK_MIXER_VOICES || a->voices[slot].handle != voice.v) return NULL;
+  if (slot >= EK_MIXER_VOICES || a->voices[slot].handle != voice.v || a->voices[slot].going) return NULL;
   if (ek_mixer_voice_ended(a->mixer, slot) == voice.v) return NULL; // ended since the frame began
   return &a->voices[slot];
 }
@@ -742,6 +771,10 @@ void ek_bus_set_effect(ek_t *e, ek_bus_t bus, ek_audio_fn_t *fn, void *user) {
   ek_audio_bus_cmd(e, bus, (ek_mix_cmd_t){ .op = EK_MIX_BUS_EFFECT, .effect = { fn, user } });
 }
 
+void ek_bus_set_fx(ek_t *e, ek_bus_t bus, ek_fx_t *fx) {
+  ek_bus_set_effect(e, bus, fx ? ek_fx_process : NULL, fx);
+}
+
 void ek_audio_set_volume(ek_t *e, f32 volume) {
   ek_audio_api_t *a = ek_audio(e);
   if (!a) return;
@@ -763,6 +796,16 @@ ek_voice_t ek_audio_play_fn(ek_t *e, ek_audio_fn_t *fn, void *user, const ek_pla
   ek_mix_cmd_t cmd = { .source = EK_MIX_SOURCE_FN,
                        .play = { .fn = fn, .user = user, .params = ek_audio_params(a, play, EK_AUDIO_RATE) } };
   return ek_audio_voice_start(e, a, cmd, UINT32_MAX, EK_AUDIO_RATE, -1);
+}
+
+ek_voice_t ek_synth_play(ek_t *e, ek_synth_t *synth, const ek_play_t *play) {
+  ek_audio_api_t *a = ek_audio(e);
+  if (!a || !synth) return (ek_voice_t){0};
+  ek_play_t p = play ? *play : (ek_play_t){0};
+  // Far enough ahead that the mixer can't be past it: the status is a frame old, and a period may be mixed already.
+  p.at = EK_MAX(p.at, ek_mixer_clock(a->mixer) + 4096u);
+  ek_synth_start_at(synth, p.at);
+  return ek_audio_play_fn(e, ek_synth_process, synth, &p);
 }
 
 static ek_audio_stream_slot_t *ek_audio_stream(ek_audio_api_t *a, ek_stream_t stream) {

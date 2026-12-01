@@ -251,6 +251,18 @@ for shot in a b c d e f; do cmp -s "$TMP/s25_1_$shot.png" "$TMP/s25_2_$shot.png"
 check "25 math on 1 and all lanes, same pixels (every step)" "[[ $same25 == 1 ]]"
 check "25 each step changes the picture" "! cmp -s $TMP/s25_1_a.png $TMP/s25_1_b.png && ! cmp -s $TMP/s25_1_c.png $TMP/s25_1_d.png && ! cmp -s $TMP/s25_1_e.png $TMP/s25_1_f.png"
 
+# 26: the DSP kit. The synthesizer, its effects and the sequencer mix to the same samples on 1 and all lanes; a flood
+# of voices gives way to each other and not to the synthesizer; a take is saved as MP3.
+for i in 1 2; do
+  lanes=$([[ $i == 1 ]] && echo 1 || echo "$ALL")
+  sed "s#SHOT#$TMP/s26_$i#" tests/automation/26_synth.ekin > "$TMP/26_$i.ekin"
+  EK_LANES=$lanes EK_SAVE_DIR="$TMP/save26_$i" EK_HEADLESS=1 EK_AUDIO_DUMP="$TMP/a26_$i.wav" EK_REPLAY="$TMP/26_$i.ekin" "$OUT/26_synth" > "$TMP/26_$i.log" 2>&1
+done
+check "26 synth runs clean" "[[ -s $TMP/s26_1_b.png ]] && ! grep -qiE 'error|validation|sanitizer|fatal|warn. ui' $TMP/26_1.log"
+check "26 synth on 1 and all lanes, same samples, pixels and MP3" "[[ -s $TMP/a26_1.wav && -s $TMP/save26_1/take.mp3 ]] && cmp -s $TMP/a26_1.wav $TMP/a26_2.wav && cmp -s $TMP/s26_1_a.png $TMP/s26_2_a.png && cmp -s $TMP/s26_1_b.png $TMP/s26_2_b.png && cmp -s $TMP/save26_1/take.mp3 $TMP/save26_2/take.mp3"
+check "26 silence, a chord, the sequencer, silence" "python3 -I tests/automation/wav_levels.py $TMP/a26_1.wav 0.0:0.1:silent 0.75:1.1:loud 1.6:1.7:loud 7.0:7.3:silent"
+check "26 the flood fills the voices and no more" "grep -q '255 of 300 voices started' $TMP/26_1.log"
+
 # A broken script fails the run.
 printf '0 key_down A\n5 jump\n' > "$TMP/bad.ekin"
 EK_HEADLESS=1 EK_REPLAY="$TMP/bad.ekin" "$OUT/05_shapes" > "$TMP/bad.log" 2>&1

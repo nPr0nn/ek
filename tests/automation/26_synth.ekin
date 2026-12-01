@@ -1,0 +1,20 @@
+# Sample 26 mixed offline (EK_AUDIO_DUMP): keys, presets, the sequencer, a flood of voices that give way, recording.
+10 key_down Z
++20 key_up Z
++10 key F5
++5 key_down Q
++0 key_down E
++0 key_down T
++30 screenshot "SHOT_a.png"
++1 key_up Q
++0 key_up E
++0 key_up T
++10 key RIGHT
++1 key RIGHT
++1 key RIGHT
++5 key SPACE
++60 screenshot "SHOT_b.png"
++20 key F
++60 key F5
++10 key SPACE
++200 key ESCAPE
