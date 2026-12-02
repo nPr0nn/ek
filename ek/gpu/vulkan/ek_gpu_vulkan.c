@@ -53,6 +53,7 @@ typedef struct {
   u32 samples;           // 0 or 1: single-sampled; 4: a multisampled target, never sampled
   u32 mips;              // levels (0 counts as 1: the swapchain's)
   ek_gpu_format_t format;
+  u32 bindless; // its place in the bindless texture array, + 1 (0: none)
 } ek_vk_texture_t;
 
 typedef struct {
@@ -72,6 +73,7 @@ typedef struct {
   VkBuffer buffer;
   VkDeviceMemory memory;
   u64 safe; // free once this many frames have been submitted and the oldest in flight waited on
+  u32 bindless; // its place in the bindless texture array, + 1 (0: none): free again with it
 } ek_vk_deferred_t;
 
 // Group 1's bindings: the texture slots, their samplers, then the depth slot's texture and sampler.
@@ -134,6 +136,14 @@ struct ek_gpu {
   VkDescriptorSetLayout texture_layout; // set 1: a sampled image and a sampler
   VkPipelineLayout pipeline_layout;
   VkDescriptorPool descriptor_pool;
+  // Bindless textures (ek_gpu_bindless): one set of two arrays, updated as textures come and go.
+  bool bindless;
+  VkDescriptorSetLayout bindless_layout;
+  VkPipelineLayout bindless_pipeline_layout;
+  VkDescriptorPool bindless_pool;
+  VkDescriptorSet bindless_set;
+  u16 bindless_free[EK_GPU_BINDLESS_TEXTURES]; // free places, a stack
+  u32 bindless_free_count;
 
   VkSurfaceFormatKHR surface_format;
   bool transparent;
@@ -763,9 +773,33 @@ static bool ek_vk_create_device(ek_gpu_t *gpu) {
     .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
     .shaderDrawParameters = VK_TRUE,
   };
+  // Bindless textures: descriptor indexing (core in 1.2, optional), with update-after-bind arrays big enough.
+  VkPhysicalDeviceVulkan12Features f12 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &f11 };
+  if (gpu->bindless) {
+    VkPhysicalDeviceVulkan12Features have12 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
+    VkPhysicalDeviceFeatures2 query = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &have12 };
+    vkGetPhysicalDeviceFeatures2(gpu->physical, &query);
+    VkPhysicalDeviceVulkan12Properties limits = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES };
+    VkPhysicalDeviceProperties2 props2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &limits };
+    vkGetPhysicalDeviceProperties2(gpu->physical, &props2);
+    gpu->bindless = have12.shaderSampledImageArrayNonUniformIndexing && have12.descriptorBindingPartiallyBound &&
+                    have12.descriptorBindingSampledImageUpdateAfterBind && have12.descriptorBindingUpdateUnusedWhilePending &&
+                    limits.maxPerStageDescriptorUpdateAfterBindSampledImages >= EK_GPU_BINDLESS_TEXTURES &&
+                    limits.maxPerStageDescriptorUpdateAfterBindSamplers >= EK_GPU_BINDLESS_SAMPLERS &&
+                    limits.maxDescriptorSetUpdateAfterBindSampledImages >= EK_GPU_BINDLESS_TEXTURES &&
+                    limits.maxDescriptorSetUpdateAfterBindSamplers >= EK_GPU_BINDLESS_SAMPLERS &&
+                    limits.maxPerStageUpdateAfterBindResources >= EK_GPU_BINDLESS_TEXTURES + EK_GPU_BINDLESS_SAMPLERS + 8u;
+    if (gpu->bindless) {
+      f12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
+      f12.descriptorBindingPartiallyBound = VK_TRUE;
+      f12.descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
+      f12.descriptorBindingUpdateUnusedWhilePending = VK_TRUE;
+    }
+  }
+  EK_LOG(EK_LOG_DEBUG, "gpu", "bindless textures: {}", sp_fmt_cstr(gpu->bindless ? "yes" : "no"));
   VkPhysicalDeviceVulkan13Features f13 = {
     .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
-    .pNext = &f11,
+    .pNext = &f12,
     .synchronization2 = VK_TRUE,
     .dynamicRendering = VK_TRUE,
   };
@@ -940,6 +974,67 @@ static bool ek_vk_buffer_make(ek_gpu_t *gpu, u64 size, ek_vk_buffer_t *out) {
   return true;
 }
 
+// Bindless textures: a set of two update-after-bind arrays (textures, samplers), partly bound (places not written
+// or freed are never read), and a pipeline layout with it as set 1.
+static bool ek_vk_create_bindless(ek_gpu_t *gpu) {
+  VkDescriptorSetLayoutBinding bindings[2] = {
+    { .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .descriptorCount = EK_GPU_BINDLESS_TEXTURES,
+      .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT },
+    { .binding = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER, .descriptorCount = EK_GPU_BINDLESS_SAMPLERS,
+      .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT },
+  };
+  VkDescriptorBindingFlags flags[2] = {
+    VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
+      VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT,
+    VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
+      VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT,
+  };
+  VkDescriptorSetLayoutBindingFlagsCreateInfo flag_info = {
+    .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO, .bindingCount = 2, .pBindingFlags = flags,
+  };
+  VkDescriptorSetLayoutCreateInfo layout_info = {
+    .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .pNext = &flag_info,
+    .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT, .bindingCount = 2, .pBindings = bindings,
+  };
+  if (vkCreateDescriptorSetLayout(gpu->device, &layout_info, NULL, &gpu->bindless_layout) != VK_SUCCESS) return false;
+  VkDescriptorSetLayout layouts[2] = { gpu->set_layout, gpu->bindless_layout };
+  VkPipelineLayoutCreateInfo pipeline_info = {
+    .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 2, .pSetLayouts = layouts,
+  };
+  if (vkCreatePipelineLayout(gpu->device, &pipeline_info, NULL, &gpu->bindless_pipeline_layout) != VK_SUCCESS) return false;
+  VkDescriptorPoolSize sizes[2] = {
+    { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, EK_GPU_BINDLESS_TEXTURES },
+    { VK_DESCRIPTOR_TYPE_SAMPLER, EK_GPU_BINDLESS_SAMPLERS },
+  };
+  VkDescriptorPoolCreateInfo pool_info = {
+    .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT,
+    .maxSets = 1, .poolSizeCount = 2, .pPoolSizes = sizes,
+  };
+  if (vkCreateDescriptorPool(gpu->device, &pool_info, NULL, &gpu->bindless_pool) != VK_SUCCESS) return false;
+  VkDescriptorSetAllocateInfo alloc = {
+    .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = gpu->bindless_pool,
+    .descriptorSetCount = 1, .pSetLayouts = &gpu->bindless_layout,
+  };
+  if (vkAllocateDescriptorSets(gpu->device, &alloc, &gpu->bindless_set) != VK_SUCCESS) return false;
+  // Places handed out lowest first.
+  gpu->bindless_free_count = EK_GPU_BINDLESS_TEXTURES;
+  for (u32 i = 0; i < EK_GPU_BINDLESS_TEXTURES; i++) gpu->bindless_free[i] = (u16)(EK_GPU_BINDLESS_TEXTURES - 1u - i);
+  return true;
+}
+
+// A texture's place in the bindless array, written with its view (0: none taken).
+static u32 ek_vk_bindless_add(ek_gpu_t *gpu, VkImageView view) {
+  if (!gpu->bindless || !gpu->bindless_free_count) return 0;
+  u32 place = gpu->bindless_free[--gpu->bindless_free_count];
+  VkDescriptorImageInfo image = { .imageView = view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+  VkWriteDescriptorSet write = {
+    .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = gpu->bindless_set, .dstBinding = 0, .dstArrayElement = place,
+    .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = &image,
+  };
+  vkUpdateDescriptorSets(gpu->device, 1, &write, 0, NULL);
+  return place + 1u;
+}
+
 // The per-draw binding convention (ek_gpu.h): set 0 holds a dynamic uniform
 // buffer and a dynamic storage buffer, both over the frame slot's transient
 // buffer. The buffer has EK_GPU_STORAGE_RANGE of slack past its capacity, so
@@ -994,6 +1089,10 @@ static bool ek_vk_create_bindings(ek_gpu_t *gpu) {
   if (vkCreatePipelineLayout(gpu->device, &layout_info, NULL, &gpu->pipeline_layout) != VK_SUCCESS) {
     EK_LOG(EK_LOG_ERROR, "gpu", "could not create the pipeline layout");
     return false;
+  }
+  if (gpu->bindless && !ek_vk_create_bindless(gpu)) {
+    EK_LOG(EK_LOG_WARN, "gpu", "bindless textures could not be set up: textures bind 8 at a time");
+    gpu->bindless = false;
   }
   VkDescriptorPoolSize sizes[] = {
     { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, EK_VK_FRAMES_IN_FLIGHT },
@@ -1202,6 +1301,7 @@ ek_gpu_t *ek_gpu_init(ek_arena_t *arena, ek_arena_t *scratch, const ek_gpu_desc_
   gpu->transparent = desc->transparent && !desc->headless;
   gpu->headless = desc->headless;
   gpu->no_pacing = desc->no_pacing;
+  gpu->bindless = !desc->no_bindless; // wanted: ek_vk_create_device keeps it where the device has what it takes
   gpu->present = desc->present;
   gpu->present_mode = VK_PRESENT_MODE_MAX_ENUM_KHR; // none yet: the first swapchain logs its mode
   ek_pool_init(&gpu->shader_pool, arena, EK_VK_MAX_SHADERS);
@@ -1523,6 +1623,9 @@ void ek_gpu_shutdown(ek_gpu_t *gpu) {
     vkDestroyDescriptorSetLayout(gpu->device, gpu->texture_layout, NULL);
     vkDestroyDescriptorPool(gpu->device, gpu->descriptor_pool, NULL); // frees the sets
     vkDestroyPipelineLayout(gpu->device, gpu->pipeline_layout, NULL);
+    vkDestroyDescriptorPool(gpu->device, gpu->bindless_pool, NULL);
+    vkDestroyPipelineLayout(gpu->device, gpu->bindless_pipeline_layout, NULL);
+    vkDestroyDescriptorSetLayout(gpu->device, gpu->bindless_layout, NULL);
     vkDestroyDescriptorSetLayout(gpu->device, gpu->set_layout, NULL);
     vkDestroyDevice(gpu->device, NULL);
   }
@@ -1711,7 +1814,7 @@ ek_gpu_pipeline_h ek_gpu_pipeline_create(ek_gpu_t *gpu, const ek_gpu_pipeline_de
     .pDepthStencilState = &depth,
     .pColorBlendState = &blend,
     .pDynamicState = &dynamic,
-    .layout = gpu->pipeline_layout,
+    .layout = desc->bindless && gpu->bindless ? gpu->bindless_pipeline_layout : gpu->pipeline_layout,
   };
 
   u32 handle = ek_pool_alloc(&gpu->pipeline_pool);
@@ -1866,6 +1969,7 @@ ek_gpu_texture_h ek_gpu_texture_create(ek_gpu_t *gpu, const ek_gpu_texture_desc_
   *tex = (ek_vk_texture_t){ .image = image, .view = view, .extent = { desc->width, desc->height },
                             .layout = VK_IMAGE_LAYOUT_UNDEFINED, .memory = memory, .format = desc->format,
                             .depth = depth, .samples = samples, .mips = mips };
+  if (!depth && samples <= 1) tex->bindless = ek_vk_bindless_add(gpu, view);
   if (msaa) return (ek_gpu_texture_h){ handle }; // undefined until its first pass clears it
   // Transparent black (depth 0), ready to sample.
   VkCommandBuffer cb = ek_vk_upload_begin(gpu);
@@ -1937,7 +2041,7 @@ void ek_gpu_texture_destroy(ek_gpu_t *gpu, ek_gpu_texture_h texture) {
     ek_vk_free_deferred(gpu, true);
   }
   gpu->deferred[gpu->deferred_count++] = (ek_vk_deferred_t){
-    .image = tex->image, .view = tex->view, .memory = tex->memory, .safe = gpu->frames_submitted,
+    .image = tex->image, .view = tex->view, .memory = tex->memory, .safe = gpu->frames_submitted, .bindless = tex->bindless,
   };
   *tex = (ek_vk_texture_t){0};
   ek_pool_free(&gpu->texture_pool, texture.v);
@@ -1980,6 +2084,15 @@ ek_gpu_sampler_h ek_gpu_sampler_create(ek_gpu_t *gpu, const ek_gpu_sampler_desc_
     ek_pool_free(&gpu->sampler_pool, handle);
     EK_LOG(EK_LOG_ERROR, "gpu", "could not create a sampler");
     return (ek_gpu_sampler_h){0};
+  }
+  if (gpu->bindless) { // samplers are made once and kept: their place is their handle's index
+    VkDescriptorImageInfo image = { .sampler = gpu->samplers[ek_handle_index(handle)].sampler };
+    VkWriteDescriptorSet write = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = gpu->bindless_set, .dstBinding = 1,
+      .dstArrayElement = ek_handle_index(handle), .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER,
+      .pImageInfo = &image,
+    };
+    vkUpdateDescriptorSets(gpu->device, 1, &write, 0, NULL);
   }
   return (ek_gpu_sampler_h){ handle };
 }
@@ -2071,6 +2184,7 @@ static void ek_vk_free_deferred(ek_gpu_t *gpu, bool all) {
       vkDestroyImage(gpu->device, d->image, NULL);
       vkDestroyBuffer(gpu->device, d->buffer, NULL);
       vkFreeMemory(gpu->device, d->memory, NULL);
+      if (d->bindless) gpu->bindless_free[gpu->bindless_free_count++] = (u16)(d->bindless - 1u); // no frame reads it now
     } else {
       gpu->deferred[kept++] = *d;
     }
@@ -2858,6 +2972,29 @@ void ek_gpu_bind_textures_pro(ek_gpu_cmd_t *cmd, const ek_gpu_texture_bindings_t
   if (c->set == cmd->bound_set) return;
   vkCmdBindDescriptorSets(cmd->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gpu->pipeline_layout, 1, 1, &c->set, 0, NULL);
   cmd->bound_set = c->set;
+}
+
+bool ek_gpu_bindless(ek_gpu_t *gpu) {
+  return gpu->bindless;
+}
+
+u32 ek_gpu_texture_index(ek_gpu_t *gpu, ek_gpu_texture_h texture) {
+  if (!ek_pool_alive(&gpu->texture_pool, texture.v)) return 0;
+  u32 place = ek_vk_texture(gpu, texture)->bindless;
+  return place ? place - 1u : 0u;
+}
+
+u32 ek_gpu_sampler_index(ek_gpu_t *gpu, ek_gpu_sampler_h sampler) {
+  (void)gpu;
+  return ek_handle_index(sampler.v);
+}
+
+void ek_gpu_bind_bindless(ek_gpu_cmd_t *cmd) {
+  EK_ASSERT(cmd->in_pass && cmd->gpu->bindless);
+  if (cmd->bound_set == cmd->gpu->bindless_set) return;
+  vkCmdBindDescriptorSets(cmd->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, cmd->gpu->bindless_pipeline_layout, 1, 1,
+                          &cmd->gpu->bindless_set, 0, NULL);
+  cmd->bound_set = cmd->gpu->bindless_set;
 }
 
 void ek_gpu_set_viewport(ek_gpu_cmd_t *cmd, s32 x, s32 y, u32 width, u32 height) {

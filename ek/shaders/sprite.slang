@@ -1,9 +1,12 @@
 // The 2D renderer's sprites (ek/render/ek_render.c): one instance per quad,
 // six vertices each. Lanes write sprites straight into the frame's transient
 // memory while the game records; a batch draws a run of the frame's index
-// list, each index naming a sprite there (low 29 bits) and the batch's
+// list, each index naming a sprite there (low 21 bits) and the batch's
 // texture slot it samples (top 3 bits). Sorting reorders indices, never
-// sprites.
+// sprites. Built with EK_BINDLESS (Vulkan with descriptor indexing) the top
+// 11 bits are the sprite's class instead, and the batch's class table in
+// frame memory gives the class's texture and sampler: any number of textures
+// in one batch.
 //
 // Colours arrive as sRGB bytes with straight alpha (as the API takes them)
 // and become linear and premultiplied here; textures hold premultiplied
@@ -17,7 +20,7 @@ struct Batch {
   float4 m1;          // second row
   float2 target_size; // pixels
   uint base;          // the batch's first index in the storage binding (which starts 256-byte aligned)
-  uint pad;
+  uint classes;       // EK_BINDLESS: the class table's first sprite slot (12 words a slot)
 };
 
 // Must match ek_render_sprite_t (64 bytes: four to a 256-byte block).
@@ -39,6 +42,10 @@ EK_UNIFORM(Batch) batch;
 EK_STORAGE(uint) indices;
 EK_FRAME_STORAGE(Sprite) sprites;
 EK_GLOBAL_STORAGE(uint) glyphs; // Slug glyph records (ek/text/ek_slug.c)
+#if defined(EK_BINDLESS)
+EK_BINDLESS_TEXTURE_ARRAY textures[EK_BINDLESS_TEXTURES];
+EK_BINDLESS_SAMPLER_ARRAY samplers[EK_BINDLESS_SAMPLERS];
+#else
 EK_TEXTURE(0) tex0;
 EK_TEXTURE(1) tex1;
 EK_TEXTURE(2) tex2;
@@ -55,6 +62,7 @@ EK_SAMPLER(4) smp4;
 EK_SAMPLER(5) smp5;
 EK_SAMPLER(6) smp6;
 EK_SAMPLER(7) smp7;
+#endif
 
 struct VertexOut {
   float4 position : SV_Position;
@@ -98,10 +106,19 @@ float3 srgb_to_linear(float3 c) {
   return float3(c.x <= 0.04045 ? lo.x : hi.x, c.y <= 0.04045 ? lo.y : hi.y, c.z <= 0.04045 ? lo.z : hi.z);
 }
 
+// Word w of the class table that starts at sprite slot record (12 words a slot).
+uint class_word(uint record, uint w) {
+  Sprite r = sprites[record + w / 12u];
+  uint k = w % 12u;
+  uint4 v = k < 4u ? r.a : (k < 8u ? r.b : r.c);
+  uint j = k & 3u;
+  return j == 0u ? v.x : (j == 1u ? v.y : (j == 2u ? v.z : v.w));
+}
+
 [shader("vertex")]
 VertexOut vertex_main(uint vertex_id : SV_VertexID, uint instance_id : SV_InstanceID) {
   uint index = indices[batch.base + instance_id];
-  Sprite s = sprites[index & 0x1FFFFFFFu];
+  Sprite s = sprites[index & 0x1FFFFFu];
   float2 p0 = asfloat(s.a.xy), p1 = p0 + asfloat(s.a.zw), p3 = p0 + asfloat(s.b.xy);
   float2 p2 = p1 + asfloat(s.b.xy);
   // v / 65536, and 65535 is exactly 1 (ek_render_sprite_pro).
@@ -128,7 +145,11 @@ VertexOut vertex_main(uint vertex_id : SV_VertexID, uint instance_id : SV_Instan
   o.position = ek_screen_to_clip(q, batch.target_size);
   o.uv = uv;
   o.color = float4(srgb_to_linear(straight.rgb) * straight.a, straight.a);
+#if defined(EK_BINDLESS)
+  o.slot = class_word(batch.classes, index >> 21); // the class's texture | sampler << 16
+#else
   o.slot = index >> 29;
+#endif
   o.kind = kind;
   o.data = data;
   o.extra = extra;
@@ -467,6 +488,17 @@ float stroke_distance(uint flags, float2 p, Sprite A, Sprite B) {
 // The level is explicit: an implicit-derivative sample may not sit in control
 // flow that varies per sprite (WGSL rejects it). Textures without mipmaps
 // only have level 0, whichever is asked for.
+#if defined(EK_BINDLESS)
+float4 sample_slot(uint slot, float2 uv, float level) {
+  return textures[NonUniformResourceIndex(slot & 0xFFFFu)].SampleLevel(samplers[NonUniformResourceIndex(slot >> 16)], uv, level);
+}
+
+float2 slot_size(uint slot) {
+  uint w = 1, h = 1;
+  textures[NonUniformResourceIndex(slot & 0xFFFFu)].GetDimensions(w, h);
+  return float2(float(w), float(h));
+}
+#else
 float4 sample_slot(uint slot, float2 uv, float level) {
   switch (slot) {
     case 0: return tex0.SampleLevel(smp0, uv, level);
@@ -494,6 +526,7 @@ float2 slot_size(uint slot) {
   }
   return float2(float(w), float(h));
 }
+#endif
 
 // The mip level for steps of this many texels along the target's x and y.
 float mip_level(float2 dx, float2 dy) {

@@ -9,7 +9,7 @@ cd "$(dirname "$0")/../.."
 OUT=${OUT:-out/linux-verification}
 ALL=${EK_LANES:-}
 TMP=$(mktemp -d)
-trap 'rm -rf "$TMP"' EXIT
+trap '[[ ${EK_KEEP_TMP:-} ]] || rm -rf "$TMP"' EXIT
 failed=0
 check() { if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; failed=$((failed + 1)); fi; }
 
@@ -35,6 +35,11 @@ done
 check "08 replay runs clean" "grep -q 'replay finished after frame 149' $TMP/08_1.log && ! grep -qiE 'error|validation' $TMP/08_1.log"
 check "08 replays on 1, 4 and all lanes, same pixels" "[[ -s $TMP/s08a_1.png && -s $TMP/s08b_1.png ]] && cmp -s $TMP/s08a_1.png $TMP/s08a_2.png && cmp -s $TMP/s08a_1.png $TMP/s08a_3.png && cmp -s $TMP/s08b_1.png $TMP/s08b_2.png && cmp -s $TMP/s08b_1.png $TMP/s08b_3.png"
 check "08 the camera moved and fit scaling letterboxed" "! cmp -s $TMP/s08a_1.png $TMP/s08b_1.png"
+
+# 08 again with bindless textures off (EK_BINDLESS=0: 8 texture slots a batch, as on WebGPU): the same pixels.
+sed -e "s#SHOT1#$TMP/s08a_slots.png#" -e "s#SHOT2#$TMP/s08b_slots.png#" tests/automation/08_sprites.ekin > "$TMP/08_slots.ekin"
+EK_BINDLESS=0 EK_LANES=$ALL EK_HEADLESS=1 EK_REPLAY="$TMP/08_slots.ekin" "$OUT/08_sprites" > "$TMP/08_slots.log" 2>&1
+check "08 bindless textures and 8 slots, same pixels" "[[ -s $TMP/s08a_slots.png ]] && cmp -s $TMP/s08a_1.png $TMP/s08a_slots.png && cmp -s $TMP/s08b_1.png $TMP/s08b_slots.png"
 
 # 10: text (shaping, layout, the glyph atlas rasterized by whichever lane met a glyph first): the same on any lane count.
 i=0
@@ -142,6 +147,12 @@ check "16 ui runs clean" "[[ -s $TMP/s16_1_floated.png ]] && ! grep -qiE 'error|
 same16=1
 for shot in menu dropdown color nav drop docked floated table; do cmp -s "$TMP/s16_1_$shot.png" "$TMP/s16_2_$shot.png" || same16=0; done
 check "16 ui on 1 and all lanes, same pixels (every step)" "[[ $same16 == 1 ]]"
+sed "s#SHOT#$TMP/s16_slots#" tests/automation/16_ui.ekin > "$TMP/16_slots.ekin"
+rm -rf "$TMP/saves16"
+EK_BINDLESS=0 EK_SAVE_DIR="$TMP/saves16" EK_LANES=$ALL EK_HEADLESS=1 EK_REPLAY="$TMP/16_slots.ekin" "$OUT/16_ui" > "$TMP/16_slots.log" 2>&1
+same16=1
+for shot in menu dropdown color nav drop docked floated table; do cmp -s "$TMP/s16_1_$shot.png" "$TMP/s16_slots_$shot.png" || same16=0; done
+check "16 ui with bindless textures and with 8 slots, same pixels (blurs, every step)" "[[ $same16 == 1 ]]"
 check "16 each step changes the picture" "! cmp -s $TMP/s16_1_menu.png $TMP/s16_1_dropdown.png && ! cmp -s $TMP/s16_1_drop.png $TMP/s16_1_docked.png && ! cmp -s $TMP/s16_1_docked.png $TMP/s16_1_floated.png && ! cmp -s $TMP/s16_1_floated.png $TMP/s16_1_table.png"
 
 # 18: 3D: meshes from every lane (an ek_lane_assist spiral), sorted and instanced, shadows, MSAA: the same

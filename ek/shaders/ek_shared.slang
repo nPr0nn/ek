@@ -33,6 +33,12 @@
 #define EK_SAMPLER(slot) [[vk::binding(8 + slot, 1)]] SamplerState
 #define EK_DEPTH_TEXTURE [[vk::binding(16, 1)]] DepthTexture2D
 #define EK_COMPARE_SAMPLER [[vk::binding(17, 1)]] SamplerComparisonState
+// Bindless textures (ek_gpu_bindless; built with -DEK_BINDLESS, Vulkan only): group 1 is every texture and every
+// sampler, indexed (NonUniformResourceIndex where the index varies in a draw). Must match ek_gpu.h.
+#define EK_BINDLESS_TEXTURES 4096
+#define EK_BINDLESS_SAMPLERS 64
+#define EK_BINDLESS_TEXTURE_ARRAY [[vk::binding(0, 1)]] Texture2D
+#define EK_BINDLESS_SAMPLER_ARRAY [[vk::binding(1, 1)]] SamplerState
 
 // Clip space is y-up with depth 0..1 on every backend (the Vulkan backend
 // flips its viewport). Screen space is pixels from the top left, y down.

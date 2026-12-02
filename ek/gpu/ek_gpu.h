@@ -48,6 +48,8 @@ typedef struct { u32 v; } ek_gpu_buffer_h;
 
 // Live textures, render targets included (swapchain images count too).
 #define EK_GPU_MAX_TEXTURES 4096u
+#define EK_GPU_BINDLESS_TEXTURES EK_GPU_MAX_TEXTURES // must match ek_shared.slang
+#define EK_GPU_BINDLESS_SAMPLERS 64u                 // must match ek_shared.slang
 
 // Vulkan only guarantees 4 color attachments.
 #define EK_GPU_MAX_COLOR_TARGETS 4u
@@ -154,6 +156,7 @@ typedef struct {
   bool headless;
   ek_gpu_present_t present;
   bool no_pacing; // ek_gpu_frame_pace only watches (EK_PRESENT_WAIT=0, to compare)
+  bool no_bindless; // no bindless textures even where the device has them (EK_BINDLESS=0, to compare)
 } ek_gpu_desc_t;
 
 typedef struct {
@@ -241,6 +244,7 @@ typedef struct {
   ek_gpu_cull_t cull;
   ek_gpu_topology_t topology;
   u32 samples; // 1 or 4; 0 counts as 1
+  bool bindless; // group 1 is the bindless arrays (ek_gpu_bindless), not the 8 slots
 } ek_gpu_pipeline_desc_t;
 
 // A piece of the frame's transient memory. data is CPU-writable until
@@ -468,6 +472,18 @@ void ek_gpu_bind(ek_gpu_cmd_t *cmd, ek_gpu_transient_t uniform, ek_gpu_transient
 void ek_gpu_bind_textures(ek_gpu_cmd_t *cmd, const ek_gpu_texture_h textures[EK_GPU_TEXTURE_SLOTS],
                           const ek_gpu_sampler_h samplers[EK_GPU_TEXTURE_SLOTS]);
 void ek_gpu_bind_textures_pro(ek_gpu_cmd_t *cmd, const ek_gpu_texture_bindings_t *bindings);
+
+// Bindless textures (Vulkan with descriptor indexing; WebGPU has none): every
+// sampleable colour texture and every sampler also sits in one of two arrays,
+// which pipelines made with .bindless see as group 1 (textures at binding 0,
+// EK_GPU_BINDLESS_TEXTURES of them; samplers at binding 1,
+// EK_GPU_BINDLESS_SAMPLERS), indexed in the shader: draws stop rebinding
+// textures between them. A destroyed texture's place is reused only once the
+// frames that could read it are done.
+bool ek_gpu_bindless(ek_gpu_t *gpu);
+u32  ek_gpu_texture_index(ek_gpu_t *gpu, ek_gpu_texture_h texture); // its place in the texture array
+u32  ek_gpu_sampler_index(ek_gpu_t *gpu, ek_gpu_sampler_h sampler); // its place in the sampler array
+void ek_gpu_bind_bindless(ek_gpu_cmd_t *cmd); // group 1 = the arrays, for the following draws
 // Draws outside the rectangle (target pixels, from the top left) are cut.
 // A pass starts with it covering its targets.
 void ek_gpu_set_scissor(ek_gpu_cmd_t *cmd, s32 x, s32 y, u32 width, u32 height);

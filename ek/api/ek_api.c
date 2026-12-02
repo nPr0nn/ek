@@ -534,6 +534,7 @@ bool ek_window_open_pro(ek_t *e, const ek_window_config_t *config) {
       .headless = e->automation.headless,
       .present = present,
       .no_pacing = sp_str_equal_cstr(ek_platform_env(e->platform, "EK_PRESENT_WAIT"), "0"),
+      .no_bindless = sp_str_equal_cstr(ek_platform_env(e->platform, "EK_BINDLESS"), "0"),
 #if defined(EK_DEV)
       .validation = true,
 #endif

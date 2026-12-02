@@ -132,6 +132,18 @@ static void ek_build_add_shaders(ek_build_t *b, sp_str_t dir, sp_str_t out_dir) 
     sp_da_push(s.args, s.out);
     ek_build_push_all(&s.inputs, slang); // any of them may be included
     ek_build_add(b, s);
+    // A shader with a bindless build (it says EK_BINDLESS): <stem>_bindless.spv too, for devices that have it.
+    sp_str_t text = {0};
+    if (!web && sp_fs_read(b->mem, slang[i], &text) == SP_OK && sp_str_contains(text, EK_S("EK_BINDLESS"))) {
+      ek_build_job_t v = s;
+      v.out = EK_F(b, "{}/{}_bindless.spv", EK_STR(out_dir), EK_STR(stem));
+      v.args = ek_build_list(b);
+      sp_da_push(v.args, ek_build_slangc(b));
+      sp_da_push(v.args, slang[i]);
+      ek_build_push_words(b, &v.args, EK_S("-DEK_BINDLESS -target spirv -fvk-use-entrypoint-name -o"));
+      sp_da_push(v.args, v.out);
+      ek_build_add(b, v);
+    }
   }
 }
 

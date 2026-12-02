@@ -95,7 +95,7 @@ typedef struct {
   f32 m1[4];
   f32 target_size[2];
   u32 base;
-  u32 pad;
+  u32 classes; // bindless: the frame's class table (its first slot), class -> texture | sampler << 16
 } ek_render_batch_uniform_t;
 
 // Draw state as recorded: what a batch must share (and the layer).
@@ -296,6 +296,11 @@ struct ek_render {
   u64 class_prefix[EK_RENDER_MAX_CLASSES];
   u32 class_texture[EK_RENDER_MAX_CLASSES];
   u8 class_ts[EK_RENDER_MAX_CLASSES];
+  // Bindless textures (ek_gpu_bindless): index entries carry their class, and a table in frame memory gives each
+  // class's texture and sampler, so texture changes don't end batches.
+  bool bindless;
+  u32 class_table; // the table's first slot this frame
+
   // The sort: keys differ in bits [lo, hi); packed (hi - lo <= 32) keys
   // carry the payload in their low half, else values do.
   u32 sort_lo, sort_hi;
@@ -419,7 +424,9 @@ ek_render_t *ek_render_init(ek_arena_t *arena, ek_platform_t *platform, ek_gpu_t
   // hands out cooked shaders with reflection.
   ek_temp_t scratch = ek_scratch_begin(arena);
   c8 path_buf[64];
-  sp_str_r path = sp_fmt_buf(path_buf, sizeof(path_buf), "data/shaders/sprite{}", sp_fmt_str(ek_gpu_shader_extension(gpu)));
+  r->bindless = ek_gpu_bindless(gpu);
+  sp_str_r path = sp_fmt_buf(path_buf, sizeof(path_buf), "data/shaders/sprite{}{}", sp_fmt_cstr(r->bindless ? "_bindless" : ""),
+                             sp_fmt_str(ek_gpu_shader_extension(gpu)));
   sp_mem_slice_t code = {0};
   ek_err_t err = path.err ? EK_ERR_NOT_FOUND : ek_platform_read_data(platform, scratch.arena, path.value, &code);
   ek_gpu_shader_h shader = {0};
@@ -445,6 +452,7 @@ ek_render_t *ek_render_init(ek_arena_t *arena, ek_platform_t *platform, ek_gpu_t
         .color_formats = { formats[f] },
         .color_count = 1,
         .blend = ek_render_gpu_blends[b],
+        .bindless = r->bindless,
       });
       ok = r->pipelines[b][f].v != 0;
     }
@@ -1382,6 +1390,18 @@ static ek_render_batch_t *ek_render_batch_open(ek_render_t *r, ek_render_lane_t 
 static inline void ek_render_feed(ek_render_t *r, ek_render_lane_t *into, ek_render_builder_t *bld, u64 j, u32 cls,
                                   u32 slot) {
   ek_render_batch_t *b = bld->b;
+  if (r->bindless) { // textures come from the class table: only the view, blend and clip end a batch
+    if (!b || cls != bld->cls || b->count == EK_RENDER_BATCH) {
+      const ek_render_state_t *state = r->classes[cls].state;
+      bool same = b && b->count < EK_RENDER_BATCH && b->view == state->view && b->blend == state->blend &&
+                  ek_render_clip_eq(b->clip, state->clip);
+      if (!same) bld->b = b = ek_render_batch_open(r, into, j, state);
+      bld->cls = cls;
+    }
+    b->count++;
+    r->indices[j] = slot | cls << EK_RENDER_CLASS_SHIFT;
+    return;
+  }
   u32 ts = r->class_ts[cls];
   if (!b || cls != bld->cls || b->count == EK_RENDER_BATCH) {
     u32 tex = r->class_texture[cls];
@@ -1505,6 +1525,15 @@ static void ek_render_batch_sorted(ek_render_t *r, ek_render_lane_t *into, u64 m
   }
 }
 
+// A texture as the bindless shader names it: its place in the texture array | its sampler's << 16 (the one its
+// filter, wrap and mipmaps ask for; linear: the filter forced to linear, as blur passes read).
+static u32 ek_render_texture_word(ek_render_t *r, u32 texture, bool linear) {
+  const ek_render_texture_attr_t *a = &r->attrs[ek_handle_index(texture)];
+  ek_gpu_sampler_h sampler = linear ? r->samplers[EK_GPU_FILTER_LINEAR][a->wrap]
+                           : a->mips ? r->mip_samplers[a->filter][a->wrap] : r->samplers[a->filter][a->wrap];
+  return ek_gpu_texture_index(r->gpu, (ek_gpu_texture_h){ texture }) | ek_gpu_sampler_index(r->gpu, sampler) << 16;
+}
+
 // The frame's classes: key bits, textures, slots; and the bits keys differ
 // in, from what recording saw of layers and depths and the classes' targets.
 static void ek_render_classes(ek_render_t *r, u64 sig_or, u64 sig_and) {
@@ -1519,6 +1548,14 @@ static void ek_render_classes(ek_render_t *r, u64 sig_or, u64 sig_and) {
     r->group_seen[group >> 6] |= (u64)1 << (group & 63u);
     r->class_texture[c] = k->texture ? k->texture : r->white.v;
     r->class_ts[c] = (u8)(ek_handle_index(r->class_texture[c]) & (EK_GPU_TEXTURE_SLOTS - 1u));
+  }
+  if (r->bindless) { // the class table, 12 words a slot; textures destroyed since they were drawn sample white
+    u32 *table = count ? ek_render_slots(r, (count + 11u) / 12u, &r->class_table) : NULL;
+    for (u32 c = 0; table && c < count; c++) {
+      u32 t = r->class_texture[c];
+      if (r->attrs[ek_handle_index(t)].handle != t) t = r->white.v;
+      table[c] = ek_render_texture_word(r, t, false);
+    }
   }
   u32 groups = 0;
   for (u32 w = 0; w < EK_ARRAY_COUNT(r->group_seen); w++) {
@@ -1608,6 +1645,7 @@ static void ek_render_draw(ek_render_t *r, ek_gpu_cmd_t *cmd, const ek_render_ba
   ek_render_batch_uniform_t *u = uniform.data;
   *u = *view;
   u->base = (u32)((bytes - aligned) / 4u);
+  u->classes = r->class_table;
   ek_gpu_transient_t storage = { .offset = aligned, .size = (u64)(u->base + count) * 4u };
   ek_gpu_bind(cmd, uniform, storage);
   ek_gpu_draw(cmd, 6, (u32)count, 0, 0);
@@ -1627,13 +1665,14 @@ static void ek_render_bind_batch(ek_render_t *r, ek_gpu_cmd_t *cmd, const ek_ren
     ek_gpu_set_pipeline(cmd, r->pipelines[b->blend][format]);
     bound->blend = b->blend;
   }
+  if (r->bindless) ek_gpu_bind_bindless(cmd); // once a pass (it says so itself when it is bound already)
   // Empty slots, and textures destroyed since they were drawn, sample white.
   u32 textures[EK_GPU_TEXTURE_SLOTS];
   for (u32 s = 0; s < EK_GPU_TEXTURE_SLOTS; s++) {
     u32 t = b->textures[s];
     textures[s] = t && r->attrs[ek_handle_index(t)].handle == t ? t : r->white.v;
   }
-  if (!bound->any || !sp_mem_is_equal(textures, bound->textures, sizeof(textures))) {
+  if (!r->bindless && (!bound->any || !sp_mem_is_equal(textures, bound->textures, sizeof(textures)))) {
     ek_gpu_texture_h th[EK_GPU_TEXTURE_SLOTS];
     ek_gpu_sampler_h sh[EK_GPU_TEXTURE_SLOTS];
     for (u32 s = 0; s < EK_GPU_TEXTURE_SLOTS; s++) {
@@ -1747,10 +1786,20 @@ static void ek_render_draw_own(ek_render_t *r, ek_gpu_cmd_t *cmd, const ek_rende
   if (!at || !idx.data || !uniform.data) return;
   EK_MEM_COPY(at, sprites, (u64)count * sizeof(ek_render_sprite_t));
   u32 *ix = idx.data;
-  for (u32 i = 0; i < count; i++) ix[i] = (slot0 + i) | ts[i] << EK_RENDER_SLOT_SHIFT;
   ek_render_batch_uniform_t *u = uniform.data;
   *u = *view;
   u->base = 0;
+  if (r->bindless) { // ts holds texture words: a table of their own, sprite i of class i
+    EK_ASSERT(count <= EK_RENDER_MAX_CLASSES);
+    u32 *table = ek_render_slots(r, (count + 11u) / 12u, &u->classes);
+    if (!table) return;
+    for (u32 i = 0; i < count; i++) {
+      table[i] = ts[i];
+      ix[i] = (slot0 + i) | i << EK_RENDER_CLASS_SHIFT;
+    }
+  } else {
+    for (u32 i = 0; i < count; i++) ix[i] = (slot0 + i) | ts[i] << EK_RENDER_SLOT_SHIFT;
+  }
   ek_gpu_bind(cmd, uniform, (ek_gpu_transient_t){ .offset = idx.offset, .size = (u64)count * 4u });
   ek_gpu_draw(cmd, 6, count, 0, 0);
 }
@@ -1768,8 +1817,12 @@ static ek_render_sprite_t ek_render_own_sprite(ek_rect_t rect, const f32 uv[4], 
   return s;
 }
 
-// One texture bound at its slot, white elsewhere: the slot.
+// One texture bound at its slot, white elsewhere: the slot (bindless: the arrays bound, and the texture's word).
 static u32 ek_render_bind_one(ek_render_t *r, ek_gpu_cmd_t *cmd, ek_gpu_texture_h t) {
+  if (r->bindless) {
+    ek_gpu_bind_bindless(cmd);
+    return ek_render_texture_word(r, t.v, true);
+  }
   ek_gpu_texture_h th[EK_GPU_TEXTURE_SLOTS];
   ek_gpu_sampler_h sh[EK_GPU_TEXTURE_SLOTS];
   u32 slot = ek_handle_index(t.v) & (EK_GPU_TEXTURE_SLOTS - 1u);
@@ -1899,7 +1952,17 @@ static void ek_render_record(ek_render_t *r, ek_gpu_cmd_t *cmd) {
     ek_render_batch_uniform_t view_uniform;
 
     // The canvas, letterboxed, under everything drawn at window pixels.
-    if (r->canvas.v && t == r->screen_target) {
+    if (r->canvas.v && t == r->screen_target && r->bindless && r->frame_base) { // the renderer's own sprite: its own table
+      ek_gpu_set_pipeline(cmd, r->pipelines[EK_RENDER_BLEND_ALPHA][format]);
+      u32 word = ek_render_texture_word(r, r->canvas.v, false);
+      ek_gpu_bind_bindless(cmd);
+      ek_gpu_set_scissor(cmd, 0, 0, target->width, target->height);
+      ek_render_batch_uniform_t full = { .m0 = { 1, 0, 0, 0 }, .m1 = { 0, 1, 0, 0 },
+                                         .target_size = { (f32)target->width, (f32)target->height } };
+      ek_render_sprite_t s;
+      EK_MEM_COPY(&s, r->frame_base + (u64)(r->indices[r->total] & EK_RENDER_SLOT_MASK) * sizeof(ek_render_sprite_t), sizeof(s));
+      ek_render_draw_own(r, cmd, &full, &s, &word, 1);
+    } else if (r->canvas.v && t == r->screen_target) {
       ek_render_batch_t quad = { .first = r->total, .count = 1, .rank = t, .view = ~0u };
       quad.textures[ek_handle_index(r->canvas.v) & (EK_GPU_TEXTURE_SLOTS - 1u)] = r->canvas.v;
       ek_render_bind_batch(r, cmd, &quad, format, target, &bound, &view_uniform);

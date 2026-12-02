@@ -4,8 +4,8 @@
 //
 //   Up / Down    double / halve the count (1k .. 4M; starts at 500k)
 //   Y            sort by depth (y): every frame pays the radix sort
-//   T            four textures, interleaved: a batch per sprite (the worst case);
-//                off: one texture, batches as long as they go
+//   T            textures, interleaved: one (batches as long as they go), four, 64
+//                (past what a batch binds at once without bindless textures)
 //   R            rotate every sprite (ek_draw_texture_pro)
 //   S            2x2 sprites instead of 16x16: the GPU's fill rate out of the way,
 //                to measure the CPU side
@@ -24,6 +24,7 @@
 #define STRESS_MAX (4u << 20)
 #define STRESS_PER_TASK 8192u
 #define STRESS_SIZE 16u
+#define STRESS_TEXTURES 64u
 #define STRESS_LABELS 250000u // text mode: ~3.9 glyphs each, ~975k glyphs; a frame holds ~1.2M sprites
 
 typedef struct {
@@ -31,10 +32,11 @@ typedef struct {
 } stress_sprite_t;
 
 typedef struct {
-  ek_texture_t textures[4];
+  ek_texture_t textures[STRESS_TEXTURES];
   stress_sprite_t *sprites;
   u32 count;
-  bool depth, mixed, rotate, tiny, text;
+  u32 texture_count; // 1, 4 or STRESS_TEXTURES, interleaved
+  bool depth, rotate, tiny, text;
   bool panel;
   f32 dt, width, height, time;
 } stress_t;
@@ -72,7 +74,7 @@ static void stress_block(void *ctx, u64 block) {
     if (p->x > maxx) { p->x = maxx; p->vx = -p->vx; }
     if (p->y > maxy) { p->y = maxy; p->vy = -p->vy * 0.95f; }
     if (p->y < 0.0f) { p->y = 0.0f; p->vy = 0.0f; }
-    ek_texture_t tex = s->textures[s->mixed ? i & 3u : 0u];
+    ek_texture_t tex = s->textures[i % s->texture_count];
     if (s->depth) ek_draw_depth(e, p->y);
     if (s->text) {
       if (i >= STRESS_LABELS) continue;
@@ -92,10 +94,17 @@ static void stress_block(void *ctx, u64 block) {
   }
 }
 
-// A disc with a darker rim and a highlight, in one of four colours.
+// A disc with a darker rim and a highlight: the first four in four colours, the rest round the colour wheel.
 static ek_texture_t stress_texture(ek_t *e, u32 kind) {
   _Static_assert(STRESS_SIZE == 16u, "the texture loop assumes 16x16");
-  const u8 tint[4][3] = { { 240, 90, 80 }, { 90, 200, 110 }, { 90, 140, 240 }, { 240, 200, 80 } };
+  const u8 four[4][3] = { { 240, 90, 80 }, { 90, 200, 110 }, { 90, 140, 240 }, { 240, 200, 80 } };
+  u8 tint[3];
+  if (kind < 4u) {
+    for (u32 c = 0; c < 3; c++) tint[c] = four[kind][c];
+  } else {
+    f32 h = (f32)kind / (f32)STRESS_TEXTURES * 6.2831853f;
+    for (u32 c = 0; c < 3; c++) tint[c] = (u8)(150.0f + 90.0f * ek_cosf(h - (f32)c * 2.0943951f));
+  }
   u8 texels[STRESS_SIZE * STRESS_SIZE * 4];
   for (u32 y = 0; y < STRESS_SIZE; y++) {
     for (u32 x = 0; x < STRESS_SIZE; x++) {
@@ -104,7 +113,7 @@ static ek_texture_t stress_texture(ek_t *e, u32 kind) {
       f32 alpha = EK_CLAMP((7.5f - d) * 1.5f, 0.0f, 1.0f);
       f32 light = d > 6.0f ? 0.6f : (dx + dy < -5.0f ? 1.25f : 1.0f);
       u8 *t = &texels[(y * STRESS_SIZE + x) * 4u];
-      for (u32 c = 0; c < 3; c++) t[c] = (u8)EK_MIN((f32)tint[kind][c] * light, 255.0f);
+      for (u32 c = 0; c < 3; c++) t[c] = (u8)EK_MIN((f32)tint[c] * light, 255.0f);
       t[3] = (u8)(alpha * 255.0f + 0.5f);
     }
   }
@@ -114,10 +123,11 @@ static ek_texture_t stress_texture(ek_t *e, u32 kind) {
 void *ek_game_init(ek_t *e) {
   if (!ek_window_open(e, 1280, 720, "ek 09 stress")) return NULL;
   stress_t *s = EK_PUSH(ek_arena(e), stress_t);
-  for (u32 i = 0; i < 4; i++) {
+  for (u32 i = 0; i < STRESS_TEXTURES; i++) {
     s->textures[i] = stress_texture(e, i);
     if (!s->textures[i].v) return NULL;
   }
+  s->texture_count = 1;
   s->sprites = EK_PUSH_ARRAY(ek_arena(e), stress_sprite_t, STRESS_MAX);
   s->width = (f32)ek_screen_width(e);
   s->height = (f32)ek_screen_height(e);
@@ -128,8 +138,8 @@ void *ek_game_init(ek_t *e) {
 }
 
 static void stress_log(stress_t *s) {
-  EK_LOG(EK_LOG_INFO, "stress", "{} sprites | depth sort {} | four textures {} | rotate {} | tiny {} | text {}",
-         sp_fmt_uint(s->count), sp_fmt_cstr(s->depth ? "on" : "off"), sp_fmt_cstr(s->mixed ? "on" : "off"),
+  EK_LOG(EK_LOG_INFO, "stress", "{} sprites | depth sort {} | textures {} | rotate {} | tiny {} | text {}",
+         sp_fmt_uint(s->count), sp_fmt_cstr(s->depth ? "on" : "off"), sp_fmt_uint(s->texture_count),
          sp_fmt_cstr(s->rotate ? "on" : "off"), sp_fmt_cstr(s->tiny ? "on" : "off"), sp_fmt_cstr(s->text ? "on" : "off"));
 }
 
@@ -160,7 +170,12 @@ static bool stress_panel(ek_t *e, stress_t *s) {
                    sp_fmt_cstr(s->text ? "labels" : "sprites"));
     }
     changed = ek_ui_checkbox(ui, sp_str_lit("Sort by depth (Y)"), &s->depth).changed || changed;
-    changed = ek_ui_checkbox(ui, sp_str_lit("Four textures, interleaved (T)"), &s->mixed).changed || changed;
+    sp_str_t textures = s->texture_count == 1u ? sp_str_lit("One texture (T)")
+                      : s->texture_count == 4u ? sp_str_lit("Four textures, interleaved (T)") : sp_str_lit("64 textures, interleaved (T)");
+    if (ek_ui_button(ui, textures).clicked) {
+      s->texture_count = s->texture_count == 1u ? 4u : s->texture_count == 4u ? STRESS_TEXTURES : 1u;
+      changed = true;
+    }
     changed = ek_ui_checkbox(ui, sp_str_lit("Rotate (R)"), &s->rotate).changed || changed;
     changed = ek_ui_checkbox(ui, sp_str_lit("Tiny: 2x2 (S)"), &s->tiny).changed || changed;
     changed = ek_ui_checkbox(ui, sp_str_lit("Text labels (X)"), &s->text).changed || changed;
@@ -184,7 +199,10 @@ void ek_game_frame(ek_t *e, void *state) {
     changed = true;
   }
   if (ek_key_pressed(e, EK_KEY_Y)) { s->depth = !s->depth; changed = true; }
-  if (ek_key_pressed(e, EK_KEY_T)) { s->mixed = !s->mixed; changed = true; }
+  if (ek_key_pressed(e, EK_KEY_T)) {
+    s->texture_count = s->texture_count == 1u ? 4u : s->texture_count == 4u ? STRESS_TEXTURES : 1u;
+    changed = true;
+  }
   if (ek_key_pressed(e, EK_KEY_R)) { s->rotate = !s->rotate; changed = true; }
   if (ek_key_pressed(e, EK_KEY_S)) { s->tiny = !s->tiny; changed = true; }
   if (ek_key_pressed(e, EK_KEY_X)) { s->text = !s->text; changed = true; }
@@ -204,5 +222,5 @@ void ek_game_frame(ek_t *e, void *state) {
 void ek_game_shutdown(ek_t *e, void *state) {
   stress_t *s = state;
   if (!s) return;
-  for (u32 i = 0; i < 4; i++) ek_texture_unload(e, s->textures[i]);
+  for (u32 i = 0; i < STRESS_TEXTURES; i++) ek_texture_unload(e, s->textures[i]);
 }

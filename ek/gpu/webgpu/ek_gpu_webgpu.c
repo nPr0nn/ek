@@ -542,6 +542,26 @@ void ek_gpu_set_present(ek_gpu_t *gpu, ek_gpu_present_t present) {
 }
 
 // The browser paces frames by the display itself and says nothing of when one is shown.
+// No bindless textures on WebGPU: 8 slots a draw.
+bool ek_gpu_bindless(ek_gpu_t *gpu) {
+  (void)gpu;
+  return false;
+}
+
+u32 ek_gpu_texture_index(ek_gpu_t *gpu, ek_gpu_texture_h texture) {
+  (void)gpu, (void)texture;
+  return 0;
+}
+
+u32 ek_gpu_sampler_index(ek_gpu_t *gpu, ek_gpu_sampler_h sampler) {
+  (void)gpu, (void)sampler;
+  return 0;
+}
+
+void ek_gpu_bind_bindless(ek_gpu_cmd_t *cmd) {
+  (void)cmd;
+}
+
 u32 ek_gpu_window_kinds(ek_arena_t *scratch) {
   (void)scratch;
   return 1u << EK_NATIVE_WINDOW_WEB;
