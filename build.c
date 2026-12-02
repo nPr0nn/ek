@@ -52,7 +52,6 @@ int main(int argc, char **argv) {
                                 : "-DEK_PLATFORM_WIN32 -DEK_WSI_WIN32 -DEK_GPU_VULKAN -DUNICODE -D_UNICODE -DNOMINMAX";
   const c8 *libs = linux_host ? "-ldl -lpthread -lm" : "";
   tool(b, "ek_serve", "serves a web build", "tools/serve/ek_serve.c", "", "");
-  tool(b, "ek_cook", "glTF to cooked models", "tools/cook/ek_cook.c", ek_build_text(b, "{} -isystem tools/cook/_vendors", sp_fmt_cstr(engine)), libs);
   tool(b, "ek_audioconv", "WAV, QOA and Ogg to QOA or WAV", "tools/audio/ek_audioconv.c", engine, libs);
   tool(b, "ui_bench", "times the UI's build and layout", "tools/testing/ui_bench.c", engine, libs);
   if (linux_host) { // they drive Linux: X11 windows, and a uinput gamepad

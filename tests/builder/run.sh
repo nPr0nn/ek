@@ -83,6 +83,7 @@ cd "$TMP/game"
 check "a game's build bootstraps" "clang build.c -o build"
 EK_HEADLESS=1 EK_LANES=2 EK_QUIT_AFTER=5 ./build run > "$TMP/log" 2>&1
 check "run needs no name with one game, and it reads its data" "[[ $? == 0 ]] && grep -q 'read 5 bytes' $TMP/log"
+check "cooks the game's glTF assets into its data" "[[ -s out/linux/data/mygame/triangle.ekmodel && -x out/tools/ek_cook ]]"
 run; check "nothing left to do" "[[ \$(steps) =~ ^0\ of ]]"
 run -web; check "builds for the web" "[[ -s out/web/mygame.wasm && -s out/web/mygame-st.wasm && \$(cat out/web/samples.txt) == mygame ]]"
 if [[ -d /usr/include/wine/windows ]]; then

@@ -70,6 +70,7 @@ ek_build_program_t *ek_build_game(ek_build_t *b, const ek_build_game_t *game) {
   }
   if (!g->name) g->name = ek_build_cstr(b, sp_fs_get_name(sp_cstr_as_str(g->dir ? g->dir : g->source)));
   if (!g->data && g->dir) g->data = ek_build_text(b, "{}/data", EK_CSTR(g->dir));
+  if (!g->assets && g->dir) g->assets = ek_build_text(b, "{}/assets", EK_CSTR(g->dir));
   return ek_build_program(b, &(ek_build_program_t){ .name = g->name, .help = g->help, .group = g->group, .sources = { g->source },
     .test = g->test, .plan = ek_build_plan_game, .run = g->run ? g->run : ek_build_run_game, .user = g });
 }
@@ -517,6 +518,58 @@ static void ek_build_link_web(ek_build_t *b, const ek_build_program_t *p, const 
   ek_build_add(b, s);
 }
 
+// The cooker (ek/cook/ek_cook.c), for this machine whatever the build is for: out/tools/ek_cook, one clang call. It
+// has the engine's base layer and cgltf, which never reach a game.
+static sp_str_t ek_build_plan_cooker(ek_build_t *b, ek_build_engine_t *e) {
+  bool windows = ek_build_host() == EK_BUILD_WINDOWS;
+  sp_str_t out = EK_F(b, "out/tools/ek_cook{}", EK_CSTR(windows ? ".exe" : ""));
+  sp_str_t source = EK_F(b, "{}/cook/ek_cook.c", EK_STR(e->dir));
+  ek_build_job_t s = { .verb = "compile", .out = out, .inputs = ek_build_list(b), .depfile = EK_F(b, "{}.d", EK_STR(out)),
+                       .color = true, .label = source, .args = ek_build_words(b, "clang " EK_BUILD_WARNINGS " -O2 -g") };
+  ek_build_push_words(b, &s.args, windows ? EK_S("-DEK_PLATFORM_WIN32 -DEK_WSI_WIN32 -DEK_GPU_VULKAN -DUNICODE -D_UNICODE -DNOMINMAX")
+                                          : EK_S("-D_DEFAULT_SOURCE -DEK_PLATFORM_LINUX -DEK_WSI_X11 -DEK_WSI_WAYLAND -DEK_GPU_VULKAN"));
+  ek_build_push_dirs(b, e, &s.args);
+  if (b->ci) sp_da_push(s.args, EK_S("-Werror"));
+  sp_da_push(s.args, EK_S("-MMD"));
+  sp_da_push(s.args, EK_S("-MF"));
+  sp_da_push(s.args, s.depfile);
+  sp_da_push(s.args, source);
+  sp_da_push(s.args, EK_S("-o"));
+  sp_da_push(s.args, out);
+  if (!windows) ek_build_push_words(b, &s.args, EK_S("-ldl -lpthread -lm"));
+  sp_da_push(s.inputs, source);
+  ek_build_add(b, s);
+  return out;
+}
+
+// A game's assets: each glTF (.gltf, with the buffers and images beside it; .glb) cooked to .ekmodel at the same
+// place inside the game's data. Other files there are left alone (sources of what is in data/).
+static void ek_build_cook_assets(ek_build_t *b, ek_build_engine_t *e, const ek_build_program_t *p, sp_str_t assets) {
+  ek_build_strs_t files = ek_build_dir(b, assets, SP_FS_KIND_FILE, true);
+  sp_str_t cooker = {0};
+  sp_da_for(files, i) {
+    sp_str_t rel = files[i];
+    bool gltf = sp_str_ends_with(rel, EK_S(".gltf")), glb = sp_str_ends_with(rel, EK_S(".glb"));
+    if (!gltf && !glb) continue;
+    if (!cooker.len) cooker = ek_build_plan_cooker(b, e);
+    sp_str_t source = EK_F(b, "{}/{}", EK_STR(assets), EK_STR(rel));
+    sp_str_t stem = sp_str_sub(rel, 0, (s32)rel.len - (gltf ? 5 : 4));
+    ek_build_job_t s = { .verb = "cook", .label = source, .inputs = ek_build_list(b),
+                         .out = EK_F(b, "{}/data/{}/{}.ekmodel", EK_STR(b->out), EK_CSTR(p->name), EK_STR(stem)) };
+    s.args = ek_build_list(b);
+    sp_da_push(s.args, cooker);
+    sp_da_push(s.args, EK_S("model"));
+    sp_da_push(s.args, source);
+    sp_da_push(s.args, s.out);
+    sp_da_push(s.inputs, cooker);
+    // What a .gltf reads sits beside it: any file of its folder counts.
+    sp_str_t dir = sp_fs_parent_path(source);
+    ek_build_strs_t near = ek_build_dir(b, dir, SP_FS_KIND_FILE, false);
+    sp_da_for(near, k) sp_da_push(s.inputs, EK_F(b, "{}/{}", EK_STR(dir), EK_STR(near[k])));
+    ek_build_add(b, s);
+  }
+}
+
 static bool ek_build_plan_game(ek_build_t *b, const ek_build_program_t *p) {
   ek_build_engine_t *e = ek_build_engine(b);
   const ek_build_game_t *g = p->user;
@@ -537,6 +590,7 @@ static bool ek_build_plan_game(ek_build_t *b, const ek_build_program_t *p) {
   }
   if (g->dir) ek_build_add_shaders(b, sp_cstr_as_str(g->dir), EK_F(b, "{}/data", EK_STR(b->out)));
   if (g->data && ek_build_is_dir(g->data)) ek_build_add_copy_dir(b, sp_cstr_as_str(g->data), EK_F(b, "{}/data/{}", EK_STR(b->out), EK_CSTR(p->name)));
+  if (g->assets && ek_build_is_dir(g->assets)) ek_build_cook_assets(b, e, p, sp_cstr_as_str(g->assets));
   return true;
 }
 

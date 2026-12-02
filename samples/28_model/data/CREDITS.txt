@@ -1,4 +1,4 @@
-flight_helmet.ekmodel: "Flight Helmet" by Gary Hsu, from the Khronos glTF Sample Assets
+flight_helmet/flight_helmet.ekmodel: "Flight Helmet" by Gary Hsu, from the Khronos glTF Sample Assets
 (https://github.com/KhronosGroup/glTF-Sample-Assets/tree/main/Models/FlightHelmet), CC0 1.0 (public domain).
-Its 2048-pixel textures were made 1024 pixels wide (JPEG, the lenses' as they were) and the glTF cooked with
-out/tools/ek_cook model FlightHelmet.gltf flight_helmet.ekmodel.
+Its 2048-pixel textures were made 1024 pixels wide (JPEG, the lenses' as they were); the builder cooks
+samples/28_model/assets/flight_helmet/flight_helmet.gltf into it.

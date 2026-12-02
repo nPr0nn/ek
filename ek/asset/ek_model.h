@@ -4,7 +4,7 @@
 #include "base/ek_base.h"
 #include "base/ek_math.h"
 
-// Cooked models (.ekmodel): what tools/cook/ek_cook.c makes from glTF and the
+// Cooked models (.ekmodel): what ek/cook/ek_cook.c makes from glTF and the
 // runtime loads without parsing JSON. Pure: no GPU, no files; builds with the
 // base layer. Little-endian, every section 16-byte aligned, offsets from the
 // start of the file:

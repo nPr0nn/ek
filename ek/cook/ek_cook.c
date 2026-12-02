@@ -1,5 +1,7 @@
 // The asset cook, for now its model part: glTF 2.0 (.gltf with its buffers
-// and images, or .glb) to ek's cooked model (ek/asset/ek_model.h).
+// and images, or .glb) to ek's cooked model (ek/asset/ek_model.h). The
+// builder compiles it for the machine it runs on and cooks a game's assets/
+// with it (ek_build_engine.c); by hand:
 //
 //   out/tools/ek_cook model in.gltf|in.glb out.ekmodel
 //
@@ -10,7 +12,8 @@
 // morph targets, animations, cameras, lights, KHR_texture_transform and
 // second uv sets are left out (and named once).
 //
-// A tool (cgltf links only here), built on the engine's base layer.
+// A program of its own, built on the engine's base layer: cgltf links only
+// here, never into games (ek_engine.c leaves ek/cook out).
 #define EK_BASE_ONLY
 #include "ek_engine.c"
 

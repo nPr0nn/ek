@@ -1231,8 +1231,9 @@ void ek_draw_billboard(ek_t *e, ek_texture_t texture, ek_vec3_t position, f32 si
 void ek_draw_billboard_pro(ek_t *e, ek_texture_t texture, ek_rect_t src, ek_vec3_t position, ek_vec3_t up, ek_vec2_t size,
                            ek_vec2_t origin, f32 rotation, ek_color_t tint);
 
-// Models: glTF scenes cooked for ek (out/tools/ek_cook model in.gltf
-// out.ekmodel: meshes, glTF's materials with every map, the images, the
+// Models: glTF scenes cooked for ek (a game's assets/ folder is cooked into
+// its data at build time; by hand: out/tools/ek_cook model in.gltf
+// out.ekmodel): meshes, glTF's materials with every map, the images, the
 // node tree), loaded from packaged data with mipmapped textures and drawn in
 // one call (each primitive an instanced mesh draw, so many copies of a model
 // batch). Load and unload on lane 0 outside ek_draw_begin/end; draw inside a

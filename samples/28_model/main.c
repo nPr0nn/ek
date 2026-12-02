@@ -1,5 +1,6 @@
-// Sample 28: a 3D model. A glTF scene cooked for ek (out/tools/ek_cook model
-// in.gltf out.ekmodel) is loaded from packaged data and drawn in one call:
+// Sample 28: a 3D model. A glTF scene (assets/flight_helmet/, cooked into
+// data/28_model/flight_helmet/flight_helmet.ekmodel by the builder) is loaded
+// from packaged data and drawn in one call:
 // every mesh with its glTF material (base colour, normal, occlusion,
 // roughness and metal maps; the lenses see-through), lit by a sun that casts
 // shadows and by a sky (image-based lighting), on a turntable.
@@ -48,7 +49,7 @@ void *ek_game_init(ek_t *e) {
   s->turning = true;
   s->shadows = true;
   s->show_sky = true;
-  s->model = ek_model_load(e, "data/28_model/flight_helmet.ekmodel");
+  s->model = ek_model_load(e, "data/28_model/flight_helmet/flight_helmet.ekmodel");
   s->bounds = s->model.v ? ek_model_bounds(e, s->model) : (ek_aabb_t){ { -0.5f, 0, -0.5f }, { 0.5f, 1, 0.5f } };
   viewer_frame(s);
   s->sky = ek_environment_sky(e, &(ek_sky_t){ .sun_direction = viewer_sun });

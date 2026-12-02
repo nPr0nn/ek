@@ -50,7 +50,10 @@ int main(int argc, char **argv) {
 
 The engine compiles once per target and mode; after that a change to the game takes as long as compiling the game.
 `.sources` adds `.c` files compiled on their own, `.flags` and `.libs` add compile and link flags, `.data` names
-another data folder. `.windows` is what a Windows `.exe` says about itself:
+another data folder. `assets/` (or `.assets`) holds sources the build cooks into the data: glTF models (`.gltf` with
+its buffers and images beside it, or `.glb`) become `.ekmodel` at the same place (`game/assets/ship/ship.gltf` →
+`data/mygame/ship/ship.ekmodel`), with the cooker (`ek/cook/ek_cook.c`) built for this machine whatever the
+target. `.windows` is what a Windows `.exe` says about itself:
 
 ```c
 ek_build_game(b, &(ek_build_game_t){

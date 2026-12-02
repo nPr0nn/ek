@@ -42,6 +42,8 @@ typedef struct {
   const c8 *source; // dir/main.c; it may include the game's other .c files
   const c8 *sources[EK_BUILD_MAX]; // more .c files, compiled on their own
   const c8 *data;   // dir/data; copied to <out>/data/<name>/
+  const c8 *assets; // dir/assets; cooked into <out>/data/<name>/ (glTF: .gltf with its files, .glb -> .ekmodel,
+                    // at the same place inside), not copied
   const c8 *flags;  // compiling the game: "-Igame/include"
   const c8 *libs;   // linking it
   const c8 *group;  // see ek_build_program_t
