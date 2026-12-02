@@ -11,12 +11,29 @@
 //     return ek_build_finish(b);
 //   }
 //
-//   ./build run          ./build run -web          ./build -windows -release
+//   ./build run          ./build run -web          ./build -windows -release          ./build -windows -arm64
 //
 // The engine compiles once per target and mode into one object, which every
 // game links. A game that includes ek_engine.c itself is built alone.
 
 #include "ek_build.h"
+
+// Windows executables: what Explorer and Task Manager show, and how they start. Every field may stay zero.
+typedef enum {
+  EK_BUILD_CONSOLE_DEFAULT, // a console window in every mode but -release
+  EK_BUILD_CONSOLE_ALWAYS,  // a console program (its logs show where it starts)
+  EK_BUILD_CONSOLE_NEVER,   // a window program in every mode (logs still reach a console it was started from)
+} ek_build_console_t;
+
+typedef struct {
+  const c8 *icon;        // a .ico, or a .png (square, 256x256 is best): the program's icon and its window's
+  const c8 *version;     // "1.2.3" (up to four numbers): the file and product version; default "0.1.0"
+  const c8 *company;     // default "ek"
+  const c8 *product;     // default the game's name
+  const c8 *description; // what Task Manager lists; default the game's name
+  const c8 *copyright;
+  ek_build_console_t console;
+} ek_build_windows_t;
 
 // A game, sample or test. At least dir or source; the rest has defaults.
 typedef struct {
@@ -31,6 +48,7 @@ typedef struct {
   const c8 *help;
   bool test;
   ek_build_run_fn *run; // instead of the builder's
+  ek_build_windows_t windows;
 } ek_build_game_t;
 
 ek_build_program_t *ek_build_game(ek_build_t *b, const ek_build_game_t *game);

@@ -68,7 +68,7 @@ clang build.c -o build      # once: it rebuilds itself when build.c changes
 ./build run -verification   # with AddressSanitizer and UBSan: finds hidden bugs
 ./build run -web            # builds for the web, serves it, opens the browser
 ./build -release            # optimised
-./build -windows            # a Windows .exe, from Linux
+./build -windows            # a Windows .exe (from Linux or Windows); -arm64 for Windows on ARM
 ```
 
 The engine compiles once and your game links it, so after the first build a change takes as long as compiling your
@@ -92,7 +92,10 @@ You need:
 - **Linux:** nothing else to build (the headers ek needs are in `ek/vendors` or declared where they are used); to
   run, a GPU driver with Vulkan 1.3. X11 or Wayland, Vulkan, PipeWire or ALSA are loaded when the program starts;
 - **for the web:** `wasm-ld` (part of LLVM's lld), and a browser with WebGPU;
-- **for Windows, from Linux:** `lld-link` and `llvm-rc` (LLVM), and Wine's development files.
+- **for Windows, from Linux:** `lld-link`, `llvm-rc` and, for ARM64, `llvm-dlltool` (LLVM), and Wine's development
+  files;
+- **on Windows:** LLVM (clang, lld, llvm-rc) and the Windows SDK (Visual Studio's Build Tools); `clang build.c -o
+  build.exe`, then the same commands.
 
 ## What is in it
 
@@ -115,7 +118,7 @@ You need:
 | Platform | Window | Graphics | State |
 | -------- | ------ | -------- | ----- |
 | Linux | Wayland, X11 | Vulkan 1.3 | the main platform; native Wayland on Wayland desktops (`EK_WINDOWING=x11` for XWayland) |
-| Windows 10+ | Win32 | Vulkan 1.3 | cross-built on Linux and tested under Wine; a native build is untested |
+| Windows 10+ | Win32 | Vulkan 1.3 | x64 and ARM64; cross-built on Linux and tested under Wine (x64); building on Windows is new and untested on a real PC |
 | Web | canvas | WebGPU | threads on web workers, with a single-threaded fallback |
 
 ek is young and its API still changes. There is no physics, skeletal animation, scene system or hot reload yet.

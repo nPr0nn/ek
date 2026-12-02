@@ -18,8 +18,13 @@ typedef struct {
   ek_build_strs_t compile_st; // the web's single-threaded build
   sp_str_t object, object_st; // the engine's; empty until a game needs it
   sp_str_t wine_lib;
+  sp_str_t import_dir; // ARM64 import libraries made from Wine's x64 ones (cross builds); empty: Wine's or the SDK's
   bool ready;
 } ek_build_engine_t;
+
+// The DLLs every Windows program links (all of Windows 10 and later).
+static const c8 *const ek_build_windows_libs[] = { "kernel32", "kernelbase", "user32", "gdi32", "shell32", "shcore",
+                                                    "dwmapi",   "imm32",      "setupapi", "ole32", "ucrtbase" };
 
 #define EK_BUILD_WARNINGS                                                                                    \
   "-std=c11 -Wall -Wextra -Wshadow -Wconversion -Wsign-conversion -Wdouble-promotion -Wvla "                 \
@@ -160,25 +165,31 @@ static bool ek_build_plan_linux(ek_build_t *b, ek_build_engine_t *e) {
   return true;
 }
 
-// Windows: Win32 and Vulkan, cross-compiled on Linux. The toolchain is clang (--target=x86_64-pc-windows-msvc) and
-// lld-link against Wine's Windows headers and import libraries: nothing to download. There is no C runtime startup
-// code (ek_win32_nocrt.c); the C library functions the compiler calls come from ucrtbase.dll, part of every
-// Windows 10/11. Without a CRT there are no stack probes (__chkstk), so every thread's stack is committed in full
-// (/stack). On Windows itself the SDK's headers and libraries are used (a developer prompt sets them up); untested.
-// Release builds are GUI programs, the others console programs.
+// Windows: Win32 and Vulkan, for x64 or ARM64 (-arm64), from Linux or from Windows. The toolchain is clang
+// (--target=<arch>-pc-windows-msvc) and lld-link. On Linux the headers and import libraries are Wine's (nothing to
+// download); Wine has no ARM64 ones, so those are made from its x64 libraries' export lists (the same names) with
+// llvm-dlltool. On Windows they are the Windows SDK's, as a developer prompt (or clang-cl's own lookup) sets them up.
+// There is no C runtime startup code (ek_win32_nocrt.c); the C library functions the compiler calls come from
+// ucrtbase.dll, part of every Windows 10/11. Without a CRT there are no stack probes (__chkstk), so every thread's
+// stack is committed in full (/stack). Release builds are window programs, the others console programs, unless the
+// game says otherwise (ek_build_windows_t.console).
+static bool ek_build_plan_windows_imports(ek_build_t *b, ek_build_engine_t *e);
+
 static bool ek_build_plan_windows(ek_build_t *b, ek_build_engine_t *e) {
   sp_str_t inc = sp_os_env_get(EK_S("WINE_INC"));
   e->wine_lib = sp_os_env_get(EK_S("WINE_LIB"));
   if (!inc.len) inc = EK_S("/usr/include/wine");
   if (!e->wine_lib.len) e->wine_lib = EK_S("/usr/lib/wine/x86_64-windows");
   bool cross = ek_build_host() != EK_BUILD_WINDOWS;
+  bool arm64 = b->arch == EK_BUILD_ARM64;
   if (cross && (!ek_build_has_dir(EK_F(b, "{}/windows", EK_STR(inc))) || !ek_build_has_file(EK_F(b, "{}/libkernel32.a", EK_STR(e->wine_lib))))) {
     EK_ERROR(b, "Windows builds need Wine's development files, and they aren't in {} and {}", EK_STR(inc), EK_STR(e->wine_lib));
     EK_SAY(b, "  install Wine (with its headers), or say where they are with WINE_INC and WINE_LIB");
     return false;
   }
   // Windows 10 APIs; UTF-16 ("W") functions by default; no min/max macros.
-  ek_build_push_words(b, &e->compile, EK_S("--target=x86_64-pc-windows-msvc -mno-stack-arg-probe -DEK_PLATFORM_WIN32 -DEK_WSI_WIN32 "
+  ek_build_push_words(b, &e->compile, arm64 ? EK_S("--target=aarch64-pc-windows-msvc") : EK_S("--target=x86_64-pc-windows-msvc"));
+  ek_build_push_words(b, &e->compile, EK_S("-mno-stack-arg-probe -DEK_PLATFORM_WIN32 -DEK_WSI_WIN32 "
     "-DEK_GPU_VULKAN -DEK_VIDEO_H264 -DEK_AUDIO_WASAPI -DEK_WIN32_NOCRT -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00 -DUNICODE -D_UNICODE "
     "-DNOMINMAX -DWIN32_LEAN_AND_MEAN"));
   ek_build_push_dirs(b, e, &e->compile);
@@ -195,6 +206,67 @@ static bool ek_build_plan_windows(ek_build_t *b, ek_build_engine_t *e) {
   const c8 *const modes[EK_BUILD_MODES] = { "-g -gcodeview -O0 -DEK_DEV", "-g -gcodeview -O1 -fno-omit-frame-pointer -DEK_DEV",
                                             "-O2 -g -gcodeview", "" };
   ek_build_push_words(b, &e->compile, sp_cstr_as_str(modes[b->mode]));
+  e->import_dir = (sp_str_t){0};
+  if (cross && arm64) return ek_build_plan_windows_imports(b, e);
+  return true;
+}
+
+// ARM64 import libraries for a cross build: each DLL's exports, as Wine's x64 import library lists them (a function
+// has a symbol and an __imp_ pointer, data only the pointer), into a .def that llvm-dlltool turns into a library.
+static bool ek_build_plan_windows_imports(ek_build_t *b, ek_build_engine_t *e) {
+  if (!ek_build_need(b, "llvm-nm", "it comes with LLVM") || !ek_build_need(b, "llvm-dlltool", "it comes with LLVM")) return false;
+  e->import_dir = EK_F(b, "{}/obj/imports", EK_STR(b->out));
+  sp_fs_create_dir(e->import_dir);
+  for (u32 k = 0; k < sizeof(ek_build_windows_libs) / sizeof(ek_build_windows_libs[0]); k++) {
+    const c8 *lib = ek_build_windows_libs[k];
+    sp_str_t x64 = EK_F(b, "{}/lib{}.a", EK_STR(e->wine_lib), EK_CSTR(lib));
+    sp_str_t symbols = sp_cstr_as_str(ek_build_capture(b, ek_build_text(b, "llvm-nm --defined-only {}", sp_fmt_str(x64))));
+    if (!symbols.len) {
+      EK_ERROR(b, "couldn't read the exports of {}", EK_STR(x64));
+      return false;
+    }
+    // The .def is shorter than the listing: one buffer holds it.
+    u64 cap = 64u + symbols.len * 2u, len = 0;
+    c8 *def = sp_alloc(b->mem, cap);
+    sp_str_t head = EK_F(b, "LIBRARY {}.dll\nEXPORTS\n", EK_CSTR(lib));
+    sp_mem_copy(def, head.data, head.len);
+    len = head.len;
+    sp_str_t listing = EK_F(b, "{}\n", EK_STR(symbols)), line = {0};
+    sp_str_split_it_t it = sp_str_split_it(symbols, '\n');
+    while (sp_str_split_it_next(&it, &line)) {
+      line = sp_str_trim(line);
+      if (line.len < 12 || line.data[8] != ' ' || line.data[10] != ' ') continue; // "00000000 T name"
+      c8 type = line.data[9];
+      sp_str_t name = sp_str_sub(line, 11, (s32)line.len - 11);
+      bool data = false;
+      if (type == 'I' && sp_str_starts_with(name, EK_S("__imp_"))) { // a pointer: data when no function has its name
+        name = sp_str_sub(name, 6, (s32)name.len - 6);
+        if (sp_str_starts_with(name, EK_S("__wine"))) continue;
+        if (sp_str_contains(listing, EK_F(b, " T {}\n", EK_STR(name)))) continue;
+        data = true;
+      } else if (type != 'T') {
+        continue;
+      }
+      if (len + name.len + 8u > cap) break;
+      def[len++] = ' ';
+      sp_mem_copy(def + len, name.data, name.len);
+      len += name.len;
+      if (data) {
+        sp_mem_copy(def + len, " DATA", 5);
+        len += 5;
+      }
+      def[len++] = '\n';
+    }
+    sp_str_t def_path = EK_F(b, "{}/{}.def", EK_STR(e->import_dir), EK_CSTR(lib));
+    ek_build_write_if_changed(b, def_path, (sp_str_t){ def, (u32)len });
+    ek_build_job_t job = { .verb = "import library", .out = EK_F(b, "{}/{}.lib", EK_STR(e->import_dir), EK_CSTR(lib)),
+                           .inputs = ek_build_list(b), .args = ek_build_words(b, "llvm-dlltool -m arm64 -d") };
+    sp_da_push(job.inputs, def_path);
+    sp_da_push(job.args, def_path);
+    sp_da_push(job.args, EK_S("-l"));
+    sp_da_push(job.args, job.out);
+    ek_build_add(b, job);
+  }
   return true;
 }
 
@@ -298,17 +370,84 @@ static void ek_build_link_linux(ek_build_t *b, const ek_build_program_t *p, cons
   ek_build_add(b, s);
 }
 
+// "1.2.3" into its first four numbers (missing ones are 0).
+static void ek_build_version_numbers(const c8 *version, u32 out[4]) {
+  for (u32 i = 0; i < 4; i++) out[i] = 0;
+  u32 n = 0;
+  for (const c8 *c = version; *c && n < 4; c++) {
+    if (*c >= '0' && *c <= '9') out[n] = out[n] * 10u + (u32)(*c - '0');
+    else if (*c == '.') n++;
+    else break;
+  }
+}
+
+// A string for the resource compiler: quoted, its own quotes left out.
+static sp_str_t ek_build_rc_string(ek_build_t *b, const c8 *name, const c8 *value) {
+  u32 len = 0;
+  while (value[len]) len++;
+  c8 *kept = sp_alloc(b->mem, len + 1u);
+  u32 n = 0;
+  for (u32 i = 0; i < len; i++) {
+    if (value[i] != '"' && value[i] != '\\') kept[n++] = value[i];
+  }
+  return EK_F(b, "-D{}=\"{}\"", EK_CSTR(name), EK_STR(((sp_str_t){ kept, n })));
+}
+
+// The game's icon as a .ico: a .ico as it is, a .png inside one (Windows Vista and later read PNG icons).
+static sp_str_t ek_build_windows_icon(ek_build_t *b, const ek_build_program_t *p, const c8 *icon) {
+  sp_str_t path = sp_cstr_as_str(icon);
+  if (!ek_build_has_file(path)) {
+    EK_ERROR(b, "{}: its icon {} isn't there", EK_CSTR(p->name), EK_STR(path));
+    return (sp_str_t){0};
+  }
+  if (!sp_str_ends_with(path, EK_S(".png"))) return path;
+  sp_str_t png = {0};
+  if (sp_fs_read(b->mem, path, &png) != SP_OK || png.len < 24 || (u8)png.data[0] != 0x89 || png.data[1] != 'P') {
+    EK_ERROR(b, "{}: its icon {} isn't a PNG", EK_CSTR(p->name), EK_STR(path));
+    return (sp_str_t){0};
+  }
+  const u8 *d = (const u8 *)png.data;
+  u32 width = (u32)d[16] << 24 | (u32)d[17] << 16 | (u32)d[18] << 8 | d[19];
+  u32 height = (u32)d[20] << 24 | (u32)d[21] << 16 | (u32)d[22] << 8 | d[23];
+  u8 head[22] = { 0, 0, 1, 0, 1, 0, // reserved, type 1 (icon), one image
+                  (u8)(width >= 256 ? 0 : width), (u8)(height >= 256 ? 0 : height), 0, 0, 1, 0, 32, 0 };
+  u32 size = png.len, offset = 22;
+  for (u32 i = 0; i < 4; i++) {
+    head[14 + i] = (u8)(size >> (8 * i));
+    head[18 + i] = (u8)(offset >> (8 * i));
+  }
+  c8 *ico = sp_alloc(b->mem, 22u + png.len);
+  sp_mem_copy(ico, head, 22);
+  sp_mem_copy(ico + 22, png.data, png.len);
+  sp_str_t out = EK_F(b, "{}/obj/{}.ico", EK_STR(b->out), EK_CSTR(p->name));
+  ek_build_write_if_changed(b, out, (sp_str_t){ .data = ico, .len = 22u + png.len });
+  return out;
+}
+
 static void ek_build_link_windows(ek_build_t *b, ek_build_engine_t *e, const ek_build_program_t *p, const ek_build_game_t *g, ek_build_strs_t inputs) {
-  const c8 *const libs[] = { "kernel32", "kernelbase", "user32", "gdi32", "shell32", "shcore",
-                             "dwmapi",   "imm32",      "setupapi", "ole32", "ucrtbase" };
-  // The version resource.
+  const ek_build_windows_t *w = &g->windows;
+  // The version resource (and the icon).
   sp_str_t rc_file = EK_F(b, "{}/platform/win32/ek_win32.rc", EK_STR(e->dir)), manifest = EK_F(b, "{}/platform/win32/ek_win32.manifest", EK_STR(e->dir));
+  const c8 *version = w->version ? w->version : "0.1.0";
+  u32 v[4];
+  ek_build_version_numbers(version, v);
   ek_build_job_t rc = { .out = EK_F(b, "{}/obj/{}.res", EK_STR(b->out), EK_CSTR(p->name)), .inputs = ek_build_list(b),
-                        .args = ek_build_words(b, "llvm-rc /nologo -DEK_RC_MAJOR=0 -DEK_RC_MINOR=1 -DEK_RC_PATCH=0 "
-                                                  "-DEK_RC_VERSION=\"0.1.0\" -DEK_RC_COMPANY=\"ek\"") };
-  sp_da_push(rc.args, EK_S("-DEK_RC_PRODUCT=\"ek engine\""));
-  sp_da_push(rc.args, EK_S("-DEK_RC_COPYRIGHT=\"ek contributors\""));
+                        .args = ek_build_words(b, ek_build_text(b, "llvm-rc /nologo -DEK_RC_MAJOR={} -DEK_RC_MINOR={} -DEK_RC_PATCH={} -DEK_RC_BUILD={}",
+                                                                sp_fmt_uint(v[0]), sp_fmt_uint(v[1]), sp_fmt_uint(v[2]), sp_fmt_uint(v[3]))) };
+  sp_da_push(rc.args, ek_build_rc_string(b, "EK_RC_VERSION", version));
+  sp_da_push(rc.args, ek_build_rc_string(b, "EK_RC_COMPANY", w->company ? w->company : "ek"));
+  sp_da_push(rc.args, ek_build_rc_string(b, "EK_RC_PRODUCT", w->product ? w->product : p->name));
+  sp_da_push(rc.args, ek_build_rc_string(b, "EK_RC_DESCRIPTION", w->description ? w->description : p->name));
+  sp_da_push(rc.args, ek_build_rc_string(b, "EK_RC_COPYRIGHT", w->copyright ? w->copyright : ""));
   sp_da_push(rc.args, EK_F(b, "-DEK_RC_NAME={}", EK_CSTR(p->name)));
+  if (w->icon) {
+    sp_str_t icon = ek_build_windows_icon(b, p, w->icon);
+    if (icon.len) {
+      sp_str_t full = sp_str_starts_with(icon, EK_S("/")) || (icon.len > 1 && icon.data[1] == ':') ? icon : EK_F(b, "{}/{}", EK_STR(b->root), EK_STR(icon));
+      sp_da_push(rc.args, ek_build_rc_string(b, "EK_RC_ICON", ek_build_cstr(b, full)));
+      sp_da_push(rc.inputs, icon);
+    }
+  }
   sp_da_push(rc.args, EK_S("/fo"));
   sp_da_push(rc.args, rc.out);
   sp_da_push(rc.args, rc_file);
@@ -316,21 +455,31 @@ static void ek_build_link_windows(ek_build_t *b, ek_build_engine_t *e, const ek_
   ek_build_add(b, rc);
   sp_da_push(inputs, rc.out);
 
+  bool arm64 = b->arch == EK_BUILD_ARM64;
   ek_build_job_t s = { .verb = "link", .out = ek_build_program_path(b, p), .inputs = inputs,
-    .args = ek_build_words(b, "lld-link /nologo /machine:x64 /entry:ek_win32_entry /nodefaultlib /stack:0x200000,0x200000 /dynamicbase "
+    .args = ek_build_words(b, "lld-link /nologo /entry:ek_win32_entry /nodefaultlib /stack:0x200000,0x200000 /dynamicbase "
                               "/highentropyva /nxcompat /release /brepro /opt:ref /pdbaltpath:%_PDB% /manifest:embed /debug:full") };
+  sp_da_push(s.args, arm64 ? EK_S("/machine:arm64") : EK_S("/machine:x64"));
   sp_da_push(s.args, EK_F(b, "/manifestinput:{}", EK_STR(manifest)));
   if (b->mode == EK_BUILD_RELEASE) sp_da_push(s.args, EK_S("/opt:icf"));
-  sp_da_push(s.args, b->mode == EK_BUILD_RELEASE && !p->test ? EK_S("/subsystem:windows,10.0") : EK_S("/subsystem:console,10.0"));
+  bool console = w->console == EK_BUILD_CONSOLE_ALWAYS ||
+                 (w->console == EK_BUILD_CONSOLE_DEFAULT && (b->mode != EK_BUILD_RELEASE || p->test));
+  sp_da_push(s.args, console ? EK_S("/subsystem:console,10.0") : EK_S("/subsystem:windows,10.0"));
   sp_da_push(s.args, EK_F(b, "/out:{}", EK_STR(s.out)));
   sp_da_push(s.args, EK_F(b, "/pdb:{}/{}.pdb", EK_STR(b->out), EK_CSTR(p->name)));
   ek_build_push_all(&s.args, inputs);
   bool cross = ek_build_host() != EK_BUILD_WINDOWS;
-  for (u32 k = 0; k < sizeof(libs) / sizeof(libs[0]); k++) {
-    if (cross) sp_da_push(s.args, EK_F(b, "{}/lib{}.a", EK_STR(e->wine_lib), EK_CSTR(libs[k])));
-    else if (sp_cstr_equal(libs[k], "ucrtbase")) sp_da_push(s.args, EK_S("ucrt.lib"));
-    else if (sp_cstr_equal(libs[k], "kernelbase")) sp_da_push(s.args, EK_S("synchronization.lib"));
-    else sp_da_push(s.args, EK_F(b, "{}.lib", EK_CSTR(libs[k])));
+  for (u32 k = 0; k < sizeof(ek_build_windows_libs) / sizeof(ek_build_windows_libs[0]); k++) {
+    const c8 *lib = ek_build_windows_libs[k];
+    if (e->import_dir.len) {
+      sp_str_t path = EK_F(b, "{}/{}.lib", EK_STR(e->import_dir), EK_CSTR(lib));
+      sp_da_push(s.args, path);
+      sp_da_push(s.inputs, path);
+    }
+    else if (cross) sp_da_push(s.args, EK_F(b, "{}/lib{}.a", EK_STR(e->wine_lib), EK_CSTR(lib)));
+    else if (sp_cstr_equal(lib, "ucrtbase")) sp_da_push(s.args, EK_S("ucrt.lib"));
+    else if (sp_cstr_equal(lib, "kernelbase")) sp_da_push(s.args, EK_S("synchronization.lib"));
+    else sp_da_push(s.args, EK_F(b, "{}.lib", EK_CSTR(lib)));
   }
   ek_build_push_all(&s.args, ek_build_words(b, g->libs));
   sp_da_push(s.inputs, manifest);
@@ -424,7 +573,7 @@ s32 ek_build_serve(ek_build_t *b, const c8 *path) {
 static s32 ek_build_cmd_serve(ek_build_t *b, ek_build_strs_t args) {
   (void)args;
   b->target = EK_BUILD_WEB;
-  b->out = ek_build_out_dir(b, b->target, b->mode);
+  b->out = ek_build_out_dir(b, b->target, b->arch, b->mode);
   return ek_build_serve(b, SP_NULLPTR);
 }
 
@@ -458,6 +607,11 @@ static s32 ek_build_run_game(ek_build_t *b, const ek_build_program_t *p, ek_buil
     sp_str_t query = EK_F(b, "?sample={}", EK_CSTR(p->name));
     sp_da_for(args, i) query = EK_F(b, "{}&{}", EK_STR(query), EK_STR(args[i]));
     return ek_build_serve(b, ek_build_cstr(b, query));
+  }
+  if (b->target == EK_BUILD_WINDOWS && b->arch != ek_build_host_arch()) {
+    EK_ERROR(b, "{} is built for {} Windows, and this machine can't run it: copy {} to such a PC", EK_CSTR(p->name),
+             EK_CSTR(b->arch == EK_BUILD_ARM64 ? "ARM64" : "x64"), EK_STR(b->out));
+    return 1;
   }
   ek_build_strs_t command = ek_build_list(b);
   sp_da_push(command, EK_F(b, "{}/{}", EK_STR(b->root), EK_STR(ek_build_program_path(b, p))));

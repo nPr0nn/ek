@@ -8160,7 +8160,7 @@ static void init_vft(int enableNEON)
 /*      Arithmetics                                                     */
 /************************************************************************/
 
-#ifndef __arm__
+#if !defined(__arm__) && !(defined(_MSC_VER) && defined(_M_ARM64)) // ek patch 0003: ARM64 MSVC compilers have __clz
 /**
 *   Count of leading zeroes
 */

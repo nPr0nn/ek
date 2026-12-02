@@ -4,6 +4,15 @@
 
 ek_build_target_t ek_build_target(const ek_build_t *b) { return b->target; }
 ek_build_mode_t ek_build_mode(const ek_build_t *b) { return b->mode; }
+ek_build_arch_t ek_build_arch(const ek_build_t *b) { return b->arch; }
+
+ek_build_arch_t ek_build_host_arch(void) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+  return EK_BUILD_ARM64;
+#else
+  return EK_BUILD_X64;
+#endif
+}
 
 ek_build_target_t ek_build_host(void) {
 #if defined(SP_WIN32)
@@ -13,9 +22,11 @@ ek_build_target_t ek_build_host(void) {
 #endif
 }
 
-static sp_str_t ek_build_out_dir(ek_build_t *b, ek_build_target_t target, ek_build_mode_t mode) {
-  return mode == EK_BUILD_DEFAULT ? EK_F(b, "out/{}", EK_CSTR(ek_build_target_names[target]))
-                                  : EK_F(b, "out/{}-{}", EK_CSTR(ek_build_target_names[target]), EK_CSTR(ek_build_mode_names[mode]));
+// out/<target>[-arm64][-<mode>]: Windows on ARM gets its own folders.
+static sp_str_t ek_build_out_dir(ek_build_t *b, ek_build_target_t target, ek_build_arch_t arch, ek_build_mode_t mode) {
+  sp_str_t dir = EK_F(b, "out/{}", EK_CSTR(ek_build_target_names[target]));
+  if (target == EK_BUILD_WINDOWS && arch == EK_BUILD_ARM64) dir = EK_F(b, "{}-arm64", EK_STR(dir));
+  return mode == EK_BUILD_DEFAULT ? dir : EK_F(b, "{}-{}", EK_STR(dir), EK_CSTR(ek_build_mode_names[mode]));
 }
 
 // --- rebuilding itself ---
@@ -99,6 +110,8 @@ static bool ek_build_option(ek_build_t *b, int argc, char **argv, int *i) {
   else if (sp_cstr_equal(a, "-linux")) b->target = EK_BUILD_LINUX;
   else if (sp_cstr_equal(a, "-windows")) b->target = EK_BUILD_WINDOWS;
   else if (sp_cstr_equal(a, "-web")) b->target = EK_BUILD_WEB;
+  else if (sp_cstr_equal(a, "-x64")) b->arch = EK_BUILD_X64;
+  else if (sp_cstr_equal(a, "-arm64")) b->arch = EK_BUILD_ARM64;
   else if (sp_cstr_equal(a, "-ci")) b->ci = true;
   else if (sp_cstr_equal(a, "-v")) b->verbose = true;
   else if (sp_cstr_equal(a, "-force")) b->force = true;
@@ -141,7 +154,7 @@ static bool ek_build_find_root(ek_build_t *b, sp_str_t source, sp_str_t *root) {
 ek_build_t *ek_build_start_from(const c8 *file, int argc, char **argv) {
   sp_mem_t mem = sp_mem_arena_as_allocator(sp_mem_arena_new(sp_mem_os_new()));
   ek_build_t *b = sp_alloc_type(mem, ek_build_t);
-  *b = (ek_build_t){ .mem = mem, .argc = argc, .argv = argv, .target = ek_build_host() };
+  *b = (ek_build_t){ .mem = mem, .argc = argc, .argv = argv, .target = ek_build_host(), .arch = ek_build_host_arch() };
   u32 cores = ek_build_cores();
   b->jobs = cores / 4 < 2 ? 2 : cores / 4 > 8 ? 8 : cores / 4;
   b->ci = sp_os_env_get(EK_S("CI")).len > 0;
@@ -180,8 +193,13 @@ ek_build_t *ek_build_start_from(const c8 *file, int argc, char **argv) {
     EK_ERROR(b, "-tsan (ThreadSanitizer) is for Linux builds only");
     sp_sys_exit(2);
   }
+  if (b->arch != ek_build_host_arch() && b->target != EK_BUILD_WINDOWS) {
+    EK_ERROR(b, "{} is for Windows builds (-windows {}); Linux and web builds are for this machine's processor",
+             EK_CSTR(b->arch == EK_BUILD_ARM64 ? "-arm64" : "-x64"), EK_CSTR(b->arch == EK_BUILD_ARM64 ? "-arm64" : "-x64"));
+    sp_sys_exit(2);
+  }
   if (b->verbose) b->live = false; // commands and reasons are the progress
-  b->out = ek_build_out_dir(b, b->target, b->mode);
+  b->out = ek_build_out_dir(b, b->target, b->arch, b->mode);
   return b;
 }
 
@@ -240,6 +258,7 @@ static s32 ek_build_cmd_help(ek_build_t *b) {
   ek_build_help_row("-linux", "");
   ek_build_help_row("-windows", "");
   ek_build_help_row("-web", "");
+  ek_build_help_row("-arm64", "with -windows: Windows on ARM (Snapdragon laptops); -x64 the usual PCs");
   sp_log("\nOptions");
   ek_build_help_row("-j N", ek_build_text(b, "steps at once ({}: a quarter of the cores)", sp_fmt_uint(b->jobs)));
   ek_build_help_row("-v", "show the commands, and why each step runs");
@@ -398,9 +417,12 @@ static s32 ek_build_cmd_clean(ek_build_t *b, ek_build_strs_t words) {
   u32 found = 0;
   s32 code = 0;
   for (u32 t = 0; t < EK_BUILD_TARGETS; t++) {
-    for (u32 m = 0; m < EK_BUILD_MODES; m++) {
-      if (!all && (t != (u32)b->target || m != (u32)b->mode)) continue;
-      sp_str_t dir = ek_build_out_dir(b, (ek_build_target_t)t, (ek_build_mode_t)m);
+    for (u32 m = 0; m < EK_BUILD_MODES * EK_BUILD_ARCHES; m++) {
+      ek_build_arch_t arch = (ek_build_arch_t)(m / EK_BUILD_MODES);
+      ek_build_mode_t mode = (ek_build_mode_t)(m % EK_BUILD_MODES);
+      if (!all && (t != (u32)b->target || mode != b->mode || arch != b->arch)) continue;
+      if (arch != EK_BUILD_X64 && t != EK_BUILD_WINDOWS) continue;
+      sp_str_t dir = ek_build_out_dir(b, (ek_build_target_t)t, arch, mode);
       if (!ek_build_has_dir(dir)) continue;
       found++;
       if (sp_fs_remove_dir(dir) == SP_OK) {

@@ -648,11 +648,14 @@ bool ek_platform_window_open(ek_platform_t *p, const ek_window_desc_t *desc) {
   w->cursor = EK_CURSOR_ARROW;
   p->window = (ek_window_state_t){ .scale = 1.0f };
 
+  // The program's own icon (resource 1, from the game's build: ek_build_windows_t.icon), else Windows' default.
+  HICON icon = LoadIconW(w->instance, MAKEINTRESOURCEW(1));
+  if (!icon) icon = LoadIconW(NULL, MAKEINTRESOURCEW(EK_WIN32_IDI_APPLICATION));
   WNDCLASSEXW wc = {
     .cbSize = sizeof(wc),
     .lpfnWndProc = ek_win32_proc,
     .hInstance = w->instance,
-    .hIcon = LoadIconW(NULL, MAKEINTRESOURCEW(EK_WIN32_IDI_APPLICATION)),
+    .hIcon = icon,
     .hCursor = NULL, // WM_SETCURSOR picks it
     .lpszClassName = EK_WIN32_CLASS,
   };

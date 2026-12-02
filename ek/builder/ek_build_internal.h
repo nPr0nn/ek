@@ -66,6 +66,7 @@ struct ek_build {
   int argc;
   char **argv;
   ek_build_target_t target;
+  ek_build_arch_t arch;
   ek_build_mode_t mode;
   u32 jobs, port;
   bool ci, verbose, no_open, force;

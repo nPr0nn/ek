@@ -709,6 +709,7 @@ u32 ek_platform_io_submit(ek_platform_t *p, ek_io_op_t op, sp_str_t name, sp_mem
 // ---------------------------------------------------------------------------
 // Process setup, shared by the engine's entry and the tests'.
 
+#if !defined(EK_BASE_ONLY) || defined(EK_WIN32_NOCRT) // programs with our entry point (not tools with a C runtime)
 // Release builds are GUI programs (no console window of their own). Started
 // from a console, they log to it; with stderr redirected, to the file.
 static void ek_win32_attach_console(void) {
@@ -728,10 +729,12 @@ static void ek_win32_process_init(void) {
   SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX);
   ek_win32_attach_console();
 }
+#endif
 
 #if defined(EK_BASE_ONLY)
 
-// Tests bring their own main.
+#if defined(EK_WIN32_NOCRT)
+// Tests bring their own main. (Tools built with a C runtime have its startup and their own main(argc, argv).)
 int main(void);
 
 void ek_win32_entry(void);
@@ -739,6 +742,7 @@ void ek_win32_entry(void) {
   ek_win32_process_init();
   ExitProcess((UINT)main());
 }
+#endif
 
 #else
 

@@ -44,12 +44,23 @@ int main(int argc, char **argv) {
 ./build run -verification   # -O1, AddressSanitizer, UBSan: finds hidden bugs
 ./build run -web            # builds for the web, serves it, opens the browser
 ./build run -windows        # Wine, on Linux
+./build -windows -arm64     # Windows on ARM: out/windows-arm64/
 ./build -release            # out/linux-release/
 ```
 
 The engine compiles once per target and mode; after that a change to the game takes as long as compiling the game.
 `.sources` adds `.c` files compiled on their own, `.flags` and `.libs` add compile and link flags, `.data` names
-another data folder. The engine can also live elsewhere: include it by its path (`"../ek-engine/ek/builder/..."`).
+another data folder. `.windows` is what a Windows `.exe` says about itself:
+
+```c
+ek_build_game(b, &(ek_build_game_t){
+  .name = "mygame", .dir = "game",
+  .windows = { .icon = "game/icon.png",  // or a .ico; the .exe's icon and its window's
+               .version = "1.2.0", .company = "Me", .product = "My Game", .description = "My Game",
+               .copyright = "(c) 2026 Me",
+               .console = EK_BUILD_CONSOLE_NEVER },  // _DEFAULT: a console but in -release; _ALWAYS
+});
+``` The engine can also live elsewhere: include it by its path (`"../ek-engine/ek/builder/..."`).
 
 ## Any C project
 
@@ -137,7 +148,7 @@ Steps run on a quarter of the cores (`-j N`) at low priority, so the machine sta
 written for editors.
 
 Limits: clang only; a string of flags is split at spaces (no quoting: give paths with spaces through `.sources` or a
-step's `.args`); the native Windows build is untested.
+step's `.args`); building on Windows (with LLVM and the Windows SDK) runs under Wine but is untested on a real PC.
 
 ## The files
 

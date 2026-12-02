@@ -46,13 +46,19 @@ int main(int argc, char **argv) {
   ek_build_games_in(b, "games");
   ek_build_copy_dir(b, "tests/data", ek_build_out(b, "data/tests")); // Twemoji, test sounds: for samples that show them
 
-  const c8 *engine = "-DEK_PLATFORM_LINUX -DEK_WSI_X11 -DEK_WSI_WAYLAND -DEK_GPU_VULKAN"; // the base layer and pure services (EK_BASE_ONLY)
+  // The tools are for this machine: the base layer and pure services (EK_BASE_ONLY) with its platform's defines.
+  bool linux_host = ek_build_host() == EK_BUILD_LINUX;
+  const c8 *engine = linux_host ? "-DEK_PLATFORM_LINUX -DEK_WSI_X11 -DEK_WSI_WAYLAND -DEK_GPU_VULKAN"
+                                : "-DEK_PLATFORM_WIN32 -DEK_WSI_WIN32 -DEK_GPU_VULKAN -DUNICODE -D_UNICODE -DNOMINMAX";
+  const c8 *libs = linux_host ? "-ldl -lpthread -lm" : "";
   tool(b, "ek_serve", "serves a web build", "tools/serve/ek_serve.c", "", "");
-  tool(b, "ek_cook", "glTF to cooked models", "tools/cook/ek_cook.c", ek_build_text(b, "{} -isystem tools/cook/vendors", sp_fmt_cstr(engine)), "-ldl -lpthread -lm");
-  tool(b, "ek_audioconv", "WAV, QOA and Ogg to QOA or WAV", "tools/audio/ek_audioconv.c", engine, "-ldl -lpthread -lm");
-  tool(b, "ui_bench", "times the UI's build and layout", "tools/testing/ui_bench.c", engine, "-ldl -lpthread -lm");
-  tool(b, "xdrive", "drives X11 windows (tests)", "tools/testing/xdrive.c", "", "-lX11 -lXtst");
-  tool(b, "padsim", "a virtual gamepad (tests)", "tools/testing/padsim.c", "", "");
+  tool(b, "ek_cook", "glTF to cooked models", "tools/cook/ek_cook.c", ek_build_text(b, "{} -isystem tools/cook/vendors", sp_fmt_cstr(engine)), libs);
+  tool(b, "ek_audioconv", "WAV, QOA and Ogg to QOA or WAV", "tools/audio/ek_audioconv.c", engine, libs);
+  tool(b, "ui_bench", "times the UI's build and layout", "tools/testing/ui_bench.c", engine, libs);
+  if (linux_host) { // they drive Linux: X11 windows, and a uinput gamepad
+    tool(b, "xdrive", "drives X11 windows (tests)", "tools/testing/xdrive.c", "", "-lX11 -lXtst");
+    tool(b, "padsim", "a virtual gamepad (tests)", "tools/testing/padsim.c", "", "");
+  }
 
   ek_build_command(b, "check", "everything: the build, the unit tests, the automation checks", check);
   return ek_build_finish(b);

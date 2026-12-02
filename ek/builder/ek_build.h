@@ -43,6 +43,8 @@
 #endif
 
 typedef enum { EK_BUILD_LINUX, EK_BUILD_WINDOWS, EK_BUILD_WEB, EK_BUILD_TARGETS } ek_build_target_t;
+// The processor, for Windows builds (others build for the machine's own): -x64, -arm64 (Windows on ARM).
+typedef enum { EK_BUILD_X64, EK_BUILD_ARM64, EK_BUILD_ARCHES } ek_build_arch_t;
 
 typedef enum {
   EK_BUILD_DEFAULT,      // -O0: quick to compile
@@ -117,6 +119,8 @@ void        ek_build_each_dir(ek_build_t *b, const c8 *dir, void (*declare)(ek_b
 
 ek_build_target_t ek_build_target(const ek_build_t *b);
 ek_build_target_t ek_build_host(void);
+ek_build_arch_t   ek_build_arch(const ek_build_t *b);
+ek_build_arch_t   ek_build_host_arch(void);
 ek_build_mode_t   ek_build_mode(const ek_build_t *b);
 const c8         *ek_build_out(ek_build_t *b, const c8 *path); // "out/linux/<path>"
 const c8         *ek_build_text(ek_build_t *b, const c8 *fmt, ...); // formatted with sp_fmt; lives as long as the build

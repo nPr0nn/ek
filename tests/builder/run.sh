@@ -87,6 +87,12 @@ run; check "nothing left to do" "[[ \$(steps) =~ ^0\ of ]]"
 run -web; check "builds for the web" "[[ -s out/web/mygame.wasm && -s out/web/mygame-st.wasm && \$(cat out/web/samples.txt) == mygame ]]"
 if [[ -d /usr/include/wine/windows ]]; then
   run -windows; check "builds for Windows" "[[ -s out/windows/mygame.exe ]]"
+  if command -v llvm-readobj > /dev/null; then
+    llvm-readobj --coff-resources --file-headers out/windows/mygame.exe > "$TMP/res" 2>&1
+    check "the game's Windows options: icon, version, GUI program" "grep -q 'Type: ICON' $TMP/res && grep -q 'Type: GROUP_ICON' $TMP/res && grep -q 'IMAGE_SUBSYSTEM_WINDOWS_GUI' $TMP/res && strings -el out/windows/mygame.exe | grep -q 'My Game' && strings -el out/windows/mygame.exe | grep -q '1.2.3'"
+    run -windows -arm64; check "builds for Windows on ARM" "llvm-readobj --file-headers out/windows-arm64/mygame.exe | grep -q 'ARM64'"
+    run run -windows -arm64; check "and says it can't run here" "grep -q \"this machine can't run it\" $TMP/log"
+  fi
 fi
 
 if (( failed )); then echo "$failed checks failed"; else echo "all builder checks passed"; fi

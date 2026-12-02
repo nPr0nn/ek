@@ -42,6 +42,7 @@ was before that patch. Re-apply them in order after updating a library; offer th
 | sp.h | [0003-wasm-tls](patches/sp/0003-wasm-tls.patch) | On wasm, `sp_tls_block` (sp's whole TLS there) is `SP_THREAD_LOCAL`, and `sp_tls_once` is an atomic 0/1/2 state machine instead of a plain flag. Both were shared across threads. | to offer |
 | minih264e.h | [0001-null-neighbour-offset](patches/minih264/0001-null-neighbour-offset.patch) | Guard `left + 16` / `top + 16` when a macroblock neighbour is missing (`NULL`): offsetting `NULL` is UB and stops dev builds under UBSan. | to offer |
 | minih264e.h | [0002-null-chroma-dc-offset](patches/minih264/0002-null-chroma-dc-offset.patch) | Guard `left + 4` / `top + 4` and `left += 8` / `top += 8` in chroma DC prediction (SSE2, NEON, plain C) when `left`/`top` is `NULL` (UBSan pointer-overflow). | to offer |
+| minih264e.h | [0003-arm64-msvc-clz](patches/minih264/0003-arm64-msvc-clz.patch) | Skip its own `__clz` on ARM64 Windows, where the compiler declares one (Windows on ARM builds failed with a redefinition). | to offer |
 | pl_mpeg.h | [0001-seek-byterate-div0](patches/pl_mpeg/0001-seek-byterate-div0.patch) | Guard `duration` and `packet->pts - cur_time` against zero/near-zero division and clamp `offset` in `plm_demux_seek`: dividing by `0.0` produced `±inf` cast to `long` (UBSan). | to offer |
 
 Pristine hashes before patch 0001 (2026-11-20): `sp.h` ca2bba87201c…d301, `sp_http.h` 4485c1ee1eb9…960d,
