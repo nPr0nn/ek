@@ -73,6 +73,10 @@ struct ek {
   ek_gpu_texture_h pixel_font; // EK_FONT_PIXEL's glyphs: 16 x 6 cells, R8
   void *game;
   u64 frame_start_ns;
+  // From a frame's input to the screen (EK_PERF): when each present's frame read its input, by present (8 kept).
+  u64 present_input_ns[8], present_input_id[8];
+  u64 presented_seen, shown_seen;
+  u64 perf_latency_ns, perf_latency_n, perf_pace_ns;
   f32 frame_dt;
   u64 frame_index;
   u64 quit_after; // EK_QUIT_AFTER=n: quit after n frames (smoke tests); 0: never
@@ -209,6 +213,11 @@ static void ek_engine_perf(ek_t *e) {
          sp_fmt_float(ek_engine_perf_ms(r->copy_ns, n)), sp_fmt_float(ek_engine_perf_ms(r->record_ns, n)),
          sp_fmt_float(ek_engine_perf_ms(r->submit_ns, n)), sp_fmt_uint(r->quads / n), sp_fmt_uint(r->batches / n),
          sp_fmt_uint(ek_lane_count()));
+  if (e->perf_latency_n) {
+    ek_log_write(EK_LOG_INFO, "perf", "input to screen {} ms (waiting for the display before input {} ms)",
+                 sp_fmt_float(ek_engine_perf_ms(e->perf_latency_ns, e->perf_latency_n)), sp_fmt_float(ek_engine_perf_ms(e->perf_pace_ns, n)));
+  }
+  e->perf_latency_ns = e->perf_latency_n = e->perf_pace_ns = 0;
   if (r->meshes) {
     ek_log_write(EK_LOG_INFO, "perf", "3D: prepare {} ms | {} meshes, {} drawn | {} draw calls",
                  sp_fmt_float(ek_engine_perf_ms(r->prepare3d_ns, n)), sp_fmt_uint(r->meshes / n),
@@ -291,6 +300,18 @@ bool ek_engine_frame(ek_t *e) {
       ek_platform_wait_events(e->platform, (u64)((f64)wait * 1e9));
     }
     ek_lane_wake(ek_platform_frame_driven());
+    // Input as late as the display allows: the frame before the last one on screen first (ek_gpu_frame_pace).
+    if (e->gpu) {
+      u64 pace_start = ek_platform_time_ns();
+      u64 shown = ek_gpu_frame_pace(e->gpu);
+      u64 seen = ek_platform_time_ns();
+      e->perf_pace_ns += seen - pace_start;
+      if (shown > e->shown_seen && e->present_input_id[shown % 8u] == shown) { // an upper bound: known when we look
+        e->perf_latency_ns += seen - e->present_input_ns[shown % 8u];
+        e->perf_latency_n++;
+      }
+      e->shown_seen = EK_MAX(e->shown_seen, shown);
+    }
     u64 now = ek_platform_time_ns();
     f32 live_dt = EK_MIN((f32)((f64)(now - e->frame_start_ns) * 1e-9), EK_FRAME_DT_MAX);
     e->frame_start_ns = now;
@@ -391,6 +412,13 @@ bool ek_engine_frame(ek_t *e) {
   if (ek_lane_idx() == 0) {
     // frame_index already counts this frame
     if (ek_automation_end(&e->automation, e->platform, e->gpu, &e->input, e->frame_index - 1)) e->quit = true;
+    u64 presented = e->gpu ? ek_gpu_frame_presented(e->gpu) : 0;
+    if (presented && presented != e->presented_seen) {
+      e->present_input_ns[presented % 8u] = e->frame_start_ns; // when this frame read its input
+      e->present_input_id[presented % 8u] = presented;
+      if (presented < e->presented_seen) e->shown_seen = 0; // a new swapchain counts again
+      e->presented_seen = presented;
+    }
     if (e->perf) ek_engine_perf(e);
     e->stats = e->stats_next;
     e->stats.lanes = ek_lane_count();
@@ -500,6 +528,7 @@ bool ek_window_open_pro(ek_t *e, const ek_window_config_t *config) {
       .transparent = config->transparent && (ek_platform_window_caps(e->platform) & EK_WINDOW_CAP_TRANSPARENT),
       .headless = e->automation.headless,
       .present = present,
+      .no_pacing = sp_str_equal_cstr(ek_platform_env(e->platform, "EK_PRESENT_WAIT"), "0"),
 #if defined(EK_DEV)
       .validation = true,
 #endif

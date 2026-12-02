@@ -541,6 +541,17 @@ void ek_gpu_set_present(ek_gpu_t *gpu, ek_gpu_present_t present) {
   (void)present; // the browser presents at the display's rate
 }
 
+// The browser paces frames by the display itself and says nothing of when one is shown.
+u64 ek_gpu_frame_pace(ek_gpu_t *gpu) {
+  (void)gpu;
+  return 0;
+}
+
+u64 ek_gpu_frame_presented(ek_gpu_t *gpu) {
+  (void)gpu;
+  return 0;
+}
+
 // Reading back takes frames here (ek_gpu_texture_read): nothing can wait for it.
 bool ek_gpu_screenshot_waits(ek_gpu_t *gpu) {
   (void)gpu;

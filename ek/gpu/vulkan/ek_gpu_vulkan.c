@@ -120,6 +120,7 @@ struct ek_gpu {
   VkQueue queue;
   // Vulkan Video H.264 hardware encode (VK_KHR_video_encode_h264), probed at device init.
   bool video_encode_supported;
+  bool present_wait_exts; // the picked device has VK_KHR_present_id and VK_KHR_present_wait
   u32 video_encode_family;
   VkQueue video_encode_queue;
   bool video_transfer_dedicated;
@@ -229,6 +230,13 @@ struct ek_gpu {
   u64 staging_size;
 
   u64 frames_submitted;
+  // Pacing (VK_KHR_present_id + VK_KHR_present_wait): presents carry ids; ek_gpu_frame_pace waits for one to be on
+  // screen before the next frame reads its input.
+  bool present_wait;   // the device has both
+  bool no_pacing;      // EK_PRESENT_WAIT=0: only watch, to compare
+  u64 present_next;    // the next present's id (only grows)
+  u64 present_last;    // the last present that went through (0: none on this swapchain)
+  u64 present_shown;   // the newest id known to be on screen
   ek_vk_deferred_t deferred[EK_VK_DEFERRED];
   u32 deferred_count;
 };
@@ -585,7 +593,7 @@ static bool ek_vk_pick_device(ek_gpu_t *gpu, ek_arena_t *scratch, const ek_gpu_d
       else if (!f11.shaderDrawParameters) missing = "shaderDrawParameters"; // Slang's SV_VertexID needs it
     }
 
-    bool has_video_enc_exts = false;
+    bool has_video_enc_exts = false, has_present_wait = false;
     if (!missing) {
       u32 ext_count = 0;
       vkEnumerateDeviceExtensionProperties(pd, NULL, &ext_count, NULL);
@@ -595,6 +603,8 @@ static bool ek_vk_pick_device(ek_gpu_t *gpu, ek_arena_t *scratch, const ek_gpu_d
       if (!desc->headless && !ek_vk_has_extension(exts, ext_count, VK_KHR_SWAPCHAIN_EXTENSION_NAME)) {
         missing = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
       }
+      has_present_wait = !desc->headless && ek_vk_has_extension(exts, ext_count, VK_KHR_PRESENT_ID_EXTENSION_NAME) &&
+                         ek_vk_has_extension(exts, ext_count, VK_KHR_PRESENT_WAIT_EXTENSION_NAME);
       has_video_enc_exts = ek_vk_has_extension(exts, ext_count, VK_KHR_VIDEO_QUEUE_EXTENSION_NAME) &&
                            ek_vk_has_extension(exts, ext_count, VK_KHR_VIDEO_ENCODE_QUEUE_EXTENSION_NAME) &&
                            ek_vk_has_extension(exts, ext_count, VK_KHR_VIDEO_ENCODE_H264_EXTENSION_NAME);
@@ -676,6 +686,7 @@ static bool ek_vk_pick_device(ek_gpu_t *gpu, ek_arena_t *scratch, const ek_gpu_d
       gpu->physical = pd;
       gpu->queue_family = family;
       gpu->video_encode_supported = vid_family != UINT32_MAX;
+      gpu->present_wait_exts = has_present_wait;
       gpu->video_encode_family = vid_family;
       gpu->video_transfer_dedicated = xfer_family != UINT32_MAX;
       gpu->video_transfer_family = xfer_family;
@@ -748,9 +759,24 @@ static bool ek_vk_create_device(ek_gpu_t *gpu) {
     vkGetPhysicalDeviceProperties(gpu->physical, &props);
     gpu->max_anisotropy = props.limits.maxSamplerAnisotropy;
   }
-  const c8 *exts[4];
+  // Knowing when a frame is on screen, to pace frames by it (see ek_gpu_frame_pace).
+  VkPhysicalDevicePresentWaitFeaturesKHR present_wait = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR };
+  VkPhysicalDevicePresentIdFeaturesKHR present_id = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR, .pNext = &present_wait };
+  if (gpu->present_wait_exts) {
+    VkPhysicalDeviceFeatures2 query = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &present_id };
+    vkGetPhysicalDeviceFeatures2(gpu->physical, &query);
+    gpu->present_wait = present_id.presentId && present_wait.presentWait;
+    present_id.pNext = &present_wait; // the query may not keep the chain's links as they were
+    present_wait.pNext = NULL;
+    if (gpu->present_wait) f11.pNext = &present_id;
+  }
+  const c8 *exts[6];
   u32 ext_count = 0;
   if (!gpu->headless) exts[ext_count++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+  if (gpu->present_wait) {
+    exts[ext_count++] = VK_KHR_PRESENT_ID_EXTENSION_NAME;
+    exts[ext_count++] = VK_KHR_PRESENT_WAIT_EXTENSION_NAME;
+  }
   if (gpu->video_encode_supported) {
     exts[ext_count++] = VK_KHR_VIDEO_QUEUE_EXTENSION_NAME;
     exts[ext_count++] = VK_KHR_VIDEO_ENCODE_QUEUE_EXTENSION_NAME;
@@ -770,6 +796,11 @@ static bool ek_vk_create_device(ek_gpu_t *gpu) {
     return false;
   }
   volkLoadDevice(gpu->device); // one device: call drivers directly, skipping the loader
+  if (!gpu->headless) {
+    EK_LOG(EK_LOG_DEBUG, "gpu", "{}", sp_fmt_cstr(!gpu->present_wait ? "frames queue as the driver likes (no VK_KHR_present_wait)"
+                                                  : gpu->no_pacing  ? "present wait: watching only (EK_PRESENT_WAIT=0)"
+                                                                    : "present wait: one frame queued at most"));
+  }
   vkGetDeviceQueue(gpu->device, gpu->queue_family, 0, &gpu->queue);
   if (gpu->video_encode_supported) {
     vkGetDeviceQueue(gpu->device, gpu->video_encode_family, 0, &gpu->video_encode_queue);
@@ -1127,6 +1158,7 @@ ek_gpu_t *ek_gpu_init(ek_arena_t *arena, ek_arena_t *scratch, const ek_gpu_desc_
   ek_gpu_t *gpu = EK_PUSH(arena, ek_gpu_t);
   gpu->transparent = desc->transparent && !desc->headless;
   gpu->headless = desc->headless;
+  gpu->no_pacing = desc->no_pacing;
   gpu->present = desc->present;
   gpu->present_mode = VK_PRESENT_MODE_MAX_ENUM_KHR; // none yet: the first swapchain logs its mode
   ek_pool_init(&gpu->shader_pool, arena, EK_VK_MAX_SHADERS);
@@ -1280,6 +1312,7 @@ static bool ek_vk_swapchain_build(ek_gpu_t *gpu, u32 width, u32 height) {
   ek_vk_swapchain_release_images(gpu);
   vkDestroySwapchainKHR(gpu->device, gpu->swapchain, NULL);
   gpu->swapchain = swapchain;
+  gpu->present_last = gpu->present_shown = 0; // ids are the old swapchain's: nothing to wait for on this one
 
   VkImage images[EK_VK_MAX_SWAPCHAIN_IMAGES];
   u32 count = 0;
@@ -2174,6 +2207,24 @@ void ek_gpu_set_present(ek_gpu_t *gpu, ek_gpu_present_t present) {
   gpu->swapchain_dirty = true;
 }
 
+u64 ek_gpu_frame_pace(ek_gpu_t *gpu) {
+  if (!gpu->present_wait || !gpu->present_last) return 0;
+  // One frame may wait to be shown: the one before the last must be on screen.
+  if (!gpu->no_pacing && gpu->present_last > gpu->present_shown + 1u) {
+    VkResult r = vkWaitForPresentKHR(gpu->device, gpu->swapchain, gpu->present_last - 1u, EK_VK_FRAME_WAIT_NS);
+    if (r == VK_SUCCESS) gpu->present_shown = gpu->present_last - 1u;
+    else if (r != VK_TIMEOUT && r != VK_SUBOPTIMAL_KHR) gpu->present_wait = false; // lost or out of date: stop pacing
+  }
+  // Newer ones already there, without waiting.
+  while (gpu->present_wait && gpu->present_shown < gpu->present_last &&
+         vkWaitForPresentKHR(gpu->device, gpu->swapchain, gpu->present_shown + 1u, 0) == VK_SUCCESS) {
+    gpu->present_shown++;
+  }
+  return gpu->present_shown;
+}
+
+u64 ek_gpu_frame_presented(ek_gpu_t *gpu) { return gpu->present_wait ? gpu->present_last : 0; }
+
 bool ek_gpu_screenshot_waits(ek_gpu_t *gpu) {
   (void)gpu;
   return true;
@@ -2274,8 +2325,12 @@ static void ek_vk_copy_out(ek_gpu_cmd_t *cmd, ek_vk_texture_t *tex, VkBuffer buf
 
 typedef enum { EK_VK_READ_FREE = 0, EK_VK_READ_ASKED, EK_VK_READ_COPYING, EK_VK_READ_FAILED } ek_vk_read_state_t;
 
+// Done once its frame's fence is known signalled: its slot was waited on by a later frame_begin (the frame after that
+// one has been submitted, or is being made), or the fence says so (it is reset only by that wait). Two frames
+// submitted after it are not enough: the slot is waited on at the next begin, and reading before then raced the GPU
+// (the top rows of a window capture came back black on a busy machine).
 static bool ek_vk_read_done(ek_gpu_t *gpu, u32 i) {
-  if (gpu->frames_submitted >= gpu->reads[i].submit_id + EK_VK_FRAMES_IN_FLIGHT) return true;
+  if (gpu->frames_submitted > gpu->reads[i].submit_id + EK_VK_FRAMES_IN_FLIGHT) return true;
   if (gpu->in_frame && gpu->frame == gpu->reads[i].frame_slot) return true; // its fence was waited on
   if (gpu->frames_submitted <= gpu->reads[i].submit_id) return false;       // not submitted yet
   return vkGetFenceStatus(gpu->device, gpu->frames[gpu->reads[i].frame_slot].done) == VK_SUCCESS;
@@ -2391,7 +2446,7 @@ bool ek_gpu_readback_acquire(ek_gpu_t *gpu, ek_gpu_readback_t *out, bool wait) {
   *out = (ek_gpu_readback_t){0};
   if (!gpu->rb_count) return false;
   u32 slot = gpu->rb_head;
-  bool done = gpu->frames_submitted >= gpu->rb[slot].submit_id + EK_VK_FRAMES_IN_FLIGHT ||
+  bool done = gpu->frames_submitted > gpu->rb[slot].submit_id + EK_VK_FRAMES_IN_FLIGHT || // as ek_vk_read_done
               (gpu->in_frame && gpu->frame == gpu->rb[slot].frame_slot);
   if (!done) {
     VkFence fence = gpu->frames[gpu->rb[slot].frame_slot].done;
@@ -2470,8 +2525,11 @@ void ek_gpu_frame_end(ek_gpu_t *gpu, ek_gpu_cmd_t *cmd) {
   };
   EK_VK_CHECK(vkQueueSubmit2(gpu->queue, 1, &submit, f->done));
 
+  u64 id = ++gpu->present_next;
+  VkPresentIdKHR present_id = { .sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR, .swapchainCount = 1, .pPresentIds = &id };
   VkPresentInfoKHR present = {
     .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+    .pNext = gpu->present_wait ? &present_id : NULL,
     .waitSemaphoreCount = 1,
     .pWaitSemaphores = &gpu->render_done[index],
     .swapchainCount = 1,
@@ -2479,6 +2537,7 @@ void ek_gpu_frame_end(ek_gpu_t *gpu, ek_gpu_cmd_t *cmd) {
     .pImageIndices = &index,
   };
   VkResult r = vkQueuePresentKHR(gpu->queue, &present);
+  if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) gpu->present_last = id;
   if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) {
     gpu->swapchain_dirty = true;
   } else if (r != VK_SUCCESS) {

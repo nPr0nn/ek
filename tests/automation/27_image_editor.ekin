@@ -236,7 +236,8 @@
 +2 mouse_down left 80 228
 +1 mouse_up left 80 228
 +10 screenshot "SHOT_d.png"
-# The GIF just written, dropped back: its frames as layers.
-+30 drop 700 400 "SAVEDIR/layers.gif"
+# The GIF just written, dropped back: its frames as layers. The saves are written by the IO thread, so it has many
+# frames to finish (a busy machine runs this beside every other check).
++300 drop 700 400 "SAVEDIR/layers.gif"
 +3 screenshot "SHOT_gif.png"
 +2 quit

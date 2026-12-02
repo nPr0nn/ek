@@ -112,6 +112,11 @@ struct ek_x11 {
   bool mouse_known;
 
   bool key_held[256]; // by X keycode: a press while held is an auto-repeat
+  // Keys the input method filtered, counted when we first saw them, whose copies it hands back later (by X keycode,
+  // press and release): how many are on their way, and the newest one's time (a copy keeps its key's time, so a key
+  // not newer than that, while copies are due, is one).
+  u8 key_copies[256][2];
+  Time key_copy_time[256][2];
 
   // Key labels and text input.
   void *lib_xkbcommon; // optional: keysyms to Unicode for key labels
@@ -1371,6 +1376,28 @@ static void ek_x11_text_input(ek_platform_t *p, bool on, s32 rx, s32 ry, u32 wid
   }
 }
 
+// A key press or release. state: it changes what is held (and makes an event); text: the input method's text for it.
+static void ek_x11_key_event(ek_platform_t *p, ek_x11_t *x, XKeyEvent *ev, bool state, bool text) {
+  x->time = ev->time;
+  unsigned int kc = ev->keycode & 0xFFu;
+  ek_key_t key = ek_x11_key(kc);
+  if (ev->type == KeyPress) {
+    if (state) {
+      bool repeat = x->key_held[kc];
+      x->key_held[kc] = true;
+      if (key != EK_KEY_UNKNOWN) {
+        ek_event_push(&p->events, (ek_event_t){ .type = EK_EVENT_KEY_DOWN, .key = { .key = key, .mods = ek_x11_mods(ev->state), .repeat = repeat } });
+      }
+    }
+    if (text && x->ic && !x->text_off) ek_x11_push_text(p, x, ev);
+  } else if (state && x->key_held[kc]) {
+    x->key_held[kc] = false;
+    if (key != EK_KEY_UNKNOWN) {
+      ek_event_push(&p->events, (ek_event_t){ .type = EK_EVENT_KEY_UP, .key = { .key = key, .mods = ek_x11_mods(ev->state) } });
+    }
+  }
+}
+
 static void ek_x11_handle_event(ek_platform_t *p, ek_x11_t *x, XEvent *ev) {
   switch (ev->type) {
     case ClientMessage:
@@ -1429,6 +1456,7 @@ static void ek_x11_handle_event(ek_platform_t *p, ek_x11_t *x, XEvent *ev) {
     case FocusOut:
       if (ev->xfocus.mode == NotifyGrab || ev->xfocus.mode == NotifyUngrab) break;
       if (x->ic) x->XUnsetICFocus(x->ic);
+      EK_MEM_ZERO(x->key_copies, sizeof(x->key_copies)); // copies due now may never come
       // Releases while unfocused never reach us; let go of everything now.
       for (u32 kc = 0; kc < EK_ARRAY_COUNT(x->key_held); kc++) {
         if (!x->key_held[kc]) continue;
@@ -1441,35 +1469,6 @@ static void ek_x11_handle_event(ek_platform_t *p, ek_x11_t *x, XEvent *ev) {
       p->window.focused = false;
       ek_event_push(&p->events, (ek_event_t){ .type = EK_EVENT_FOCUS_LOST });
       break;
-
-    case KeyPress: {
-      x->time = ev->xkey.time;
-      unsigned int kc = ev->xkey.keycode & 0xFFu;
-      bool repeat = x->key_held[kc];
-      x->key_held[kc] = true;
-      ek_key_t key = ek_x11_key(kc);
-      if (key != EK_KEY_UNKNOWN) {
-        ek_event_push(&p->events, (ek_event_t){
-          .type = EK_EVENT_KEY_DOWN,
-          .key = { .key = key, .mods = ek_x11_mods(ev->xkey.state), .repeat = repeat },
-        });
-      }
-      if (x->ic && !x->text_off) ek_x11_push_text(p, x, &ev->xkey);
-    } break;
-
-    case KeyRelease: {
-      x->time = ev->xkey.time;
-      unsigned int kc = ev->xkey.keycode & 0xFFu;
-      if (!x->key_held[kc]) break;
-      x->key_held[kc] = false;
-      ek_key_t key = ek_x11_key(kc);
-      if (key != EK_KEY_UNKNOWN) {
-        ek_event_push(&p->events, (ek_event_t){
-          .type = EK_EVENT_KEY_UP,
-          .key = { .key = key, .mods = ek_x11_mods(ev->xkey.state) },
-        });
-      }
-    } break;
 
     case ButtonPress:
       x->time = ev->xbutton.time;
@@ -1558,8 +1557,27 @@ static void ek_x11_poll(ek_platform_t *p) {
     // The input method sees every event first and swallows the keystrokes
     // that compose a character; it hands back the result as text later.
     // With text input off, keys skip it (each would be a round trip).
-    if (!x->text_off && x->XFilterEvent(&ev, None)) continue;
-    ek_x11_handle_event(p, x, &ev);
+    bool is_key = ev.type == KeyPress || ev.type == KeyRelease;
+    unsigned int kc = is_key ? ev.xkey.keycode & 0xFFu : 0u; // some input methods clear it
+    bool filtered = !x->text_off && x->XFilterEvent(&ev, None);
+    if (!is_key) {
+      if (!filtered) ek_x11_handle_event(p, x, &ev);
+      continue;
+    }
+    // A key it filters still counts now: it hands the key back (fcitx and IBus over XIM do) only after a round trip
+    // to its process, a frame later or more, and that copy then gives only its text (GLFW does the same).
+    ev.xkey.keycode = kc;
+    u32 kind = ev.type == KeyPress ? 0u : 1u;
+    if (filtered) {
+      if (x->key_copies[kc][kind] < 255u) x->key_copies[kc][kind]++;
+      x->key_copy_time[kc][kind] = ev.xkey.time;
+      ek_x11_key_event(p, x, &ev.xkey, true, false);
+    } else if (x->key_copies[kc][kind] && (long)(ev.xkey.time - x->key_copy_time[kc][kind]) <= 0) {
+      x->key_copies[kc][kind]--;
+      ek_x11_key_event(p, x, &ev.xkey, false, true);
+    } else {
+      ek_x11_key_event(p, x, &ev.xkey, true, true);
+    }
   }
   if (x->drop_started_ns && x->drop_retry_ns && ek_platform_time_ns() >= x->drop_retry_ns) {
     x->drop_retry_ns = 0; // set again if this one is refused too

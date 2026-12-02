@@ -153,6 +153,7 @@ typedef struct {
   // automated runs: replays, screenshots, CI. window may be empty.
   bool headless;
   ek_gpu_present_t present;
+  bool no_pacing; // ek_gpu_frame_pace only watches (EK_PRESENT_WAIT=0, to compare)
 } ek_gpu_desc_t;
 
 typedef struct {
@@ -347,6 +348,13 @@ void            ek_gpu_set_global_buffer(ek_gpu_t *gpu, u32 slot, ek_gpu_buffer_
 // memory and before the first pass.
 //
 // ek_gpu_frame_end submits, and presents when the image was acquired.
+// Before a frame reads its input: waits (at most ~100 ms) until the frame before the last one is on screen, so one
+// frame at most waits to be shown and the input is read as late as the display allows. Without it a driver may queue
+// as many frames as the swapchain has images (Mesa through XWayland: 3, about 50 ms at 60 Hz). Vulkan with
+// VK_KHR_present_wait; elsewhere it returns at once. Returns the newest present known to be on screen (0: none known),
+// counted like ek_gpu_frame_presented.
+u64           ek_gpu_frame_pace(ek_gpu_t *gpu);
+u64           ek_gpu_frame_presented(ek_gpu_t *gpu); // the last frame presented, 1, 2, ... (0: unknown)
 ek_gpu_cmd_t *ek_gpu_frame_begin(ek_gpu_t *gpu);
 bool          ek_gpu_frame_acquire(ek_gpu_t *gpu, ek_gpu_cmd_t *cmd, u32 width, u32 height);
 void          ek_gpu_frame_end(ek_gpu_t *gpu, ek_gpu_cmd_t *cmd);
