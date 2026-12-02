@@ -139,23 +139,17 @@ static void ek_build_push_dirs(ek_build_t *b, ek_build_engine_t *e, ek_build_str
   sp_da_push(*flags, EK_F(b, "{}/vendors", EK_STR(e->dir)));
 }
 
-// Linux: X11, Wayland and Vulkan, loaded at runtime.
+// Linux: X11, Wayland, Vulkan, PipeWire and ALSA, all loaded at runtime. Nothing beyond the C library's headers is
+// needed: X11's headers and Vulkan's are in ek/vendors, the rest is declared where it is used.
 static bool ek_build_plan_linux(ek_build_t *b, ek_build_engine_t *e) {
   if (ek_build_host() != EK_BUILD_LINUX) {
     EK_ERROR(b, "Linux builds are made on Linux");
     return false;
   }
   // _DEFAULT_SOURCE: glibc hides MAP_ANONYMOUS and madvise under strict -std=c11.
-  ek_build_push_words(b, &e->compile, EK_S("-D_DEFAULT_SOURCE -DEK_PLATFORM_LINUX -DEK_WSI_X11 -DEK_WSI_WAYLAND -DEK_GPU_VULKAN -DEK_VIDEO_H264"));
+  ek_build_push_words(b, &e->compile, EK_S("-D_DEFAULT_SOURCE -DEK_PLATFORM_LINUX -DEK_WSI_X11 -DEK_WSI_WAYLAND -DEK_GPU_VULKAN -DEK_VIDEO_H264 "
+                                                "-DEK_AUDIO_PIPEWIRE -DEK_AUDIO_ALSA"));
   ek_build_push_dirs(b, e, &e->compile);
-  // Audio backends: their headers give types only (libraries load at runtime); one without headers here is left out.
-  if (ek_build_is_file("/usr/include/alsa/asoundlib.h")) sp_da_push(e->compile, EK_S("-DEK_AUDIO_ALSA"));
-  ek_build_strs_t dirs = ek_build_words(b, ek_build_capture(b, "pkg-config --cflags-only-I libpipewire-0.3"));
-  if (sp_da_size(dirs)) sp_da_push(e->compile, EK_S("-DEK_AUDIO_PIPEWIRE"));
-  sp_da_for(dirs, i) if (sp_str_starts_with(dirs[i], EK_S("-I"))) {
-    sp_da_push(e->compile, EK_S("-isystem"));
-    sp_da_push(e->compile, sp_str_sub(dirs[i], 2, (s32)dirs[i].len - 2));
-  }
   const c8 *const modes[EK_BUILD_MODES] = {
     [EK_BUILD_DEFAULT] = "-g -O0 -DEK_DEV",
     [EK_BUILD_VERIFICATION] = "-g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all -DEK_DEV",

@@ -1,6 +1,7 @@
 // PipeWire audio output (ek_platform_audio.h). libpipewire is loaded at
-// runtime; its headers are used for types and SPA's header-only POD
-// builder, and every library call goes through the table below.
+// runtime and the calls, structs and the one format we ask for are declared
+// here: no PipeWire or SPA header is needed to build (0.3's binary interface,
+// stable since 2020; structs only grow at their ends).
 //
 // One pw_stream on a pw_main_loop that our audio thread runs. Without
 // PW_STREAM_FLAG_RT_PROCESS PipeWire calls process() from that loop, so the
@@ -9,18 +10,73 @@
 // PipeWire converts to the sink's format and rate, and moves the stream when
 // the default sink changes.
 
-#include <pipewire/pipewire.h>
-#include <spa/param/audio/format-utils.h>
+struct pw_main_loop;
+struct pw_loop;
+struct pw_properties;
+struct pw_stream;
+struct spa_pod;
+struct spa_chunk { u32 offset, size; s32 stride, flags; };
+struct spa_data { u32 type, flags; s64 fd; u32 mapoffset, maxsize; void *data; struct spa_chunk *chunk; };
+struct spa_buffer { u32 n_metas, n_datas; void *metas; struct spa_data *datas; };
+struct pw_buffer { struct spa_buffer *buffer; void *user_data; u64 size; u64 requested; };
+enum { EK_PW_STATE_ERROR = -1, EK_PW_STATE_UNCONNECTED = 0, EK_PW_STATE_PAUSED = 2, EK_PW_STATE_STREAMING = 3 };
+struct pw_stream_events {
+  u32 version; // 2
+  void (*destroy)(void *data);
+  void (*state_changed)(void *data, int old, int state, const c8 *error);
+  void (*control_info)(void *data, u32 id, const void *control);
+  void (*io_changed)(void *data, u32 id, void *area, u32 size);
+  void (*param_changed)(void *data, u32 id, const struct spa_pod *param);
+  void (*add_buffer)(void *data, struct pw_buffer *buffer);
+  void (*remove_buffer)(void *data, struct pw_buffer *buffer);
+  void (*process)(void *data);
+  void (*drained)(void *data);
+  void (*command)(void *data, const void *command);
+  void (*trigger_done)(void *data);
+};
+#define EK_PW_STREAM_FLAG_AUTOCONNECT (1u << 0)
+#define EK_PW_STREAM_FLAG_MAP_BUFFERS (1u << 2)
+#define EK_PW_DIRECTION_OUTPUT 1
+#define EK_PW_ID_ANY 0xFFFFFFFFu
 
-#define EK_PW_FUNCTIONS(X)                                                                         \
-  X(pw_init) X(pw_main_loop_new) X(pw_main_loop_get_loop) X(pw_main_loop_run) X(pw_main_loop_quit) \
-  X(pw_main_loop_destroy) X(pw_properties_new) X(pw_stream_new_simple) X(pw_stream_connect)        \
-  X(pw_stream_dequeue_buffer) X(pw_stream_queue_buffer) X(pw_stream_destroy) X(pw_stream_state_as_string)
+#define EK_PW_FUNCTIONS(X)                                                                                          \
+  X(void, pw_init, (int *argc, c8 ***argv))                                                                         \
+  X(struct pw_main_loop *, pw_main_loop_new, (const void *props))                                                   \
+  X(struct pw_loop *, pw_main_loop_get_loop, (struct pw_main_loop *loop))                                           \
+  X(int, pw_main_loop_run, (struct pw_main_loop *loop))                                                             \
+  X(int, pw_main_loop_quit, (struct pw_main_loop *loop))                                                            \
+  X(void, pw_main_loop_destroy, (struct pw_main_loop *loop))                                                        \
+  X(struct pw_properties *, pw_properties_new, (const c8 *key, ...))                                                \
+  X(struct pw_stream *, pw_stream_new_simple, (struct pw_loop *loop, const c8 *name, struct pw_properties *props,  \
+                                               const struct pw_stream_events *events, void *data))                  \
+  X(int, pw_stream_connect, (struct pw_stream *stream, int direction, u32 target_id, u32 flags,                    \
+                             const struct spa_pod **params, u32 n_params))                                          \
+  X(struct pw_buffer *, pw_stream_dequeue_buffer, (struct pw_stream *stream))                                       \
+  X(int, pw_stream_queue_buffer, (struct pw_stream *stream, struct pw_buffer *buffer))                              \
+  X(void, pw_stream_destroy, (struct pw_stream *stream))                                                            \
+  X(const c8 *, pw_stream_state_as_string, (int state))
+
+// The format we ask for: SPA's POD for raw audio (what spa_format_audio_raw_build makes): an object of type Format,
+// id EnumFormat, with media type audio, subtype raw, format F32, the rate, 2 channels, positions FL and FR. Words are
+// little-endian u32s; each property is key, flags, then a pod (size, type, value padded to 8 bytes).
+static u32 ek_pw_format(u32 out[42], u32 rate) {
+  const u32 pod[42] = {
+    0xA0, 0x0F, 0x40003, 3,           // object pod: size, type Object; object type Format, id EnumFormat
+    1, 0, 4, 3, 1, 0,                 // mediaType: Id audio
+    2, 0, 4, 3, 1, 0,                 // mediaSubtype: Id raw
+    0x10001, 0, 4, 3, 0x11B, 0,       // audio format: Id F32 (little-endian)
+    0x10003, 0, 4, 4, rate, 0,        // rate: Int
+    0x10004, 0, 4, 4, 2, 0,           // channels: Int
+    0x10005, 0, 16, 13, 4, 3, 3, 4,   // position: Array of Id: FL, FR
+  };
+  EK_MEM_COPY(out, pod, sizeof(pod));
+  return (u32)sizeof(pod);
+}
 
 enum { EK_PW_CONNECTING = 0, EK_PW_READY, EK_PW_FAILED };
 
 typedef struct {
-#define EK_PW_MEMBER(name) EK_TYPEOF(name) *name;
+#define EK_PW_MEMBER(ret, name, params) ret (*name) params;
   EK_PW_FUNCTIONS(EK_PW_MEMBER)
 #undef EK_PW_MEMBER
   void *lib;
@@ -31,13 +87,13 @@ typedef struct {
   sp_atomic_u32_t state; // EK_PW_*
 } ek_pw_t;
 
-static void ek_pw_state_changed(void *data, enum pw_stream_state old, enum pw_stream_state state, const char *error) {
+static void ek_pw_state_changed(void *data, int old, int state, const c8 *error) {
   ek_pw_t *s = data;
   (void)old;
-  if (state == PW_STREAM_STATE_PAUSED || state == PW_STREAM_STATE_STREAMING) {
+  if (state == EK_PW_STATE_PAUSED || state == EK_PW_STATE_STREAMING) {
     sp_atomic_u32_store(&s->state, EK_PW_READY, SP_ATOMIC_RELEASE);
-  } else if (state == PW_STREAM_STATE_ERROR || state == PW_STREAM_STATE_UNCONNECTED) {
-    if (state == PW_STREAM_STATE_ERROR) {
+  } else if (state == EK_PW_STATE_ERROR || state == EK_PW_STATE_UNCONNECTED) {
+    if (state == EK_PW_STATE_ERROR) {
       EK_LOG(EK_LOG_WARN, "audio", "pipewire: stream error: {}", sp_fmt_cstr(error ? error : "?"));
     }
     sp_atomic_u32_store(&s->state, EK_PW_FAILED, SP_ATOMIC_RELEASE);
@@ -85,8 +141,8 @@ static bool ek_pw_open(ek_audio_device_t *d) {
   s->lib = ek_platform_library_open("libpipewire-0.3.so.0");
   if (!s->lib) return false;
   bool ok = true;
-#define EK_PW_LOAD(name)                                                    \
-  s->name = (EK_TYPEOF(name) *)ek_platform_library_symbol(s->lib, #name); \
+#define EK_PW_LOAD(ret, name, params)                                   \
+  *(void **)&s->name = ek_platform_library_symbol(s->lib, #name); \
   ok = ok && s->name;
   EK_PW_FUNCTIONS(EK_PW_LOAD)
 #undef EK_PW_LOAD
@@ -109,30 +165,24 @@ static bool ek_pw_open(ek_audio_device_t *d) {
     return false;
   }
   s->events = (struct pw_stream_events){
-    .version = PW_VERSION_STREAM_EVENTS,
+    .version = 2,
     .state_changed = ek_pw_state_changed,
     .process = ek_pw_process,
   };
-  struct pw_properties *props = s->pw_properties_new(PW_KEY_MEDIA_TYPE, "Audio", PW_KEY_MEDIA_CATEGORY, "Playback",
-                                                     PW_KEY_MEDIA_ROLE, "Game", PW_KEY_NODE_LATENCY, latency,
-                                                     PW_KEY_APP_NAME, "ek", NULL);
+  struct pw_properties *props = s->pw_properties_new("media.type", "Audio", "media.category", "Playback",
+                                                     "media.role", "Game", "node.latency", latency,
+                                                     "application.name", "ek", NULL);
   s->stream = s->pw_stream_new_simple(s->pw_main_loop_get_loop(s->loop), "ek", props, &s->events, s);
   if (!s->stream) { // no PipeWire daemon
     ek_pw_destroy(s);
     return false;
   }
 
-  u8 pod[1024];
-  struct spa_pod_builder builder = { .data = pod, .size = sizeof(pod) };
-  struct spa_audio_info_raw info = {
-    .format = SPA_AUDIO_FORMAT_F32,
-    .rate = d->desc.rate,
-    .channels = 2,
-    .position = { SPA_AUDIO_CHANNEL_FL, SPA_AUDIO_CHANNEL_FR },
-  };
-  const struct spa_pod *params[1] = { spa_format_audio_raw_build(&builder, SPA_PARAM_EnumFormat, &info) };
-  enum pw_stream_flags flags = (enum pw_stream_flags)(PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS);
-  if (s->pw_stream_connect(s->stream, PW_DIRECTION_OUTPUT, PW_ID_ANY, flags, params, 1) < 0) {
+  u32 pod[42];
+  ek_pw_format(pod, d->desc.rate);
+  const struct spa_pod *params[1] = { (const struct spa_pod *)pod };
+  u32 flags = EK_PW_STREAM_FLAG_AUTOCONNECT | EK_PW_STREAM_FLAG_MAP_BUFFERS;
+  if (s->pw_stream_connect(s->stream, EK_PW_DIRECTION_OUTPUT, EK_PW_ID_ANY, flags, params, 1) < 0) {
     ek_pw_destroy(s);
     return false;
   }

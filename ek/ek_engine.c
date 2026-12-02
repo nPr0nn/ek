@@ -160,7 +160,7 @@
     #include "platform/win32/ek_platform_win32_window.c"
     #include "platform/win32/ek_platform_win32_pads.c"
   #endif
-  // Audio devices: the build script defines EK_AUDIO_* for the backends it found headers for.
+  // Audio devices: the build script defines EK_AUDIO_* for the target's backends (none needs a header).
   #if defined(EK_AUDIO_PIPEWIRE)
     #include "platform/linux/ek_audio_pipewire.c"
   #endif

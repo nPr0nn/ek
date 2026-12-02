@@ -89,8 +89,8 @@ You need:
 
 - **clang**, and **[slangc](https://github.com/shader-slang/slang/releases)** (the Slang shader compiler) on `PATH`
   or in `tools/bin/`;
-- **Linux:** the X11 headers, and a GPU driver with Vulkan 1.3. X11, Wayland, Vulkan and the audio libraries are
-  loaded when the program runs (Wayland needs no headers); ALSA or PipeWire headers add sound;
+- **Linux:** nothing else to build (the headers ek needs are in `ek/vendors` or declared where they are used); to
+  run, a GPU driver with Vulkan 1.3. X11 or Wayland, Vulkan, PipeWire or ALSA are loaded when the program starts;
 - **for the web:** `wasm-ld` (part of LLVM's lld), and a browser with WebGPU;
 - **for Windows, from Linux:** `lld-link` and `llvm-rc` (LLVM), and Wine's development files.
 
