@@ -11,11 +11,15 @@ shader compiler, and it runs every frame on all your cores.
   </tr>
   <tr>
     <td><img src="media/game-ui.png" alt="A game menu drawn by the game's own UI skin"></td>
-    <td><img src="media/math.png" alt="Typeset formulas: an integral, a series and a matrix"></td>
+    <td><img src="media/math.png" alt="Typeset LaTeX formulas: an integral, a series and a matrix"></td>
   </tr>
   <tr>
     <td><img src="media/vector.png" alt="Vector shapes, SVG images and colour emoji"></td>
     <td><img src="media/text.png" alt="Text at many sizes, with effects, Arabic and Devanagari"></td>
+  </tr>
+  <tr>
+    <td><img src="media/model.png" alt="A glTF model, the Flight Helmet, lit by the sun and the sky"></td>
+    <td><img src="media/image-editor.png" alt="An image editor made with ek: layers, filters, a selection, the history"></td>
   </tr>
 </table>
 

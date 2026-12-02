@@ -1,0 +1,14 @@
+# Sample 28: the model on its turntable, then turned by a drag, with the shadows and the sky toggled.
+0 resize 1280 720
+0 scale 1
+0 dt 0.016666668
+40 screenshot "SHOT_a.png"
++1 mouse_move 640 360
++1 mouse_down left
++2 mouse_move 760 330
++2 mouse_move 880 320
++1 mouse_up left
++2 key S
++1 key B
++3 screenshot "SHOT_b.png"
++1 quit

@@ -702,14 +702,19 @@ export function createPlatform(canvas, options = {}) {
     imports,
 
     /**
-     * Fetches every file in the data manifest, so ek_platform_read_data can be
-     * synchronous for now.
+     * Fetches the data manifest's files, so ek_platform_read_data can be
+     * synchronous for now: the shared folders (fonts, shaders, tests) and the
+     * running sample's own, not the other samples' (data/<sample>/).
      * @param {string} base
+     * @param {string} sample
      */
-    async preload(base) {
-      const response = await fetch(`${base}data/manifest.txt`);
+    async preload(base, sample) {
+      const [response, listed] = await Promise.all([fetch(`${base}data/manifest.txt`), fetch(`${base}samples.txt`)]);
       if (!response.ok) return;
-      const paths = (await response.text()).split('\n').map((s) => s.trim()).filter(Boolean);
+      const others = new Set(listed.ok ? (await listed.text()).split('\n').map((s) => s.trim()).filter(Boolean) : []);
+      others.delete(sample);
+      const paths = (await response.text()).split('\n').map((s) => s.trim()).filter(Boolean)
+        .filter((path) => !others.has(path.split('/')[1] ?? ''));
       await Promise.all(paths.map(async (path) => {
         const file = await fetch(base + path);
         if (file.ok) files.set(path, new Uint8Array(await file.arrayBuffer()));

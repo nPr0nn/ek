@@ -286,6 +286,17 @@ if command -v ffmpeg >/dev/null 2>&1; then
   check "27 exports decode with ffmpeg" "ffmpeg -v error -i $TMP/save27_1/layers.gif -f null - && ffmpeg -v error -i $TMP/save27_1/sheet.png -f null -"
 fi
 
+# 28: a cooked glTF model with every map, lit by the sun and a sky: the same pixels on 1 and all lanes; turning it
+# and toggling shadows and the sky change the picture.
+for i in 1 2; do
+  lanes=$([[ $i == 1 ]] && echo 1 || echo "$ALL")
+  sed "s#SHOT#$TMP/s28_$i#" tests/automation/28_model.ekin > "$TMP/28_$i.ekin"
+  EK_LANES=$lanes EK_HEADLESS=1 EK_REPLAY="$TMP/28_$i.ekin" "$OUT/28_model" > "$TMP/28_$i.log" 2>&1
+done
+check "28 model loads and runs clean" "[[ -s $TMP/s28_1_b.png ]] && ! grep -qiE 'error|validation|sanitizer|warn|load' $TMP/28_1.log"
+check "28 model on 1 and all lanes, same pixels" "cmp -s $TMP/s28_1_a.png $TMP/s28_2_a.png && cmp -s $TMP/s28_1_b.png $TMP/s28_2_b.png"
+check "28 a drag, the shadows and the sky change the picture" "! cmp -s $TMP/s28_1_a.png $TMP/s28_1_b.png"
+
 # Native Wayland, on a headless Weston when it is installed (nothing shows): the default on a Wayland session; the
 # window opens and presents, a replay gives the headless run's pixels, a scaled output doubles the window's pixels
 # from the first frame, and libdecor draws the title bar where it is installed (Weston has no xdg-decoration), else

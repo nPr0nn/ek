@@ -58,7 +58,7 @@
       const [gpu, module] = await Promise.all([
         createGpu(canvas),
         WebAssembly.compileStreaming(fetch(threaded ? `${name}.wasm` : `${name}-st.wasm`)),
-        platform.preload('./'),
+        platform.preload('./', name),
       ]);
       gpuWhy = gpu.why;
       const shared = threaded ? createSharedMemory(BUILD.memoryPages) : null;
