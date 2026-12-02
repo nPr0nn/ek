@@ -2,12 +2,12 @@
 // README.md says how to use it, here and in your own games.
 //
 //   clang build.c -o build      once; then ./build help
-//   ./build run 25_math         ./build run -web 25_math         ./build run path/to/game
+//   ./build run 25_latex         ./build run -web 25_latex         ./build run path/to/game
 #include "ek/builder/ek_build_engine.c"
 
 #define WARNINGS                                                                                             \
   "-std=c11 -Wall -Wextra -Wshadow -Wconversion -Wsign-conversion -Wdouble-promotion -Wvla "                 \
-  "-Wimplicit-fallthrough -Wstrict-prototypes -fno-strict-aliasing -D_DEFAULT_SOURCE -O2 -g -Iek -isystem ek/vendors "
+  "-Wimplicit-fallthrough -Wstrict-prototypes -fno-strict-aliasing -D_DEFAULT_SOURCE -O2 -g -Iek -isystem ek/_vendors "
 
 // The tools' programs: they use the full sp.h and libc, and never ship.
 static void tool(ek_build_t *b, const c8 *name, const c8 *help, const c8 *source, const c8 *flags, const c8 *libs) {
@@ -52,7 +52,7 @@ int main(int argc, char **argv) {
                                 : "-DEK_PLATFORM_WIN32 -DEK_WSI_WIN32 -DEK_GPU_VULKAN -DUNICODE -D_UNICODE -DNOMINMAX";
   const c8 *libs = linux_host ? "-ldl -lpthread -lm" : "";
   tool(b, "ek_serve", "serves a web build", "tools/serve/ek_serve.c", "", "");
-  tool(b, "ek_cook", "glTF to cooked models", "tools/cook/ek_cook.c", ek_build_text(b, "{} -isystem tools/cook/vendors", sp_fmt_cstr(engine)), libs);
+  tool(b, "ek_cook", "glTF to cooked models", "tools/cook/ek_cook.c", ek_build_text(b, "{} -isystem tools/cook/_vendors", sp_fmt_cstr(engine)), libs);
   tool(b, "ek_audioconv", "WAV, QOA and Ogg to QOA or WAV", "tools/audio/ek_audioconv.c", engine, libs);
   tool(b, "ui_bench", "times the UI's build and layout", "tools/testing/ui_bench.c", engine, libs);
   if (linux_host) { // they drive Linux: X11 windows, and a uinput gamepad

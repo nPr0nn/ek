@@ -3,7 +3,7 @@
 // keys and gamepads turned into navigation, typed text, the clipboard when
 // pasting), and ek_draw_end lays it out and draws it over everything in a
 // .screen view: each box through the theme's skin, or the default look
-// (raddebugger's: flat fills, 1-pixel borders, a lift and a glow when hot,
+// (flat fills, 1-pixel borders, a lift and a glow when hot,
 // sunk in when pressed, a blue ring for the keyboard focus), with vector
 // shapes, icons drawn as shapes, images, SVGs and text. Unity fragment after
 // the API files.
@@ -605,7 +605,7 @@ static void ek_ui_engine_rect(ek_t *e, ek_rect_t r, const ek_shape_style_t *s) {
   ek_draw_rect_pro(e, r, s);
 }
 
-// raddebugger's recipe (its draw walk, raddbg_core.c): a drop shadow; under a
+// The default look: a drop shadow; under a
 // hot box a lift (the shadow at half the fill's alpha); the fill; a faint
 // light while hot; pressed, shade from the top and sides and light from the
 // bottom, as deep as 0.6 of the box up to two lines; the border, with a hot
@@ -628,7 +628,7 @@ void ek_ui_draw_default(ek_t *e, const ek_ui_draw_item_t *it) {
   f32 fill_a = gradient ? 1.0f : (f32)d->background.a / 255.0f;
   ek_color_t shadow = d->shadow_color.a ? d->shadow_color : t->shadow;
   if (d->shadow > 0.0f || (hot > 0.01f && fill_a > 0.0f)) {
-    // raddebugger: pad 8, shift (4, 4), softness 8 (its fade is 2x its softness,
+    // Pad 8, shift (4, 4), softness 8 (its fade is 2x its softness,
     // centred on the box's edge): the box moved by half the size, fading over twice it.
     f32 sz = d->shadow > 0.0f ? d->shadow : 8.0f * px;
     f32 k = d->shadow > 0.0f ? 1.0f : 0.0f;
@@ -784,7 +784,7 @@ static void ek_ui_engine_draw_chunk(void *ctx, u64 index) {
 }
 
 // ek_draw_end: lay out and draw this frame's UI, if it was used.
-// The dragged tab's tag shows its window live (raddebugger's): the items of
+// The dragged tab's tag shows its window live: the items of
 // its panel drawn again through a camera that shrinks the panel into the
 // tag's preview box, each clipped like before, moved the same way, and to the box.
 static void ek_ui_engine_preview(ek_t *e, ek_ui_t *ui, const ek_ui_engine_job_t *job) {

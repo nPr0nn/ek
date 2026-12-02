@@ -1,4 +1,4 @@
-// Made by tools/audio/mp3_tables.py from the decoder's tables (ek/vendors/dr/dr_mp3.h). Don't edit.
+// Made by tools/audio/mp3_tables.py from the decoder's tables (ek/_vendors/dr/dr_mp3.h). Don't edit.
 
 #ifndef EK_MP3_TABLES_H
 #define EK_MP3_TABLES_H

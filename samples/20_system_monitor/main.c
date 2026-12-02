@@ -729,7 +729,7 @@ static void build_rows(mon_t *s) {
 }
 
 // ---------------------------------------------------------------------------
-// The look: the UI's default (raddebugger's) with pulse's colours.
+// The look: the UI's default with pulse's colours.
 
 #define C_CPU EK_COLOR(0x7d, 0xcf, 0xff, 255)
 #define C_MEM EK_COLOR(0xbb, 0x9a, 0xf7, 255)

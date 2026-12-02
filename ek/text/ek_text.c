@@ -172,10 +172,10 @@ bool ek_text_glyph_metrics(ek_text_t *t, ek_font_h font, u32 glyph, ek_glyph_met
   return ek_tt_glyph_metrics(f->tt, glyph, out);
 }
 
-bool ek_text_math_constants(ek_text_t *t, ek_font_h font, ek_math_constants_t *out) {
+bool ek_text_math_constants(ek_text_t *t, ek_font_h font, ek_latex_constants_t *out) {
   ek_text_font_t *f = ek_text_font(t, font);
   if (!f || !f->tt->math_consts.present) {
-    *out = (ek_math_constants_t){0};
+    *out = (ek_latex_constants_t){0};
     return false;
   }
   *out = f->tt->math_consts;
@@ -192,15 +192,15 @@ bool ek_text_math_accent_x(ek_text_t *t, ek_font_h font, u32 glyph, f32 *out_x) 
   return f ? ek_tt_math_accent_x(f->tt, glyph, out_x) : false;
 }
 
-u32 ek_text_math_variants(ek_text_t *t, ek_font_h font, u32 glyph, bool vertical, ek_math_variant_t *out, u32 cap) {
+u32 ek_text_math_variants(ek_text_t *t, ek_font_h font, u32 glyph, bool vertical, ek_latex_variant_t *out, u32 cap) {
   ek_text_font_t *f = ek_text_font(t, font);
   return f ? ek_tt_math_variants(f->tt, glyph, vertical, out, cap) : 0u;
 }
 
-bool ek_text_math_assembly(ek_text_t *t, ek_font_h font, u32 glyph, bool vertical, ek_math_assembly_t *out) {
+bool ek_text_math_assembly(ek_text_t *t, ek_font_h font, u32 glyph, bool vertical, ek_latex_assembly_t *out) {
   ek_text_font_t *f = ek_text_font(t, font);
   if (!f) {
-    *out = (ek_math_assembly_t){0};
+    *out = (ek_latex_assembly_t){0};
     return false;
   }
   return ek_tt_math_assembly(f->tt, glyph, vertical, out);

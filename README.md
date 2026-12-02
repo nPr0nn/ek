@@ -80,7 +80,7 @@ own code. Develop with `-verification`: C hides its worst bugs until a sanitizer
 git clone https://github.com/nPr0nn/ek.git
 cd ek
 clang build.c -o build
-./build run 25_math
+./build run 25_latex
 ./build list                # all of them
 ./build test                # the unit tests
 ```
@@ -89,7 +89,7 @@ You need:
 
 - **clang**, and **[slangc](https://github.com/shader-slang/slang/releases)** (the Slang shader compiler) on `PATH`
   or in `tools/bin/`;
-- **Linux:** nothing else to build (the headers ek needs are in `ek/vendors` or declared where they are used); to
+- **Linux:** nothing else to build (the headers ek needs are in `ek/_vendors` or declared where they are used); to
   run, a GPU driver with Vulkan 1.3. X11 or Wayland, Vulkan, PipeWire or ALSA are loaded when the program starts;
 - **for the web:** `wasm-ld` (part of LLVM's lld), and a browser with WebGPU;
 - **for Windows, from Linux:** `lld-link`, `llvm-rc` and, for ARM64, `llvm-dlltool` (LLVM), and Wine's development
@@ -138,20 +138,20 @@ ek/            the engine: all a game needs
   ek_engine.c  the unity root, and the list of parts you can leave out
   builder/     the build system
   shaders/     Slang sources
-  vendors/     third-party code and fonts
+  _vendors/     third-party code and fonts
 samples/       small programs, one per feature
 tests/         unit tests, replays, builder checks
 tools/         asset cooker, web server, demo renderer
 build.c        what there is to build here
 ```
 
-To strip it, build with `-DEK_NO_VIDEO` or `-DEK_NO_MATH` and delete those folders; the top of
+To strip it, build with `-DEK_NO_VIDEO` or `-DEK_NO_LATEX` and delete those folders; the top of
 [`ek/ek_engine.c`](ek/ek_engine.c) says which.
 
 ## Licence
 
 ek is under the [MIT licence](LICENSE).
 
-Third-party code and fonts keep their own licences, listed in [`ek/vendors/VENDORS.md`](ek/vendors/VENDORS.md). The
+Third-party code and fonts keep their own licences, listed in [`ek/_vendors/VENDORS.md`](ek/_vendors/VENDORS.md). The
 built-in fonts are Noto (SIL Open Font License) and Latin Modern Math (GUST Font License). The emoji used as test
 data are [Twemoji](tests/data/twemoji/README.md) (CC BY 4.0): they don't ship with games.

@@ -212,7 +212,7 @@ typedef struct {
   };
 } ek_mix_cmd_t;
 
-// A ring the game pushes PCM into (raylib's UpdateAudioStream).
+// A ring the game pushes PCM into.
 typedef struct {
   f32 *data;
   u32 capacity; // frames, a power of two

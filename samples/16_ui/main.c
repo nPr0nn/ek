@@ -577,8 +577,8 @@ void ek_game_frame(ek_t *e, void *state) {
   }
   if (ek_ui_modal_begin(ui, sp_str_lit("About ek ui"), 380)) {
     ek_ui_heading(ui, sp_str_lit("ek ui"));
-    ek_ui_text_weak(ui, sp_str_lit("An immediate-mode UI with a retained cache: Ryan Fleury's model, clay's layout, "
-                                   "raddebugger's look, for tools and games alike."));
+    ek_ui_text_weak(ui, sp_str_lit("An immediate-mode UI with a retained cache: flexible layout and a flat, "
+                                   "dense look, for tools and games alike."));
     EK_UI_ROW(ui, .width = EK_UI_GROW()) {
       ek_ui_spacer(ui);
       if (ek_ui_button_accent(ui, sp_str_lit("Close")).clicked) ek_ui_popup_close(ui);

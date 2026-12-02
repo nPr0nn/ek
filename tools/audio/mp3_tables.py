@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Makes ek/audio/ek_mp3_tables.h, the MP3 standard's tables our encoder needs,
-from the ones in the decoder we vendor (ek/vendors/dr/dr_mp3.h): the Huffman
+from the ones in the decoder we vendor (ek/_vendors/dr/dr_mp3.h): the Huffman
 codes by walking its decoding tables, the filter bank's window from its
 synthesis window, the scale factor bands as they are. What the encoder writes
 is then what that decoder reads. Run from the repository's root:
@@ -9,7 +9,7 @@ is then what that decoder reads. Run from the repository's root:
 """
 import re
 
-src = open('ek/vendors/dr/dr_mp3.h').read()
+src = open('ek/_vendors/dr/dr_mp3.h').read()
 
 def ints(name):
     m = re.search(re.escape(name) + r'\s*(?:\[[^=]*\])*\s*=\s*\{(.*?)\};', src, re.S)
@@ -34,7 +34,7 @@ def walk(base):
     level(5, 0, 0, 0)
     return codes
 
-out = ["// Made by tools/audio/mp3_tables.py from the decoder's tables (ek/vendors/dr/dr_mp3.h). Don't edit.", "",
+out = ["// Made by tools/audio/mp3_tables.py from the decoder's tables (ek/_vendors/dr/dr_mp3.h). Don't edit.", "",
        "#ifndef EK_MP3_TABLES_H", "#define EK_MP3_TABLES_H", "", '#include "base/ek_base.h"', "",
        "// Huffman tables 1 to 15 (and 16 and 24 for the ones with linbits): values 0..max in x and y, code and length at",
        "// first + x * (max + 1) + y."]

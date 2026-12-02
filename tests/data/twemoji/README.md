@@ -1,6 +1,6 @@
 # Twemoji (test data only)
 
-Colour emoji for the engine's tests and samples: never shipped with the engine (`ek/vendors/fonts/` is what ships).
+Colour emoji for the engine's tests and samples: never shipped with the engine (`ek/_vendors/fonts/` is what ships).
 
 - `Twemoji.Mozilla.ttf`: Mozilla's COLRv0 build of Twemoji, v0.7.0
   (https://github.com/mozilla/twemoji-colr/releases/tag/v0.7.0), sha256

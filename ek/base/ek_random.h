@@ -28,14 +28,13 @@ u64  ek_rng_u64(ek_rng_t *rng);
 f32  ek_rng_f32(ek_rng_t *rng);                    // [0, 1), 24 bits
 f64  ek_rng_f64(ek_rng_t *rng);                    // [0, 1), 53 bits
 u32  ek_rng_below(ek_rng_t *rng, u32 bound);       // [0, bound), unbiased; 0 when bound is 0
-s32  ek_rng_range(ek_rng_t *rng, s32 lo, s32 hi);  // [lo, hi], both included (raylib's GetRandomValue)
+s32  ek_rng_range(ek_rng_t *rng, s32 lo, s32 hi);  // [lo, hi], both included
 f32  ek_rng_range_f32(ek_rng_t *rng, f32 lo, f32 hi); // [lo, hi)
 bool ek_rng_chance(ek_rng_t *rng, f32 probability);
 
 // Fisher-Yates over count items of size bytes each.
 void ek_rng_shuffle(ek_rng_t *rng, void *items, u64 count, u64 size);
-// count distinct values from [lo, hi] in random order, in arena (raylib's
-// LoadRandomSequence). scratch only during the call. NULL when count is more
+// count distinct values from [lo, hi] in random order, in arena. scratch only during the call. NULL when count is more
 // than the range holds.
 s32 *ek_rng_sample(ek_rng_t *rng, ek_arena_t *arena, ek_arena_t *scratch, u32 count, s32 lo, s32 hi);
 

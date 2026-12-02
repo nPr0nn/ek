@@ -1,7 +1,7 @@
-// Sample 21: the UI for apps. CUI's demos rebuilt with ek_ui as one app with four pages:
+// Sample 21: the UI for apps: one app with four pages:
 //   Overview   metrics, a revenue chart, a donut, a sortable table of orders
 //   Inbox      messages, a reading pane, compose in a modal
-//   Components cards of CUI's component page: forms, toggles, a calendar,
+//   Components cards of a component page: forms, toggles, a calendar,
 //              charts, reviewers, a progress ring, chips, an alert, stars
 //   Settings   a profile, the theme and accent, notifications, a danger zone
 // The look is a theme made here (an app look: rounder, roomier, Noto Sans),
@@ -456,7 +456,7 @@ static void inbox_page(ek_ui_t *ui, app_t *s, ek_arena_t *frame) {
 }
 
 // ---------------------------------------------------------------------------
-// Components: CUI's component page, card by card.
+// Components: a component page, card by card.
 
 // A setting with a sentence under it and a switch on the right.
 static void toggle_row(ek_ui_t *ui, const char *title, const char *note, bool *on) {

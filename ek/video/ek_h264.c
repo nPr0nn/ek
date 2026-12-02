@@ -1,4 +1,4 @@
-// H.264 encoding (ek_video.h) over minih264e (vendors/minih264, CC0): the
+// H.264 encoding (ek_video.h) over minih264e (_vendors/minih264, CC0): the
 // only file that includes it. Its memory is the caller's (sized by
 // H264E_sizeof, from the arena), so it allocates nothing itself. A constant
 // quantizer (qp_min = qp_max) gives an even quality: demos don't stream, so

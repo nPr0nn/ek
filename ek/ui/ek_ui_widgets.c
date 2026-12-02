@@ -546,7 +546,7 @@ static void ek_ui_scrollbar(ek_ui_t *ui, ek_ui_box_t *box, u32 axis) {
   ek_ui_box_end(ui);
 }
 
-// raddebugger's edge fades: a shadow at an edge with more content beyond it,
+// Edge fades: a shadow at an edge with more content beyond it,
 // easing in and out, over the content (no room taken, no mouse).
 static void ek_ui_scroll_fades(ek_ui_t *ui, ek_ui_box_t *box, u32 axis) {
   const ek_ui_theme_t *t = ek_ui_theme(ui);

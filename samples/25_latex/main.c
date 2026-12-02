@@ -5,7 +5,7 @@
 //   1. Formula Morphs  — Write, TransformMatchingTex (\ek{key} + LCS), Replace, gallery
 //   2. Shape <-> Text  — Star <-> "ek math" <-> Euler's identity <-> Circle
 //   3. 3D Mesh <-> 2D  — Live 3D Torus morphing into a 2D Star & extruded \pi, plus 3D->2D silhouette morph
-//   4. LaTeX Studio    — Live editable LaTeX input with ek_ui_math preview & error highlight
+//   4. LaTeX Studio    — Live editable LaTeX input with ek_ui_latex preview & error highlight
 //
 // Controls: Space play/pause, Left/Right scrub, Home the start, 1-4 switch tabs, H hide UI; the wheel zooms about the mouse
 // (glyphs stay exact while they morph), right or middle drag pans, Z resets the view; F9 (or the bar's
@@ -20,7 +20,7 @@ typedef struct {
   f32 t;
   bool paused, hide_ui;
   // Tab 1: cached math layouts
-  ek_math_layout_t euler, pyth_a, pyth_b, quad_a, quad_b, gauss, basel, matrix;
+  ek_latex_layout_t euler, pyth_a, pyth_b, quad_a, quad_b, gauss, basel, matrix;
   // Tab 2: Shape <-> Text <-> Formula morphs
   ek_shape_t star_shape, text_shape, math_shape, circle_shape;
   ek_morph_t m_star_text, m_text_math, m_math_circle, m_circle_star;
@@ -101,15 +101,15 @@ void *ek_game_init(ek_t *e) {
 
   // Preload Latin Modern Math & cache Tab 1 layouts.
   ek_font_math(e);
-  ek_math_style_t def = { .size = 64.0f, .color = INK };
-  s->euler  = ek_math_layout(e, ek_arena(e), sp_str_lit("\\color{cyan}e^{\\color{gold}i\\pi} \\color{white}+ 1 = 0"), &def);
-  s->pyth_a = ek_math_layout(e, ek_arena(e), sp_str_lit("\\ek{a}{\\color{cyan}a^2} + \\ek{b}{\\color{pink}b^2} = \\ek{c}{\\color{gold}c^2}"), &def);
-  s->pyth_b = ek_math_layout(e, ek_arena(e), sp_str_lit("\\ek{c}{\\color{gold}c} = \\sqrt{\\ek{a}{\\color{cyan}a^2} + \\ek{b}{\\color{pink}b^2}}"), &def);
-  s->quad_a = ek_math_layout(e, ek_arena(e), sp_str_lit("\\ek{a}{a}\\ek{x}{x}^2 + \\ek{b}{b}x + \\ek{c}{c} = 0"), &def);
-  s->quad_b = ek_math_layout(e, ek_arena(e), sp_str_lit("\\ek{x}{x} = \\frac{-\\ek{b}{b} \\pm \\sqrt{b^2 - 4\\ek{a}{a}\\ek{c}{c}}}{2a}"), &def);
-  s->gauss  = ek_math_layout(e, ek_arena(e), sp_str_lit("\\int_{-\\infty}^{\\infty} e^{-x^2}\\,dx = \\sqrt{\\pi}"), &def);
-  s->basel  = ek_math_layout(e, ek_arena(e), sp_str_lit("\\sum_{n=1}^{\\infty} \\frac{1}{n^2} = \\frac{\\pi^2}{6}"), &def);
-  s->matrix = ek_math_layout(e, ek_arena(e), sp_str_lit("R(\\theta) = \\begin{pmatrix} \\cos\\theta & -\\sin\\theta \\\\ \\sin\\theta & \\cos\\theta \\end{pmatrix}"), &def);
+  ek_latex_style_t def = { .size = 64.0f, .color = INK };
+  s->euler  = ek_latex_layout(e, ek_arena(e), sp_str_lit("\\color{cyan}e^{\\color{gold}i\\pi} \\color{white}+ 1 = 0"), &def);
+  s->pyth_a = ek_latex_layout(e, ek_arena(e), sp_str_lit("\\ek{a}{\\color{cyan}a^2} + \\ek{b}{\\color{pink}b^2} = \\ek{c}{\\color{gold}c^2}"), &def);
+  s->pyth_b = ek_latex_layout(e, ek_arena(e), sp_str_lit("\\ek{c}{\\color{gold}c} = \\sqrt{\\ek{a}{\\color{cyan}a^2} + \\ek{b}{\\color{pink}b^2}}"), &def);
+  s->quad_a = ek_latex_layout(e, ek_arena(e), sp_str_lit("\\ek{a}{a}\\ek{x}{x}^2 + \\ek{b}{b}x + \\ek{c}{c} = 0"), &def);
+  s->quad_b = ek_latex_layout(e, ek_arena(e), sp_str_lit("\\ek{x}{x} = \\frac{-\\ek{b}{b} \\pm \\sqrt{b^2 - 4\\ek{a}{a}\\ek{c}{c}}}{2a}"), &def);
+  s->gauss  = ek_latex_layout(e, ek_arena(e), sp_str_lit("\\int_{-\\infty}^{\\infty} e^{-x^2}\\,dx = \\sqrt{\\pi}"), &def);
+  s->basel  = ek_latex_layout(e, ek_arena(e), sp_str_lit("\\sum_{n=1}^{\\infty} \\frac{1}{n^2} = \\frac{\\pi^2}{6}"), &def);
+  s->matrix = ek_latex_layout(e, ek_arena(e), sp_str_lit("R(\\theta) = \\begin{pmatrix} \\cos\\theta & -\\sin\\theta \\\\ \\sin\\theta & \\cos\\theta \\end{pmatrix}"), &def);
 
   // Tab 2: Shape <-> Text <-> Formula morphs centred at (640, 360).
   ek_vec2_t mid = { STAGE_W * 0.5f, 360.0f };
@@ -118,7 +118,7 @@ void *ek_game_init(ek_t *e) {
                                      &(ek_text_style_t){ .font = ek_font_builtin(e, EK_FONT_SANS_BOLD), .size = 128.0f });
   center_shape(&s->text_shape, mid);
   s->math_shape = ek_shape_from_math(e, ek_arena(e), sp_str_lit("e^{i\\pi} + 1 = 0"), (ek_vec2_t){0},
-                                     &(ek_math_style_t){ .size = 112.0f });
+                                     &(ek_latex_style_t){ .size = 112.0f });
   center_shape(&s->math_shape, mid);
   s->circle_shape = ek_shape_make(ek_arena(e), 64);
   ek_shape_circle(&s->circle_shape, mid, 120.0f);
@@ -132,7 +132,7 @@ void *ek_game_init(ek_t *e) {
   s->torus_data = ek_mesh_gen_torus(ek_arena(e), 1.15f, 0.40f, 28, 16);
   ek_shape_t star2d = make_star(ek_arena(e), (ek_vec2_t){ 0, 0 }, 1.55f, 0.65f, 5u);
   s->star_3d_data = ek_mesh_data_from_shape(ek_arena(e), &star2d, 1.0f, 0.08f);
-  ek_shape_t pi2d = ek_shape_from_math(e, ek_arena(e), sp_str_lit("\\pi"), (ek_vec2_t){0}, &(ek_math_style_t){ .size = 2.6f });
+  ek_shape_t pi2d = ek_shape_from_math(e, ek_arena(e), sp_str_lit("\\pi"), (ek_vec2_t){0}, &(ek_latex_style_t){ .size = 2.6f });
   s->pi_3d_data = ek_mesh_data_from_shape(ek_arena(e), &pi2d, 1.0f, 0.24f);
 
   s->mm_torus_star = ek_mesh_morph_make(ek_arena(e), &s->torus_data, &s->star_3d_data);
@@ -164,9 +164,9 @@ void *ek_game_init(ek_t *e) {
   return s;
 }
 
-static void draw_centered_math(ek_t *e, const ek_math_layout_t *lay, ek_vec2_t center, f32 size) {
+static void draw_centered_math(ek_t *e, const ek_latex_layout_t *lay, ek_vec2_t center, f32 size) {
   f32 w = lay->width * size, h = (lay->ascent + lay->descent) * size;
-  ek_draw_math_layout(e, lay, (ek_vec2_t){ center.x - w * 0.5f, center.y - h * 0.5f }, &(ek_math_style_t){ .size = size });
+  ek_draw_latex_layout(e, lay, (ek_vec2_t){ center.x - w * 0.5f, center.y - h * 0.5f }, &(ek_latex_style_t){ .size = size });
 }
 
 static void draw_tab_formulas(ek_t *e, math_demo_t *s) {
@@ -192,21 +192,21 @@ static void draw_tab_formulas(ek_t *e, math_demo_t *s) {
   if (t >= s0 && t < s1) {
     label = "EK_MORPH_WRITE — Euler's Identity (outlines write in, then Slug fill)";
     f32 w = s->euler.width * sz, h = (s->euler.ascent + s->euler.descent) * sz;
-    ek_draw_math_morph(e, NULL, &s->euler, (ek_vec2_t){ (STAGE_W - w) * 0.5f, 320.0f - h * 0.5f },
-                       &(ek_math_style_t){ .size = sz, .color = INK }, w_euler, EK_MORPH_WRITE);
+    ek_draw_latex_morph(e, NULL, &s->euler, (ek_vec2_t){ (STAGE_W - w) * 0.5f, 320.0f - h * 0.5f },
+                       &(ek_latex_style_t){ .size = sz, .color = INK }, w_euler, EK_MORPH_WRITE);
   } else if (t >= s1 && t < s2) {
     label = "EK_MORPH_MATCH — Pythagoras (TransformMatchingTex with \\ek{key} tags)";
     f32 w = (s->pyth_a.width + (s->pyth_b.width - s->pyth_a.width) * m_pyth) * sz;
     f32 h = ((s->pyth_a.ascent + s->pyth_a.descent) + ((s->pyth_b.ascent + s->pyth_b.descent) - (s->pyth_a.ascent + s->pyth_a.descent)) * m_pyth) * sz;
-    ek_draw_math_morph(e, &s->pyth_a, &s->pyth_b, (ek_vec2_t){ (STAGE_W - w) * 0.5f, 320.0f - h * 0.5f },
-                       &(ek_math_style_t){ .size = sz, .color = INK }, m_pyth, EK_MORPH_MATCH);
+    ek_draw_latex_morph(e, &s->pyth_a, &s->pyth_b, (ek_vec2_t){ (STAGE_W - w) * 0.5f, 320.0f - h * 0.5f },
+                       &(ek_latex_style_t){ .size = sz, .color = INK }, m_pyth, EK_MORPH_MATCH);
   } else if (t >= s2 && t < s3) {
     label = "EK_MORPH_MATCH — Quadratic Formula Derivation";
     f32 qsz = 66.0f;
     f32 w = (s->quad_a.width + (s->quad_b.width - s->quad_a.width) * m_quad) * qsz;
     f32 h = ((s->quad_a.ascent + s->quad_a.descent) + ((s->quad_b.ascent + s->quad_b.descent) - (s->quad_a.ascent + s->quad_a.descent)) * m_quad) * qsz;
-    ek_draw_math_morph(e, &s->quad_a, &s->quad_b, (ek_vec2_t){ (STAGE_W - w) * 0.5f, 320.0f - h * 0.5f },
-                       &(ek_math_style_t){ .size = qsz, .color = INK }, m_quad, EK_MORPH_MATCH);
+    ek_draw_latex_morph(e, &s->quad_a, &s->quad_b, (ek_vec2_t){ (STAGE_W - w) * 0.5f, 320.0f - h * 0.5f },
+                       &(ek_latex_style_t){ .size = qsz, .color = INK }, m_quad, EK_MORPH_MATCH);
   } else {
     label = "OpenType MATH Gallery — Stretchy integrals, display limits, matrices";
     draw_centered_math(e, &s->gauss,  (ek_vec2_t){ 340.0f, 250.0f }, 52.0f);
@@ -292,7 +292,7 @@ static void draw_tab_mesh_2d(ek_t *e, math_demo_t *s, const ek_camera2d_t *fit) 
   ek_mat4_t mvp = ek_mat4_mul(ek_mat4_mul(ek_camera3d_projection(&s->cam3d, aspect), ek_camera3d_view(&s->cam3d)), model);
   ek_shape_t proj2d = ek_shape_from_mesh(temp.arena, &s->torus_data, mvp, vp2d);
   ek_shape_t target_math = ek_shape_from_math(e, temp.arena, sp_str_lit("\\pi r^2"), (ek_vec2_t){0},
-                                              &(ek_math_style_t){ .size = 110.0f });
+                                              &(ek_latex_style_t){ .size = 110.0f });
   center_shape(&target_math, (ek_vec2_t){ vp2d.x + vp2d.width * 0.5f, vp2d.y + vp2d.height * 0.5f });
   f32 mt = 0.5f - 0.5f * ek_cosf(s->t * 1.1f);
   ek_draw_shape_morph(e, &proj2d, &target_math, mt, &(ek_shape_style_t){
@@ -309,12 +309,12 @@ static void draw_tab_mesh_2d(ek_t *e, math_demo_t *s, const ek_camera2d_t *fit) 
 
 static void draw_tab_studio(ek_t *e, math_demo_t *s) {
   sp_str_t tex = sp_cstr_as_str(s->live_tex);
-  ek_math_style_t st = { .size = s->live_size, .color = INK };
+  ek_latex_style_t st = { .size = s->live_size, .color = INK };
   ek_vec2_t sz = ek_measure_math(e, tex, &st);
   ek_draw_rect_pro(e, (ek_rect_t){ 80.0f, 110.0f, 1120.0f, 270.0f }, &(ek_shape_style_t){
     .color = EK_COLOR(0x18, 0x1b, 0x26, 255), .radius = 12.0f,
   });
-  ek_draw_math_pro(e, tex, (ek_vec2_t){ 640.0f - sz.x * 0.5f, 245.0f - sz.y * 0.5f }, &st);
+  ek_draw_latex_pro(e, tex, (ek_vec2_t){ 640.0f - sz.x * 0.5f, 245.0f - sz.y * 0.5f }, &st);
 }
 
 // The studio's presets.
@@ -451,8 +451,8 @@ void ek_game_frame(ek_t *e, void *state) {
           }
         }
         EK_UI_BOX(ui, "inline_row", .direction = EK_UI_ROW, .gap = 12, .align_y = EK_UI_ALIGN_CENTER) {
-          ek_ui_text_weak(ui, sp_str_lit("Inline ek_ui_math widget:"));
-          ek_ui_math(ui, sp_str_lit("preview"), sp_cstr_as_str(s->live_tex), 24.0f, YELLOW);
+          ek_ui_text_weak(ui, sp_str_lit("Inline ek_ui_latex widget:"));
+          ek_ui_latex(ui, sp_str_lit("preview"), sp_cstr_as_str(s->live_tex), 24.0f, YELLOW);
         }
         ek_ui_slider(ui, sp_str_lit("Preview Size"), &s->live_size, 24.0f, 96.0f);
       }

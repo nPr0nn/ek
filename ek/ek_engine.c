@@ -7,8 +7,8 @@
 //
 // Parts a game can leave out (./build -DEK_NO_VIDEO ...), and then delete:
 //   EK_NO_VIDEO  capture and playback: ek/video, api/ek_capture_api.c, api/ek_video_api.c,
-//                gpu/vulkan/ek_gpu_vulkan_video.c, vendors/minih264, vendors/pl_mpeg
-//   EK_NO_MATH   LaTeX math: ek/math/*.c, api/ek_math_api.c, vendors/fonts/latinmodern-math.otf
+//                gpu/vulkan/ek_gpu_vulkan_video.c, _vendors/minih264, _vendors/pl_mpeg
+//   EK_NO_LATEX  LaTeX math: ek/text/latex/*.c, api/ek_latex_api.c, _vendors/fonts/latinmodern-math.otf
 
 // L1 base and the L0 interface
 #include "base/ek_base.h"
@@ -89,10 +89,10 @@
 #include "vector/ek_shape.c"
 #include "vector/ek_morph.c"
 #include "vector/ek_svg.c"
-#include "math/ek_math_typeset.h"
-#if !defined(EK_NO_MATH)
-  #include "math/ek_math_parse.c"
-  #include "math/ek_math_layout.c"
+#include "text/latex/ek_latex.h"
+#if !defined(EK_NO_LATEX)
+  #include "text/latex/ek_latex_parse.c"
+  #include "text/latex/ek_latex_layout.c"
 #endif
 #include "anim/ek_anim.h"
 #include "anim/ek_anim.c"
@@ -209,8 +209,8 @@
     #include "api/ek_video_api.c"
   #endif
   #include "api/ek_3d_api.c"
-  #if !defined(EK_NO_MATH)
-    #include "api/ek_math_api.c"
+  #if !defined(EK_NO_LATEX)
+    #include "api/ek_latex_api.c"
   #endif
   #include "api/ek_model_api.c"
 

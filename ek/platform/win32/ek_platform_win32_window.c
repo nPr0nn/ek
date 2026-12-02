@@ -53,7 +53,7 @@ struct ek_win32_window {
 };
 
 // ---------------------------------------------------------------------------
-// Keys, by scancode: physical positions, whatever the layout (GLFW's table).
+// Keys, by scancode: physical positions, whatever the layout.
 static const ek_key_t ek_win32_keys[EK_WIN32_SCANCODES] = {
   [0x001] = EK_KEY_ESCAPE,
   [0x002] = EK_KEY_1, [0x003] = EK_KEY_2, [0x004] = EK_KEY_3, [0x005] = EK_KEY_4, [0x006] = EK_KEY_5,

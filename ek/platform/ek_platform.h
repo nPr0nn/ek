@@ -164,7 +164,7 @@ typedef enum {
 typedef struct {
   sp_str_t title;
   u32 width, height;         // client area
-  // Fixed size unless resizable, like raylib and karl2d: tiling window
+  // Fixed size unless resizable: tiling window
   // managers float and center a fixed-size window rather than tile it. Our
   // own size requests still work on it. Limits only apply when resizable.
   bool resizable;

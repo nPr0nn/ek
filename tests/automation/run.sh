@@ -242,8 +242,8 @@ check "24 video playback advances frames" "! cmp -s $TMP/s24_1_a.png $TMP/s24_1_
 # formula morphs, a 3D mesh morph, the LaTeX studio.
 for i in 1 2; do
   lanes=$([[ $i == 1 ]] && echo 1 || echo "$ALL")
-  sed "s#SHOT#$TMP/s25_$i#" tests/automation/25_math.ekin > "$TMP/25_$i.ekin"
-  EK_LANES=$lanes EK_HEADLESS=1 EK_REPLAY="$TMP/25_$i.ekin" "$OUT/25_math" > "$TMP/25_$i.log" 2>&1
+  sed "s#SHOT#$TMP/s25_$i#" tests/automation/25_latex.ekin > "$TMP/25_$i.ekin"
+  EK_LANES=$lanes EK_HEADLESS=1 EK_REPLAY="$TMP/25_$i.ekin" "$OUT/25_latex" > "$TMP/25_$i.log" 2>&1
 done
 check "25 math runs clean" "[[ -s $TMP/s25_1_f.png ]] && ! grep -qiE 'error|validation|sanitizer|warn|fatal' $TMP/25_1.log"
 same25=1

@@ -1,206 +1,206 @@
-// Pure L2 LaTeX math parser (ek_math_typeset.h).
-// Recursive descent with bounded depth (EK_MATH_TS_MAX_DEPTH), arena-only,
+// Pure L2 LaTeX math parser (ek_latex.h).
+// Recursive descent with bounded depth (EK_LATEX_TS_MAX_DEPTH), arena-only,
 // zero mutable globals. Parse errors return NULL and populate *out_error so
-// ek_math_typeset renders the source in red rather than failing silently.
+// ek_latex_typeset renders the source in red rather than failing silently.
 
 typedef struct {
   const char *name;
   u32 cp;
-  ek_math_atom_class_t cls;
+  ek_latex_atom_class_t cls;
   bool big_limits; // true: display limits above/below by default (\sum, \prod, \bigcup...)
-} ek_math_sym_t;
+} ek_latex_sym_t;
 
-static const ek_math_sym_t EK_MATH_SYMS[] = {
+static const ek_latex_sym_t EK_LATEX_SYMS[] = {
   // Lowercase Greek (Unicode Mathematical Italic Greek so variables look right in math mode)
-  { "alpha",      0x1D6FC, EK_MATH_ATOM_ORD, false },
-  { "beta",       0x1D6FD, EK_MATH_ATOM_ORD, false },
-  { "gamma",      0x1D6FE, EK_MATH_ATOM_ORD, false },
-  { "delta",      0x1D6FF, EK_MATH_ATOM_ORD, false },
-  { "epsilon",    0x1D716, EK_MATH_ATOM_ORD, false },
-  { "varepsilon", 0x1D700, EK_MATH_ATOM_ORD, false },
-  { "zeta",       0x1D701, EK_MATH_ATOM_ORD, false },
-  { "eta",        0x1D702, EK_MATH_ATOM_ORD, false },
-  { "theta",      0x1D703, EK_MATH_ATOM_ORD, false },
-  { "vartheta",   0x1D717, EK_MATH_ATOM_ORD, false },
-  { "iota",       0x1D704, EK_MATH_ATOM_ORD, false },
-  { "kappa",      0x1D705, EK_MATH_ATOM_ORD, false },
-  { "lambda",     0x1D706, EK_MATH_ATOM_ORD, false },
-  { "mu",         0x1D707, EK_MATH_ATOM_ORD, false },
-  { "nu",         0x1D708, EK_MATH_ATOM_ORD, false },
-  { "xi",         0x1D709, EK_MATH_ATOM_ORD, false },
-  { "pi",         0x1D70B, EK_MATH_ATOM_ORD, false },
-  { "varpi",      0x1D71B, EK_MATH_ATOM_ORD, false },
-  { "rho",        0x1D70C, EK_MATH_ATOM_ORD, false },
-  { "varrho",     0x1D71A, EK_MATH_ATOM_ORD, false },
-  { "sigma",      0x1D70E, EK_MATH_ATOM_ORD, false },
-  { "varsigma",   0x1D70D, EK_MATH_ATOM_ORD, false },
-  { "tau",        0x1D70F, EK_MATH_ATOM_ORD, false },
-  { "upsilon",    0x1D710, EK_MATH_ATOM_ORD, false },
-  { "phi",        0x1D719, EK_MATH_ATOM_ORD, false },
-  { "varphi",     0x1D711, EK_MATH_ATOM_ORD, false },
-  { "chi",        0x1D712, EK_MATH_ATOM_ORD, false },
-  { "psi",        0x1D713, EK_MATH_ATOM_ORD, false },
-  { "omega",      0x1D714, EK_MATH_ATOM_ORD, false },
+  { "alpha",      0x1D6FC, EK_LATEX_ATOM_ORD, false },
+  { "beta",       0x1D6FD, EK_LATEX_ATOM_ORD, false },
+  { "gamma",      0x1D6FE, EK_LATEX_ATOM_ORD, false },
+  { "delta",      0x1D6FF, EK_LATEX_ATOM_ORD, false },
+  { "epsilon",    0x1D716, EK_LATEX_ATOM_ORD, false },
+  { "varepsilon", 0x1D700, EK_LATEX_ATOM_ORD, false },
+  { "zeta",       0x1D701, EK_LATEX_ATOM_ORD, false },
+  { "eta",        0x1D702, EK_LATEX_ATOM_ORD, false },
+  { "theta",      0x1D703, EK_LATEX_ATOM_ORD, false },
+  { "vartheta",   0x1D717, EK_LATEX_ATOM_ORD, false },
+  { "iota",       0x1D704, EK_LATEX_ATOM_ORD, false },
+  { "kappa",      0x1D705, EK_LATEX_ATOM_ORD, false },
+  { "lambda",     0x1D706, EK_LATEX_ATOM_ORD, false },
+  { "mu",         0x1D707, EK_LATEX_ATOM_ORD, false },
+  { "nu",         0x1D708, EK_LATEX_ATOM_ORD, false },
+  { "xi",         0x1D709, EK_LATEX_ATOM_ORD, false },
+  { "pi",         0x1D70B, EK_LATEX_ATOM_ORD, false },
+  { "varpi",      0x1D71B, EK_LATEX_ATOM_ORD, false },
+  { "rho",        0x1D70C, EK_LATEX_ATOM_ORD, false },
+  { "varrho",     0x1D71A, EK_LATEX_ATOM_ORD, false },
+  { "sigma",      0x1D70E, EK_LATEX_ATOM_ORD, false },
+  { "varsigma",   0x1D70D, EK_LATEX_ATOM_ORD, false },
+  { "tau",        0x1D70F, EK_LATEX_ATOM_ORD, false },
+  { "upsilon",    0x1D710, EK_LATEX_ATOM_ORD, false },
+  { "phi",        0x1D719, EK_LATEX_ATOM_ORD, false },
+  { "varphi",     0x1D711, EK_LATEX_ATOM_ORD, false },
+  { "chi",        0x1D712, EK_LATEX_ATOM_ORD, false },
+  { "psi",        0x1D713, EK_LATEX_ATOM_ORD, false },
+  { "omega",      0x1D714, EK_LATEX_ATOM_ORD, false },
   // Uppercase Greek (upright by TeX convention)
-  { "Gamma",      0x0393, EK_MATH_ATOM_ORD, false },
-  { "Delta",      0x0394, EK_MATH_ATOM_ORD, false },
-  { "Theta",      0x0398, EK_MATH_ATOM_ORD, false },
-  { "Lambda",     0x039B, EK_MATH_ATOM_ORD, false },
-  { "Xi",         0x039E, EK_MATH_ATOM_ORD, false },
-  { "Pi",         0x03A0, EK_MATH_ATOM_ORD, false },
-  { "Sigma",      0x03A3, EK_MATH_ATOM_ORD, false },
-  { "Upsilon",    0x03A5, EK_MATH_ATOM_ORD, false },
-  { "Phi",        0x03A6, EK_MATH_ATOM_ORD, false },
-  { "Psi",        0x03A8, EK_MATH_ATOM_ORD, false },
-  { "Omega",      0x03A9, EK_MATH_ATOM_ORD, false },
+  { "Gamma",      0x0393, EK_LATEX_ATOM_ORD, false },
+  { "Delta",      0x0394, EK_LATEX_ATOM_ORD, false },
+  { "Theta",      0x0398, EK_LATEX_ATOM_ORD, false },
+  { "Lambda",     0x039B, EK_LATEX_ATOM_ORD, false },
+  { "Xi",         0x039E, EK_LATEX_ATOM_ORD, false },
+  { "Pi",         0x03A0, EK_LATEX_ATOM_ORD, false },
+  { "Sigma",      0x03A3, EK_LATEX_ATOM_ORD, false },
+  { "Upsilon",    0x03A5, EK_LATEX_ATOM_ORD, false },
+  { "Phi",        0x03A6, EK_LATEX_ATOM_ORD, false },
+  { "Psi",        0x03A8, EK_LATEX_ATOM_ORD, false },
+  { "Omega",      0x03A9, EK_LATEX_ATOM_ORD, false },
   // Big operators
-  { "sum",        0x2211, EK_MATH_ATOM_OP, true  },
-  { "prod",       0x220F, EK_MATH_ATOM_OP, true  },
-  { "coprod",     0x2210, EK_MATH_ATOM_OP, true  },
-  { "int",        0x222B, EK_MATH_ATOM_OP, false },
-  { "iint",       0x222C, EK_MATH_ATOM_OP, false },
-  { "iiint",      0x222D, EK_MATH_ATOM_OP, false },
-  { "oint",       0x222E, EK_MATH_ATOM_OP, false },
-  { "bigcup",     0x22C3, EK_MATH_ATOM_OP, true  },
-  { "bigcap",     0x22C2, EK_MATH_ATOM_OP, true  },
-  { "bigoplus",   0x2A01, EK_MATH_ATOM_OP, true  },
-  { "bigotimes",  0x2A02, EK_MATH_ATOM_OP, true  },
-  { "bigvee",     0x22C1, EK_MATH_ATOM_OP, true  },
-  { "bigwedge",   0x22C0, EK_MATH_ATOM_OP, true  },
-  { "bigsqcup",   0x2A06, EK_MATH_ATOM_OP, true  },
+  { "sum",        0x2211, EK_LATEX_ATOM_OP, true  },
+  { "prod",       0x220F, EK_LATEX_ATOM_OP, true  },
+  { "coprod",     0x2210, EK_LATEX_ATOM_OP, true  },
+  { "int",        0x222B, EK_LATEX_ATOM_OP, false },
+  { "iint",       0x222C, EK_LATEX_ATOM_OP, false },
+  { "iiint",      0x222D, EK_LATEX_ATOM_OP, false },
+  { "oint",       0x222E, EK_LATEX_ATOM_OP, false },
+  { "bigcup",     0x22C3, EK_LATEX_ATOM_OP, true  },
+  { "bigcap",     0x22C2, EK_LATEX_ATOM_OP, true  },
+  { "bigoplus",   0x2A01, EK_LATEX_ATOM_OP, true  },
+  { "bigotimes",  0x2A02, EK_LATEX_ATOM_OP, true  },
+  { "bigvee",     0x22C1, EK_LATEX_ATOM_OP, true  },
+  { "bigwedge",   0x22C0, EK_LATEX_ATOM_OP, true  },
+  { "bigsqcup",   0x2A06, EK_LATEX_ATOM_OP, true  },
   // Binary operators
-  { "pm",         0x00B1, EK_MATH_ATOM_BIN, false },
-  { "mp",         0x2213, EK_MATH_ATOM_BIN, false },
-  { "times",      0x00D7, EK_MATH_ATOM_BIN, false },
-  { "div",        0x00F7, EK_MATH_ATOM_BIN, false },
-  { "cdot",       0x22C5, EK_MATH_ATOM_BIN, false },
-  { "ast",        0x2217, EK_MATH_ATOM_BIN, false },
-  { "star",       0x22C6, EK_MATH_ATOM_BIN, false },
-  { "circ",       0x2218, EK_MATH_ATOM_BIN, false },
-  { "bullet",     0x2219, EK_MATH_ATOM_BIN, false },
-  { "oplus",      0x2295, EK_MATH_ATOM_BIN, false },
-  { "ominus",     0x2296, EK_MATH_ATOM_BIN, false },
-  { "otimes",     0x2297, EK_MATH_ATOM_BIN, false },
-  { "oslash",     0x2298, EK_MATH_ATOM_BIN, false },
-  { "odot",       0x2299, EK_MATH_ATOM_BIN, false },
-  { "cap",        0x2229, EK_MATH_ATOM_BIN, false },
-  { "cup",        0x222A, EK_MATH_ATOM_BIN, false },
-  { "wedge",      0x2227, EK_MATH_ATOM_BIN, false },
-  { "land",       0x2227, EK_MATH_ATOM_BIN, false },
-  { "vee",        0x2228, EK_MATH_ATOM_BIN, false },
-  { "lor",        0x2228, EK_MATH_ATOM_BIN, false },
-  { "setminus",   0x2216, EK_MATH_ATOM_BIN, false },
-  { "dagger",     0x2020, EK_MATH_ATOM_BIN, false },
-  { "ddagger",    0x2021, EK_MATH_ATOM_BIN, false },
-  { "amalg",      0x2A3F, EK_MATH_ATOM_BIN, false },
+  { "pm",         0x00B1, EK_LATEX_ATOM_BIN, false },
+  { "mp",         0x2213, EK_LATEX_ATOM_BIN, false },
+  { "times",      0x00D7, EK_LATEX_ATOM_BIN, false },
+  { "div",        0x00F7, EK_LATEX_ATOM_BIN, false },
+  { "cdot",       0x22C5, EK_LATEX_ATOM_BIN, false },
+  { "ast",        0x2217, EK_LATEX_ATOM_BIN, false },
+  { "star",       0x22C6, EK_LATEX_ATOM_BIN, false },
+  { "circ",       0x2218, EK_LATEX_ATOM_BIN, false },
+  { "bullet",     0x2219, EK_LATEX_ATOM_BIN, false },
+  { "oplus",      0x2295, EK_LATEX_ATOM_BIN, false },
+  { "ominus",     0x2296, EK_LATEX_ATOM_BIN, false },
+  { "otimes",     0x2297, EK_LATEX_ATOM_BIN, false },
+  { "oslash",     0x2298, EK_LATEX_ATOM_BIN, false },
+  { "odot",       0x2299, EK_LATEX_ATOM_BIN, false },
+  { "cap",        0x2229, EK_LATEX_ATOM_BIN, false },
+  { "cup",        0x222A, EK_LATEX_ATOM_BIN, false },
+  { "wedge",      0x2227, EK_LATEX_ATOM_BIN, false },
+  { "land",       0x2227, EK_LATEX_ATOM_BIN, false },
+  { "vee",        0x2228, EK_LATEX_ATOM_BIN, false },
+  { "lor",        0x2228, EK_LATEX_ATOM_BIN, false },
+  { "setminus",   0x2216, EK_LATEX_ATOM_BIN, false },
+  { "dagger",     0x2020, EK_LATEX_ATOM_BIN, false },
+  { "ddagger",    0x2021, EK_LATEX_ATOM_BIN, false },
+  { "amalg",      0x2A3F, EK_LATEX_ATOM_BIN, false },
   // Relations
-  { "le",         0x2264, EK_MATH_ATOM_REL, false },
-  { "leq",        0x2264, EK_MATH_ATOM_REL, false },
-  { "ge",         0x2265, EK_MATH_ATOM_REL, false },
-  { "geq",        0x2265, EK_MATH_ATOM_REL, false },
-  { "ne",         0x2260, EK_MATH_ATOM_REL, false },
-  { "neq",        0x2260, EK_MATH_ATOM_REL, false },
-  { "equiv",      0x2261, EK_MATH_ATOM_REL, false },
-  { "approx",     0x2248, EK_MATH_ATOM_REL, false },
-  { "sim",        0x223C, EK_MATH_ATOM_REL, false },
-  { "simeq",      0x2243, EK_MATH_ATOM_REL, false },
-  { "cong",       0x2245, EK_MATH_ATOM_REL, false },
-  { "propto",     0x221D, EK_MATH_ATOM_REL, false },
-  { "ll",         0x226A, EK_MATH_ATOM_REL, false },
-  { "gg",         0x226B, EK_MATH_ATOM_REL, false },
-  { "subset",     0x2282, EK_MATH_ATOM_REL, false },
-  { "supset",     0x2283, EK_MATH_ATOM_REL, false },
-  { "subseteq",   0x2286, EK_MATH_ATOM_REL, false },
-  { "supseteq",   0x2287, EK_MATH_ATOM_REL, false },
-  { "in",         0x2208, EK_MATH_ATOM_REL, false },
-  { "ni",         0x220B, EK_MATH_ATOM_REL, false },
-  { "notin",      0x2209, EK_MATH_ATOM_REL, false },
-  { "mid",        0x2223, EK_MATH_ATOM_REL, false },
-  { "parallel",   0x2225, EK_MATH_ATOM_REL, false },
-  { "perp",       0x22A5, EK_MATH_ATOM_REL, false },
-  { "vdash",      0x22A2, EK_MATH_ATOM_REL, false },
-  { "models",     0x22A8, EK_MATH_ATOM_REL, false },
-  { "prec",       0x227A, EK_MATH_ATOM_REL, false },
-  { "succ",       0x227B, EK_MATH_ATOM_REL, false },
-  { "colon",      0x003A, EK_MATH_ATOM_PUNCT, false },
+  { "le",         0x2264, EK_LATEX_ATOM_REL, false },
+  { "leq",        0x2264, EK_LATEX_ATOM_REL, false },
+  { "ge",         0x2265, EK_LATEX_ATOM_REL, false },
+  { "geq",        0x2265, EK_LATEX_ATOM_REL, false },
+  { "ne",         0x2260, EK_LATEX_ATOM_REL, false },
+  { "neq",        0x2260, EK_LATEX_ATOM_REL, false },
+  { "equiv",      0x2261, EK_LATEX_ATOM_REL, false },
+  { "approx",     0x2248, EK_LATEX_ATOM_REL, false },
+  { "sim",        0x223C, EK_LATEX_ATOM_REL, false },
+  { "simeq",      0x2243, EK_LATEX_ATOM_REL, false },
+  { "cong",       0x2245, EK_LATEX_ATOM_REL, false },
+  { "propto",     0x221D, EK_LATEX_ATOM_REL, false },
+  { "ll",         0x226A, EK_LATEX_ATOM_REL, false },
+  { "gg",         0x226B, EK_LATEX_ATOM_REL, false },
+  { "subset",     0x2282, EK_LATEX_ATOM_REL, false },
+  { "supset",     0x2283, EK_LATEX_ATOM_REL, false },
+  { "subseteq",   0x2286, EK_LATEX_ATOM_REL, false },
+  { "supseteq",   0x2287, EK_LATEX_ATOM_REL, false },
+  { "in",         0x2208, EK_LATEX_ATOM_REL, false },
+  { "ni",         0x220B, EK_LATEX_ATOM_REL, false },
+  { "notin",      0x2209, EK_LATEX_ATOM_REL, false },
+  { "mid",        0x2223, EK_LATEX_ATOM_REL, false },
+  { "parallel",   0x2225, EK_LATEX_ATOM_REL, false },
+  { "perp",       0x22A5, EK_LATEX_ATOM_REL, false },
+  { "vdash",      0x22A2, EK_LATEX_ATOM_REL, false },
+  { "models",     0x22A8, EK_LATEX_ATOM_REL, false },
+  { "prec",       0x227A, EK_LATEX_ATOM_REL, false },
+  { "succ",       0x227B, EK_LATEX_ATOM_REL, false },
+  { "colon",      0x003A, EK_LATEX_ATOM_PUNCT, false },
   // Arrows
-  { "to",                 0x2192, EK_MATH_ATOM_REL, false },
-  { "rightarrow",         0x2192, EK_MATH_ATOM_REL, false },
-  { "leftarrow",          0x2190, EK_MATH_ATOM_REL, false },
-  { "gets",               0x2190, EK_MATH_ATOM_REL, false },
-  { "leftrightarrow",     0x2194, EK_MATH_ATOM_REL, false },
-  { "Rightarrow",         0x21D2, EK_MATH_ATOM_REL, false },
-  { "implies",            0x27F9, EK_MATH_ATOM_REL, false },
-  { "Leftarrow",          0x21D0, EK_MATH_ATOM_REL, false },
-  { "Leftrightarrow",     0x21D4, EK_MATH_ATOM_REL, false },
-  { "iff",                0x27FA, EK_MATH_ATOM_REL, false },
-  { "mapsto",             0x21A6, EK_MATH_ATOM_REL, false },
-  { "longrightarrow",     0x27F6, EK_MATH_ATOM_REL, false },
-  { "longleftarrow",      0x27F5, EK_MATH_ATOM_REL, false },
-  { "longleftrightarrow", 0x27F7, EK_MATH_ATOM_REL, false },
-  { "Longrightarrow",     0x27F9, EK_MATH_ATOM_REL, false },
-  { "Longleftarrow",      0x27F8, EK_MATH_ATOM_REL, false },
-  { "Longleftrightarrow", 0x27FA, EK_MATH_ATOM_REL, false },
-  { "uparrow",            0x2191, EK_MATH_ATOM_REL, false },
-  { "downarrow",          0x2193, EK_MATH_ATOM_REL, false },
-  { "updownarrow",        0x2195, EK_MATH_ATOM_REL, false },
-  { "nearrow",            0x2197, EK_MATH_ATOM_REL, false },
-  { "searrow",            0x2198, EK_MATH_ATOM_REL, false },
-  { "swarrow",            0x2199, EK_MATH_ATOM_REL, false },
-  { "nwarrow",            0x2196, EK_MATH_ATOM_REL, false },
+  { "to",                 0x2192, EK_LATEX_ATOM_REL, false },
+  { "rightarrow",         0x2192, EK_LATEX_ATOM_REL, false },
+  { "leftarrow",          0x2190, EK_LATEX_ATOM_REL, false },
+  { "gets",               0x2190, EK_LATEX_ATOM_REL, false },
+  { "leftrightarrow",     0x2194, EK_LATEX_ATOM_REL, false },
+  { "Rightarrow",         0x21D2, EK_LATEX_ATOM_REL, false },
+  { "implies",            0x27F9, EK_LATEX_ATOM_REL, false },
+  { "Leftarrow",          0x21D0, EK_LATEX_ATOM_REL, false },
+  { "Leftrightarrow",     0x21D4, EK_LATEX_ATOM_REL, false },
+  { "iff",                0x27FA, EK_LATEX_ATOM_REL, false },
+  { "mapsto",             0x21A6, EK_LATEX_ATOM_REL, false },
+  { "longrightarrow",     0x27F6, EK_LATEX_ATOM_REL, false },
+  { "longleftarrow",      0x27F5, EK_LATEX_ATOM_REL, false },
+  { "longleftrightarrow", 0x27F7, EK_LATEX_ATOM_REL, false },
+  { "Longrightarrow",     0x27F9, EK_LATEX_ATOM_REL, false },
+  { "Longleftarrow",      0x27F8, EK_LATEX_ATOM_REL, false },
+  { "Longleftrightarrow", 0x27FA, EK_LATEX_ATOM_REL, false },
+  { "uparrow",            0x2191, EK_LATEX_ATOM_REL, false },
+  { "downarrow",          0x2193, EK_LATEX_ATOM_REL, false },
+  { "updownarrow",        0x2195, EK_LATEX_ATOM_REL, false },
+  { "nearrow",            0x2197, EK_LATEX_ATOM_REL, false },
+  { "searrow",            0x2198, EK_LATEX_ATOM_REL, false },
+  { "swarrow",            0x2199, EK_LATEX_ATOM_REL, false },
+  { "nwarrow",            0x2196, EK_LATEX_ATOM_REL, false },
   // Ordinary symbols & punctuation
-  { "infty",      0x221E, EK_MATH_ATOM_ORD, false },
-  { "partial",    0x2202, EK_MATH_ATOM_ORD, false },
-  { "nabla",      0x2207, EK_MATH_ATOM_ORD, false },
-  { "forall",     0x2200, EK_MATH_ATOM_ORD, false },
-  { "exists",     0x2203, EK_MATH_ATOM_ORD, false },
-  { "nexists",    0x2204, EK_MATH_ATOM_ORD, false },
-  { "emptyset",   0x2205, EK_MATH_ATOM_ORD, false },
-  { "varnothing", 0x2205, EK_MATH_ATOM_ORD, false },
-  { "neg",        0x00AC, EK_MATH_ATOM_ORD, false },
-  { "lnot",       0x00AC, EK_MATH_ATOM_ORD, false },
-  { "top",        0x22A4, EK_MATH_ATOM_ORD, false },
-  { "bot",        0x22A5, EK_MATH_ATOM_ORD, false },
-  { "angle",      0x2220, EK_MATH_ATOM_ORD, false },
-  { "triangle",   0x25B3, EK_MATH_ATOM_ORD, false },
-  { "square",     0x25A1, EK_MATH_ATOM_ORD, false },
-  { "blacksquare",0x25A0, EK_MATH_ATOM_ORD, false },
-  { "diamond",    0x22C4, EK_MATH_ATOM_ORD, false },
-  { "hbar",       0x210F, EK_MATH_ATOM_ORD, false },
-  { "ell",        0x2113, EK_MATH_ATOM_ORD, false },
-  { "wp",         0x2118, EK_MATH_ATOM_ORD, false },
-  { "Re",         0x211C, EK_MATH_ATOM_ORD, false },
-  { "Im",         0x2111, EK_MATH_ATOM_ORD, false },
-  { "aleph",      0x2135, EK_MATH_ATOM_ORD, false },
-  { "prime",      0x2032, EK_MATH_ATOM_ORD, false },
-  { "dots",       0x2026, EK_MATH_ATOM_ORD, false },
-  { "ldots",      0x2026, EK_MATH_ATOM_ORD, false },
-  { "cdots",      0x22EF, EK_MATH_ATOM_ORD, false },
-  { "vdots",      0x22EE, EK_MATH_ATOM_ORD, false },
-  { "ddots",      0x22F1, EK_MATH_ATOM_ORD, false },
-  { "degree",     0x00B0, EK_MATH_ATOM_ORD, false },
-  { "therefore",  0x2234, EK_MATH_ATOM_REL, false },
-  { "because",    0x2235, EK_MATH_ATOM_REL, false },
+  { "infty",      0x221E, EK_LATEX_ATOM_ORD, false },
+  { "partial",    0x2202, EK_LATEX_ATOM_ORD, false },
+  { "nabla",      0x2207, EK_LATEX_ATOM_ORD, false },
+  { "forall",     0x2200, EK_LATEX_ATOM_ORD, false },
+  { "exists",     0x2203, EK_LATEX_ATOM_ORD, false },
+  { "nexists",    0x2204, EK_LATEX_ATOM_ORD, false },
+  { "emptyset",   0x2205, EK_LATEX_ATOM_ORD, false },
+  { "varnothing", 0x2205, EK_LATEX_ATOM_ORD, false },
+  { "neg",        0x00AC, EK_LATEX_ATOM_ORD, false },
+  { "lnot",       0x00AC, EK_LATEX_ATOM_ORD, false },
+  { "top",        0x22A4, EK_LATEX_ATOM_ORD, false },
+  { "bot",        0x22A5, EK_LATEX_ATOM_ORD, false },
+  { "angle",      0x2220, EK_LATEX_ATOM_ORD, false },
+  { "triangle",   0x25B3, EK_LATEX_ATOM_ORD, false },
+  { "square",     0x25A1, EK_LATEX_ATOM_ORD, false },
+  { "blacksquare",0x25A0, EK_LATEX_ATOM_ORD, false },
+  { "diamond",    0x22C4, EK_LATEX_ATOM_ORD, false },
+  { "hbar",       0x210F, EK_LATEX_ATOM_ORD, false },
+  { "ell",        0x2113, EK_LATEX_ATOM_ORD, false },
+  { "wp",         0x2118, EK_LATEX_ATOM_ORD, false },
+  { "Re",         0x211C, EK_LATEX_ATOM_ORD, false },
+  { "Im",         0x2111, EK_LATEX_ATOM_ORD, false },
+  { "aleph",      0x2135, EK_LATEX_ATOM_ORD, false },
+  { "prime",      0x2032, EK_LATEX_ATOM_ORD, false },
+  { "dots",       0x2026, EK_LATEX_ATOM_ORD, false },
+  { "ldots",      0x2026, EK_LATEX_ATOM_ORD, false },
+  { "cdots",      0x22EF, EK_LATEX_ATOM_ORD, false },
+  { "vdots",      0x22EE, EK_LATEX_ATOM_ORD, false },
+  { "ddots",      0x22F1, EK_LATEX_ATOM_ORD, false },
+  { "degree",     0x00B0, EK_LATEX_ATOM_ORD, false },
+  { "therefore",  0x2234, EK_LATEX_ATOM_REL, false },
+  { "because",    0x2235, EK_LATEX_ATOM_REL, false },
   // Delimiters as plain symbols
-  { "langle",     0x27E8, EK_MATH_ATOM_OPEN,  false },
-  { "rangle",     0x27E9, EK_MATH_ATOM_CLOSE, false },
-  { "lfloor",     0x230A, EK_MATH_ATOM_OPEN,  false },
-  { "rfloor",     0x230B, EK_MATH_ATOM_CLOSE, false },
-  { "lceil",      0x2308, EK_MATH_ATOM_OPEN,  false },
-  { "rceil",      0x2309, EK_MATH_ATOM_CLOSE, false },
-  { "lbrace",     0x007B, EK_MATH_ATOM_OPEN,  false },
-  { "rbrace",     0x007D, EK_MATH_ATOM_CLOSE, false },
-  { "vert",       0x007C, EK_MATH_ATOM_ORD,   false },
-  { "Vert",       0x2016, EK_MATH_ATOM_ORD,   false },
-  { "backslash",  0x2216, EK_MATH_ATOM_ORD,   false },
+  { "langle",     0x27E8, EK_LATEX_ATOM_OPEN,  false },
+  { "rangle",     0x27E9, EK_LATEX_ATOM_CLOSE, false },
+  { "lfloor",     0x230A, EK_LATEX_ATOM_OPEN,  false },
+  { "rfloor",     0x230B, EK_LATEX_ATOM_CLOSE, false },
+  { "lceil",      0x2308, EK_LATEX_ATOM_OPEN,  false },
+  { "rceil",      0x2309, EK_LATEX_ATOM_CLOSE, false },
+  { "lbrace",     0x007B, EK_LATEX_ATOM_OPEN,  false },
+  { "rbrace",     0x007D, EK_LATEX_ATOM_CLOSE, false },
+  { "vert",       0x007C, EK_LATEX_ATOM_ORD,   false },
+  { "Vert",       0x2016, EK_LATEX_ATOM_ORD,   false },
+  { "backslash",  0x2216, EK_LATEX_ATOM_ORD,   false },
 };
 
 typedef struct {
   const char *name;
   bool limits; // true: \lim, \max, \min, \sup, \inf, \det, \gcd, \Pr
-} ek_math_func_t;
+} ek_latex_func_t;
 
-static const ek_math_func_t EK_MATH_FUNCS[] = {
+static const ek_latex_func_t EK_LATEX_FUNCS[] = {
   { "sin", false }, { "cos", false }, { "tan", false }, { "cot", false },
   { "sec", false }, { "csc", false }, { "arcsin", false }, { "arccos", false },
   { "arctan", false }, { "sinh", false }, { "cosh", false }, { "tanh", false },
@@ -212,9 +212,9 @@ static const ek_math_func_t EK_MATH_FUNCS[] = {
   { "gcd", true }, { "Pr", true },
 };
 
-u32 ek_math_styled_codepoint(u32 cp, ek_math_font_variant_e style) {
-  if (style == EK_MATH_FONT_RM || style == EK_MATH_FONT_TEXT) return cp;
-  if (style == EK_MATH_FONT_DEFAULT || style == EK_MATH_FONT_IT) {
+u32 ek_latex_styled_codepoint(u32 cp, ek_latex_font_variant_e style) {
+  if (style == EK_LATEX_FONT_RM || style == EK_LATEX_FONT_TEXT) return cp;
+  if (style == EK_LATEX_FONT_DEFAULT || style == EK_LATEX_FONT_IT) {
     if (cp >= 'A' && cp <= 'Z') return 0x1D434u + (cp - 'A');
     if (cp >= 'a' && cp <= 'z') {
       if (cp == 'h') return 0x210Eu; // Planck constant (BMP hole)
@@ -222,25 +222,25 @@ u32 ek_math_styled_codepoint(u32 cp, ek_math_font_variant_e style) {
     }
     return cp;
   }
-  if (style == EK_MATH_FONT_BF) {
+  if (style == EK_LATEX_FONT_BF) {
     if (cp >= 'A' && cp <= 'Z') return 0x1D400u + (cp - 'A');
     if (cp >= 'a' && cp <= 'z') return 0x1D41Au + (cp - 'a');
     if (cp >= '0' && cp <= '9') return 0x1D7CEu + (cp - '0');
     return cp;
   }
-  if (style == EK_MATH_FONT_SF) {
+  if (style == EK_LATEX_FONT_SF) {
     if (cp >= 'A' && cp <= 'Z') return 0x1D5A0u + (cp - 'A');
     if (cp >= 'a' && cp <= 'z') return 0x1D5BAu + (cp - 'a');
     if (cp >= '0' && cp <= '9') return 0x1D7E2u + (cp - '0');
     return cp;
   }
-  if (style == EK_MATH_FONT_TT) {
+  if (style == EK_LATEX_FONT_TT) {
     if (cp >= 'A' && cp <= 'Z') return 0x1D670u + (cp - 'A');
     if (cp >= 'a' && cp <= 'z') return 0x1D68Au + (cp - 'a');
     if (cp >= '0' && cp <= '9') return 0x1D7F6u + (cp - '0');
     return cp;
   }
-  if (style == EK_MATH_FONT_BB) {
+  if (style == EK_LATEX_FONT_BB) {
     switch (cp) {
       case 'C': return 0x2102u;
       case 'H': return 0x210Du;
@@ -256,7 +256,7 @@ u32 ek_math_styled_codepoint(u32 cp, ek_math_font_variant_e style) {
     if (cp >= '0' && cp <= '9') return 0x1D7D8u + (cp - '0');
     return cp;
   }
-  if (style == EK_MATH_FONT_CAL || style == EK_MATH_FONT_SCR) {
+  if (style == EK_LATEX_FONT_CAL || style == EK_LATEX_FONT_SCR) {
     switch (cp) {
       case 'B': return 0x212Cu;
       case 'E': return 0x2130u;
@@ -275,7 +275,7 @@ u32 ek_math_styled_codepoint(u32 cp, ek_math_font_variant_e style) {
     if (cp >= 'a' && cp <= 'z') return 0x1D4B6u + (cp - 'a');
     return cp;
   }
-  if (style == EK_MATH_FONT_FRAK) {
+  if (style == EK_LATEX_FONT_FRAK) {
     switch (cp) {
       case 'C': return 0x212Du;
       case 'H': return 0x210Cu;
@@ -291,7 +291,7 @@ u32 ek_math_styled_codepoint(u32 cp, ek_math_font_variant_e style) {
   return cp;
 }
 
-static bool ek_math_parse_color(sp_str_t s, ek_color_t *out) {
+static bool ek_latex_parse_color(sp_str_t s, ek_color_t *out) {
   if (s.len == 7 && s.data[0] == '#') {
     u32 v = 0;
     for (u32 i = 1; i < 7; i++) {
@@ -324,7 +324,7 @@ static bool ek_math_parse_color(sp_str_t s, ek_color_t *out) {
   return false;
 }
 
-static u32 ek_math_fnv1a(sp_str_t s) {
+static u32 ek_latex_fnv1a(sp_str_t s) {
   u32 h = 2166136261u;
   for (u32 i = 0; i < s.len; i++) h = (h ^ (u8)s.data[i]) * 16777619u;
   return h ? h : 1u;
@@ -338,16 +338,16 @@ typedef struct {
   u32 depth;
   bool err;
   sp_str_t err_msg;
-} ek_math_parser_t;
+} ek_latex_parser_t;
 
-static void ek_mp_error(ek_math_parser_t *p, const char *msg) {
+static void ek_mp_error(ek_latex_parser_t *p, const char *msg) {
   if (!p->err) {
     p->err = true;
     p->err_msg = sp_cstr_as_str(msg);
   }
 }
 
-static void ek_mp_skip_ws(ek_math_parser_t *p) {
+static void ek_mp_skip_ws(ek_latex_parser_t *p) {
   while (p->pos < p->len) {
     c8 c = p->src[p->pos];
     if (c == ' ' || c == '\t' || c == '\n' || c == '\r') p->pos++;
@@ -361,7 +361,7 @@ static bool ek_mp_alpha(c8 c) {
 }
 
 // Reads a control sequence after the leading '\'.
-static sp_str_t ek_mp_read_cmd(ek_math_parser_t *p) {
+static sp_str_t ek_mp_read_cmd(ek_latex_parser_t *p) {
   p->pos++; // skip '\'
   if (p->pos >= p->len) return (sp_str_t){0};
   u32 start = p->pos;
@@ -374,7 +374,7 @@ static sp_str_t ek_mp_read_cmd(ek_math_parser_t *p) {
 }
 
 // Reads raw brace-delimited string {...} (for \text, \color, \ek, \begin, \end).
-static bool ek_mp_read_braced_text(ek_math_parser_t *p, sp_str_t *out) {
+static bool ek_mp_read_braced_text(ek_latex_parser_t *p, sp_str_t *out) {
   ek_mp_skip_ws(p);
   if (p->pos >= p->len || p->src[p->pos] != '{') {
     ek_mp_error(p, "expected '{'");
@@ -400,7 +400,7 @@ static bool ek_mp_read_braced_text(ek_math_parser_t *p, sp_str_t *out) {
 }
 
 // Reads a delimiter token after \left, \right, \middle, \big, etc. Returns 0 for '.'.
-static bool ek_mp_read_delim(ek_math_parser_t *p, u32 *out_cp) {
+static bool ek_mp_read_delim(ek_latex_parser_t *p, u32 *out_cp) {
   ek_mp_skip_ws(p);
   if (p->pos >= p->len) { ek_mp_error(p, "expected delimiter"); return false; }
   c8 c = p->src[p->pos];
@@ -434,8 +434,8 @@ static bool ek_mp_read_delim(ek_math_parser_t *p, u32 *out_cp) {
   return false;
 }
 
-static ek_math_node_t *ek_mp_node(ek_math_parser_t *p, ek_math_node_kind_t kind) {
-  ek_math_node_t *n = EK_PUSH(p->arena, ek_math_node_t);
+static ek_latex_node_t *ek_mp_node(ek_latex_parser_t *p, ek_latex_node_kind_t kind) {
+  ek_latex_node_t *n = EK_PUSH(p->arena, ek_latex_node_t);
   n->kind = kind;
   return n;
 }
@@ -448,10 +448,10 @@ typedef enum {
   EK_MP_STOP_ARRAY,   // '&', '\\', or \end{...}
 } ek_mp_stop_t;
 
-static ek_math_node_t *ek_mp_parse_seq(ek_math_parser_t *p, ek_mp_stop_t stop, u32 *out_stop_hit);
-static ek_math_node_t *ek_mp_parse_arg(ek_math_parser_t *p);
+static ek_latex_node_t *ek_mp_parse_seq(ek_latex_parser_t *p, ek_mp_stop_t stop, u32 *out_stop_hit);
+static ek_latex_node_t *ek_mp_parse_arg(ek_latex_parser_t *p);
 
-static bool ek_mp_peek_cmd(const ek_math_parser_t *p, const char *name) {
+static bool ek_mp_peek_cmd(const ek_latex_parser_t *p, const char *name) {
   if (p->pos >= p->len || p->src[p->pos] != '\\') return false;
   u32 i = p->pos + 1u;
   if (i >= p->len) return false;
@@ -466,7 +466,7 @@ static bool ek_mp_peek_cmd(const ek_math_parser_t *p, const char *name) {
 }
 
 // Decodes one UTF-8 codepoint from p->src[p->pos].
-static u32 ek_mp_read_utf8(ek_math_parser_t *p) {
+static u32 ek_mp_read_utf8(ek_latex_parser_t *p) {
   u8 b0 = (u8)p->src[p->pos++];
   if (b0 < 0x80u) return b0;
   u32 cp = 0;
@@ -484,21 +484,21 @@ static u32 ek_mp_read_utf8(ek_math_parser_t *p) {
   return cp;
 }
 
-static ek_math_node_t *ek_mp_parse_env(ek_math_parser_t *p, sp_str_t env) {
-  ek_math_array_kind_t ak = EK_MATH_ARRAY_MATRIX;
-  if (sp_str_equal_cstr(env, "matrix")) ak = EK_MATH_ARRAY_MATRIX;
-  else if (sp_str_equal_cstr(env, "pmatrix")) ak = EK_MATH_ARRAY_PMATRIX;
-  else if (sp_str_equal_cstr(env, "bmatrix")) ak = EK_MATH_ARRAY_BMATRIX;
-  else if (sp_str_equal_cstr(env, "Bmatrix")) ak = EK_MATH_ARRAY_BRMATRIX;
-  else if (sp_str_equal_cstr(env, "vmatrix")) ak = EK_MATH_ARRAY_VMATRIX;
-  else if (sp_str_equal_cstr(env, "Vmatrix")) ak = EK_MATH_ARRAY_DVMATRIX;
-  else if (sp_str_equal_cstr(env, "cases"))   ak = EK_MATH_ARRAY_CASES;
+static ek_latex_node_t *ek_mp_parse_env(ek_latex_parser_t *p, sp_str_t env) {
+  ek_latex_array_kind_t ak = EK_LATEX_ARRAY_MATRIX;
+  if (sp_str_equal_cstr(env, "matrix")) ak = EK_LATEX_ARRAY_MATRIX;
+  else if (sp_str_equal_cstr(env, "pmatrix")) ak = EK_LATEX_ARRAY_PMATRIX;
+  else if (sp_str_equal_cstr(env, "bmatrix")) ak = EK_LATEX_ARRAY_BMATRIX;
+  else if (sp_str_equal_cstr(env, "Bmatrix")) ak = EK_LATEX_ARRAY_BRMATRIX;
+  else if (sp_str_equal_cstr(env, "vmatrix")) ak = EK_LATEX_ARRAY_VMATRIX;
+  else if (sp_str_equal_cstr(env, "Vmatrix")) ak = EK_LATEX_ARRAY_DVMATRIX;
+  else if (sp_str_equal_cstr(env, "cases"))   ak = EK_LATEX_ARRAY_CASES;
   else if (sp_str_equal_cstr(env, "aligned") || sp_str_equal_cstr(env, "align") ||
-           sp_str_equal_cstr(env, "align*") || sp_str_equal_cstr(env, "gathered")) ak = EK_MATH_ARRAY_ALIGNED;
+           sp_str_equal_cstr(env, "align*") || sp_str_equal_cstr(env, "gathered")) ak = EK_LATEX_ARRAY_ALIGNED;
   else if (sp_str_equal_cstr(env, "array")) {
     sp_str_t colspec = {0};
     ek_mp_read_braced_text(p, &colspec);
-    ak = EK_MATH_ARRAY_MATRIX;
+    ak = EK_LATEX_ARRAY_MATRIX;
   } else {
     ek_mp_error(p, "unknown environment");
     return NULL;
@@ -506,13 +506,13 @@ static ek_math_node_t *ek_mp_parse_env(ek_math_parser_t *p, sp_str_t env) {
 
   // Collect up to 32 rows x 16 cols into temporary arrays on scratch, then copy to p->arena.
   #define EK_MP_MAX_CELLS 256u
-  ek_math_node_t *tmp[EK_MP_MAX_CELLS];
+  ek_latex_node_t *tmp[EK_MP_MAX_CELLS];
   u32 row_lens[32] = {0};
   u32 r = 0, c = 0, max_c = 1, total = 0;
 
   while (p->pos < p->len && !p->err) {
     u32 hit = 0;
-    ek_math_node_t *cell = ek_mp_parse_seq(p, EK_MP_STOP_ARRAY, &hit);
+    ek_latex_node_t *cell = ek_mp_parse_seq(p, EK_MP_STOP_ARRAY, &hit);
     if (p->err) return NULL;
     if (total < EK_MP_MAX_CELLS && r < 32u) {
       tmp[total++] = cell;
@@ -551,12 +551,12 @@ static ek_math_node_t *ek_mp_parse_env(ek_math_parser_t *p, sp_str_t env) {
     }
   }
   if (!r) r = 1;
-  ek_math_node_t *arr = ek_mp_node(p, EK_MATH_NODE_ARRAY);
-  arr->cls = EK_MATH_ATOM_INNER;
+  ek_latex_node_t *arr = ek_mp_node(p, EK_LATEX_NODE_ARRAY);
+  arr->cls = EK_LATEX_ATOM_INNER;
   arr->subkind = (u8)ak;
   arr->rows = r;
   arr->cols = max_c;
-  arr->cells = EK_PUSH_ARRAY(p->arena, ek_math_node_t *, (u64)r * max_c);
+  arr->cells = EK_PUSH_ARRAY(p->arena, ek_latex_node_t *, (u64)r * max_c);
   u32 k = 0;
   for (u32 ri = 0; ri < r; ri++) {
     for (u32 ci = 0; ci < row_lens[ri]; ci++) {
@@ -567,8 +567,8 @@ static ek_math_node_t *ek_mp_parse_env(ek_math_parser_t *p, sp_str_t env) {
   return arr;
 }
 
-static ek_math_node_t *ek_mp_parse_atom(ek_math_parser_t *p) {
-  if (p->depth >= EK_MATH_TS_MAX_DEPTH) {
+static ek_latex_node_t *ek_mp_parse_atom(ek_latex_parser_t *p) {
+  if (p->depth >= EK_LATEX_TS_MAX_DEPTH) {
     ek_mp_error(p, "expression nested too deeply");
     return NULL;
   }
@@ -580,7 +580,7 @@ static ek_math_node_t *ek_mp_parse_atom(ek_math_parser_t *p) {
   if (c == '{') {
     p->pos++;
     p->depth++;
-    ek_math_node_t *inner = ek_mp_parse_seq(p, EK_MP_STOP_BRACE, NULL);
+    ek_latex_node_t *inner = ek_mp_parse_seq(p, EK_MP_STOP_BRACE, NULL);
     p->depth--;
     if (p->err) return NULL;
     if (p->pos >= p->len || p->src[p->pos] != '}') {
@@ -597,28 +597,28 @@ static ek_math_node_t *ek_mp_parse_atom(ek_math_parser_t *p) {
     if (!cmd.len) { ek_mp_error(p, "dangling '\\'"); return NULL; }
 
     // Spaces
-    if (sp_str_equal_cstr(cmd, ","))      { ek_math_node_t *n = ek_mp_node(p, EK_MATH_NODE_SPACE); n->value = 3.0f / 18.0f; return n; }
-    if (sp_str_equal_cstr(cmd, ":") || sp_str_equal_cstr(cmd, ">")) { ek_math_node_t *n = ek_mp_node(p, EK_MATH_NODE_SPACE); n->value = 4.0f / 18.0f; return n; }
-    if (sp_str_equal_cstr(cmd, ";"))      { ek_math_node_t *n = ek_mp_node(p, EK_MATH_NODE_SPACE); n->value = 5.0f / 18.0f; return n; }
-    if (sp_str_equal_cstr(cmd, "!"))      { ek_math_node_t *n = ek_mp_node(p, EK_MATH_NODE_SPACE); n->value = -3.0f / 18.0f; return n; }
-    if (sp_str_equal_cstr(cmd, " "))      { ek_math_node_t *n = ek_mp_node(p, EK_MATH_NODE_SPACE); n->value = 0.35f; return n; }
-    if (sp_str_equal_cstr(cmd, "quad"))   { ek_math_node_t *n = ek_mp_node(p, EK_MATH_NODE_SPACE); n->value = 1.0f; return n; }
-    if (sp_str_equal_cstr(cmd, "qquad"))  { ek_math_node_t *n = ek_mp_node(p, EK_MATH_NODE_SPACE); n->value = 2.0f; return n; }
-    if (sp_str_equal_cstr(cmd, "thinspace")) { ek_math_node_t *n = ek_mp_node(p, EK_MATH_NODE_SPACE); n->value = 3.0f / 18.0f; return n; }
+    if (sp_str_equal_cstr(cmd, ","))      { ek_latex_node_t *n = ek_mp_node(p, EK_LATEX_NODE_SPACE); n->value = 3.0f / 18.0f; return n; }
+    if (sp_str_equal_cstr(cmd, ":") || sp_str_equal_cstr(cmd, ">")) { ek_latex_node_t *n = ek_mp_node(p, EK_LATEX_NODE_SPACE); n->value = 4.0f / 18.0f; return n; }
+    if (sp_str_equal_cstr(cmd, ";"))      { ek_latex_node_t *n = ek_mp_node(p, EK_LATEX_NODE_SPACE); n->value = 5.0f / 18.0f; return n; }
+    if (sp_str_equal_cstr(cmd, "!"))      { ek_latex_node_t *n = ek_mp_node(p, EK_LATEX_NODE_SPACE); n->value = -3.0f / 18.0f; return n; }
+    if (sp_str_equal_cstr(cmd, " "))      { ek_latex_node_t *n = ek_mp_node(p, EK_LATEX_NODE_SPACE); n->value = 0.35f; return n; }
+    if (sp_str_equal_cstr(cmd, "quad"))   { ek_latex_node_t *n = ek_mp_node(p, EK_LATEX_NODE_SPACE); n->value = 1.0f; return n; }
+    if (sp_str_equal_cstr(cmd, "qquad"))  { ek_latex_node_t *n = ek_mp_node(p, EK_LATEX_NODE_SPACE); n->value = 2.0f; return n; }
+    if (sp_str_equal_cstr(cmd, "thinspace")) { ek_latex_node_t *n = ek_mp_node(p, EK_LATEX_NODE_SPACE); n->value = 3.0f / 18.0f; return n; }
 
     // Escaped literal characters
     if (cmd.len == 1) {
       c8 e = cmd.data[0];
       if (e == '{' || e == '}' || e == '%' || e == '#' || e == '&' || e == '_' || e == '$') {
-        ek_math_node_t *n = ek_mp_node(p, EK_MATH_NODE_SYMBOL);
+        ek_latex_node_t *n = ek_mp_node(p, EK_LATEX_NODE_SYMBOL);
         n->codepoint = (u32)(u8)e;
-        n->cls = e == '{' ? EK_MATH_ATOM_OPEN : (e == '}' ? EK_MATH_ATOM_CLOSE : EK_MATH_ATOM_ORD);
+        n->cls = e == '{' ? EK_LATEX_ATOM_OPEN : (e == '}' ? EK_LATEX_ATOM_CLOSE : EK_LATEX_ATOM_ORD);
         return n;
       }
       if (e == '|') {
-        ek_math_node_t *n = ek_mp_node(p, EK_MATH_NODE_SYMBOL);
+        ek_latex_node_t *n = ek_mp_node(p, EK_LATEX_NODE_SYMBOL);
         n->codepoint = 0x2016u;
-        n->cls = EK_MATH_ATOM_ORD;
+        n->cls = EK_LATEX_ATOM_ORD;
         return n;
       }
     }
@@ -626,8 +626,8 @@ static ek_math_node_t *ek_mp_parse_atom(ek_math_parser_t *p) {
     // Fractions & binomials
     if (sp_str_equal_cstr(cmd, "frac") || sp_str_equal_cstr(cmd, "dfrac") || sp_str_equal_cstr(cmd, "tfrac") ||
         sp_str_equal_cstr(cmd, "binom") || sp_str_equal_cstr(cmd, "dbinom") || sp_str_equal_cstr(cmd, "tbinom")) {
-      ek_math_node_t *n = ek_mp_node(p, EK_MATH_NODE_FRAC);
-      n->cls = EK_MATH_ATOM_INNER;
+      ek_latex_node_t *n = ek_mp_node(p, EK_LATEX_NODE_FRAC);
+      n->cls = EK_LATEX_ATOM_INNER;
       n->flag = (cmd.data[0] == 'b' || (cmd.len > 1 && cmd.data[1] == 'b')); // no_rule (binom)
       if (cmd.data[0] == 'd') n->subkind = 1u;      // force display
       else if (cmd.data[0] == 't') n->subkind = 2u; // force text
@@ -640,8 +640,8 @@ static ek_math_node_t *ek_mp_parse_atom(ek_math_parser_t *p) {
 
     // Radicals: \sqrt[n]{x}
     if (sp_str_equal_cstr(cmd, "sqrt")) {
-      ek_math_node_t *n = ek_mp_node(p, EK_MATH_NODE_RADICAL);
-      n->cls = EK_MATH_ATOM_ORD;
+      ek_latex_node_t *n = ek_mp_node(p, EK_LATEX_NODE_RADICAL);
+      n->cls = EK_LATEX_ATOM_ORD;
       p->depth++;
       ek_mp_skip_ws(p);
       if (p->pos < p->len && p->src[p->pos] == '[') {
@@ -662,12 +662,12 @@ static ek_math_node_t *ek_mp_parse_atom(ek_math_parser_t *p) {
       u32 lcp = 0, rcp = 0;
       if (!ek_mp_read_delim(p, &lcp)) return NULL;
       p->depth++;
-      ek_math_node_t *body = ek_mp_parse_seq(p, EK_MP_STOP_RIGHT, NULL);
+      ek_latex_node_t *body = ek_mp_parse_seq(p, EK_MP_STOP_RIGHT, NULL);
       p->depth--;
       if (p->err) return NULL;
       if (!ek_mp_read_delim(p, &rcp)) return NULL;
-      ek_math_node_t *n = ek_mp_node(p, EK_MATH_NODE_DELIM);
-      n->cls = EK_MATH_ATOM_INNER;
+      ek_latex_node_t *n = ek_mp_node(p, EK_LATEX_NODE_DELIM);
+      n->cls = EK_LATEX_ATOM_INNER;
       n->codepoint = lcp;
       n->codepoint2 = rcp;
       n->child = body;
@@ -676,8 +676,8 @@ static ek_math_node_t *ek_mp_parse_atom(ek_math_parser_t *p) {
     if (sp_str_equal_cstr(cmd, "middle")) {
       u32 mcp = 0;
       if (!ek_mp_read_delim(p, &mcp)) return NULL;
-      ek_math_node_t *n = ek_mp_node(p, EK_MATH_NODE_SIZED_DELIM);
-      n->cls = EK_MATH_ATOM_REL;
+      ek_latex_node_t *n = ek_mp_node(p, EK_LATEX_NODE_SIZED_DELIM);
+      n->cls = EK_LATEX_ATOM_REL;
       n->codepoint = mcp;
       n->value = 1.4f;
       return n;
@@ -692,9 +692,9 @@ static ek_math_node_t *ek_mp_parse_atom(ek_math_parser_t *p) {
     if (big_h > 0.0f) {
       u32 dcp = 0;
       if (!ek_mp_read_delim(p, &dcp)) return NULL;
-      ek_math_node_t *n = ek_mp_node(p, EK_MATH_NODE_SIZED_DELIM);
+      ek_latex_node_t *n = ek_mp_node(p, EK_LATEX_NODE_SIZED_DELIM);
       c8 last = cmd.data[cmd.len - 1u];
-      n->cls = last == 'l' ? EK_MATH_ATOM_OPEN : (last == 'r' ? EK_MATH_ATOM_CLOSE : (last == 'm' ? EK_MATH_ATOM_REL : EK_MATH_ATOM_ORD));
+      n->cls = last == 'l' ? EK_LATEX_ATOM_OPEN : (last == 'r' ? EK_LATEX_ATOM_CLOSE : (last == 'm' ? EK_LATEX_ATOM_REL : EK_LATEX_ATOM_ORD));
       n->codepoint = dcp;
       n->value = big_h;
       return n;
@@ -712,8 +712,8 @@ static ek_math_node_t *ek_mp_parse_atom(ek_math_parser_t *p) {
     };
     for (u32 i = 0; i < EK_ARRAY_COUNT(accents); i++) {
       if (sp_str_equal_cstr(cmd, accents[i].name)) {
-        ek_math_node_t *n = ek_mp_node(p, EK_MATH_NODE_ACCENT);
-        n->cls = EK_MATH_ATOM_ORD;
+        ek_latex_node_t *n = ek_mp_node(p, EK_LATEX_NODE_ACCENT);
+        n->cls = EK_LATEX_ATOM_ORD;
         n->codepoint = accents[i].cp;
         n->flag = accents[i].stretchy;
         p->depth++;
@@ -726,21 +726,21 @@ static ek_math_node_t *ek_mp_parse_atom(ek_math_parser_t *p) {
     // Over/under bars, braces, overset, underset
     if (sp_str_equal_cstr(cmd, "overline") || sp_str_equal_cstr(cmd, "underline") ||
         sp_str_equal_cstr(cmd, "overbrace") || sp_str_equal_cstr(cmd, "underbrace")) {
-      ek_math_node_t *n = ek_mp_node(p, EK_MATH_NODE_OVERUNDER);
-      n->cls = EK_MATH_ATOM_ORD;
-      if (sp_str_equal_cstr(cmd, "overline")) n->subkind = EK_MATH_OU_OVERLINE;
-      else if (sp_str_equal_cstr(cmd, "underline")) n->subkind = EK_MATH_OU_UNDERLINE;
-      else if (sp_str_equal_cstr(cmd, "overbrace")) { n->subkind = EK_MATH_OU_OVERBRACE; n->cls = EK_MATH_ATOM_OP; n->flag = true; }
-      else { n->subkind = EK_MATH_OU_UNDERBRACE; n->cls = EK_MATH_ATOM_OP; n->flag = true; }
+      ek_latex_node_t *n = ek_mp_node(p, EK_LATEX_NODE_OVERUNDER);
+      n->cls = EK_LATEX_ATOM_ORD;
+      if (sp_str_equal_cstr(cmd, "overline")) n->subkind = EK_LATEX_OU_OVERLINE;
+      else if (sp_str_equal_cstr(cmd, "underline")) n->subkind = EK_LATEX_OU_UNDERLINE;
+      else if (sp_str_equal_cstr(cmd, "overbrace")) { n->subkind = EK_LATEX_OU_OVERBRACE; n->cls = EK_LATEX_ATOM_OP; n->flag = true; }
+      else { n->subkind = EK_LATEX_OU_UNDERBRACE; n->cls = EK_LATEX_ATOM_OP; n->flag = true; }
       p->depth++;
       n->child = ek_mp_parse_arg(p);
       p->depth--;
       return n;
     }
     if (sp_str_equal_cstr(cmd, "overset") || sp_str_equal_cstr(cmd, "underset") || sp_str_equal_cstr(cmd, "stackrel")) {
-      ek_math_node_t *n = ek_mp_node(p, EK_MATH_NODE_OVERUNDER);
-      n->cls = EK_MATH_ATOM_REL;
-      n->subkind = sp_str_equal_cstr(cmd, "underset") ? EK_MATH_OU_UNDERSET : EK_MATH_OU_OVERSET;
+      ek_latex_node_t *n = ek_mp_node(p, EK_LATEX_NODE_OVERUNDER);
+      n->cls = EK_LATEX_ATOM_REL;
+      n->subkind = sp_str_equal_cstr(cmd, "underset") ? EK_LATEX_OU_UNDERSET : EK_LATEX_OU_OVERSET;
       p->depth++;
       n->second = ek_mp_parse_arg(p); // annotation
       n->child = ek_mp_parse_arg(p);  // base
@@ -749,26 +749,26 @@ static ek_math_node_t *ek_mp_parse_atom(ek_math_parser_t *p) {
     }
 
     // Style switches
-    if (sp_str_equal_cstr(cmd, "displaystyle"))      { ek_math_node_t *n = ek_mp_node(p, EK_MATH_NODE_STYLE); n->subkind = EK_MATH_STYLE_D; return n; }
-    if (sp_str_equal_cstr(cmd, "textstyle"))         { ek_math_node_t *n = ek_mp_node(p, EK_MATH_NODE_STYLE); n->subkind = EK_MATH_STYLE_T; return n; }
-    if (sp_str_equal_cstr(cmd, "scriptstyle"))       { ek_math_node_t *n = ek_mp_node(p, EK_MATH_NODE_STYLE); n->subkind = EK_MATH_STYLE_S; return n; }
-    if (sp_str_equal_cstr(cmd, "scriptscriptstyle")) { ek_math_node_t *n = ek_mp_node(p, EK_MATH_NODE_STYLE); n->subkind = EK_MATH_STYLE_SS; return n; }
+    if (sp_str_equal_cstr(cmd, "displaystyle"))      { ek_latex_node_t *n = ek_mp_node(p, EK_LATEX_NODE_STYLE); n->subkind = EK_LATEX_STYLE_D; return n; }
+    if (sp_str_equal_cstr(cmd, "textstyle"))         { ek_latex_node_t *n = ek_mp_node(p, EK_LATEX_NODE_STYLE); n->subkind = EK_LATEX_STYLE_T; return n; }
+    if (sp_str_equal_cstr(cmd, "scriptstyle"))       { ek_latex_node_t *n = ek_mp_node(p, EK_LATEX_NODE_STYLE); n->subkind = EK_LATEX_STYLE_S; return n; }
+    if (sp_str_equal_cstr(cmd, "scriptscriptstyle")) { ek_latex_node_t *n = ek_mp_node(p, EK_LATEX_NODE_STYLE); n->subkind = EK_LATEX_STYLE_SS; return n; }
 
     // Math font styles
-    const struct { const char *name; ek_math_font_variant_e v; } fonts[] = {
-      { "mathrm", EK_MATH_FONT_RM }, { "rm", EK_MATH_FONT_RM },
-      { "mathbf", EK_MATH_FONT_BF }, { "bf", EK_MATH_FONT_BF }, { "boldsymbol", EK_MATH_FONT_BF }, { "bm", EK_MATH_FONT_BF },
-      { "mathit", EK_MATH_FONT_IT },
-      { "mathsf", EK_MATH_FONT_SF },
-      { "mathtt", EK_MATH_FONT_TT },
-      { "mathbb", EK_MATH_FONT_BB },
-      { "mathcal", EK_MATH_FONT_CAL },
-      { "mathfrak", EK_MATH_FONT_FRAK },
-      { "mathscr", EK_MATH_FONT_SCR },
+    const struct { const char *name; ek_latex_font_variant_e v; } fonts[] = {
+      { "mathrm", EK_LATEX_FONT_RM }, { "rm", EK_LATEX_FONT_RM },
+      { "mathbf", EK_LATEX_FONT_BF }, { "bf", EK_LATEX_FONT_BF }, { "boldsymbol", EK_LATEX_FONT_BF }, { "bm", EK_LATEX_FONT_BF },
+      { "mathit", EK_LATEX_FONT_IT },
+      { "mathsf", EK_LATEX_FONT_SF },
+      { "mathtt", EK_LATEX_FONT_TT },
+      { "mathbb", EK_LATEX_FONT_BB },
+      { "mathcal", EK_LATEX_FONT_CAL },
+      { "mathfrak", EK_LATEX_FONT_FRAK },
+      { "mathscr", EK_LATEX_FONT_SCR },
     };
     for (u32 i = 0; i < EK_ARRAY_COUNT(fonts); i++) {
       if (sp_str_equal_cstr(cmd, fonts[i].name)) {
-        ek_math_node_t *n = ek_mp_node(p, EK_MATH_NODE_FONT);
+        ek_latex_node_t *n = ek_mp_node(p, EK_LATEX_NODE_FONT);
         n->subkind = (u8)fonts[i].v;
         p->depth++;
         n->child = ek_mp_parse_arg(p);
@@ -782,11 +782,11 @@ static ek_math_node_t *ek_mp_parse_atom(ek_math_parser_t *p) {
         sp_str_equal_cstr(cmd, "textit")) {
       sp_str_t txt = {0};
       if (!ek_mp_read_braced_text(p, &txt)) return NULL;
-      ek_math_node_t *n = ek_mp_node(p, EK_MATH_NODE_TEXT);
-      n->cls = EK_MATH_ATOM_ORD;
+      ek_latex_node_t *n = ek_mp_node(p, EK_LATEX_NODE_TEXT);
+      n->cls = EK_LATEX_ATOM_ORD;
       n->text = txt;
-      n->subkind = sp_str_equal_cstr(cmd, "textbf") ? EK_MATH_FONT_BF
-                 : (sp_str_equal_cstr(cmd, "textit") ? EK_MATH_FONT_IT : EK_MATH_FONT_TEXT);
+      n->subkind = sp_str_equal_cstr(cmd, "textbf") ? EK_LATEX_FONT_BF
+                 : (sp_str_equal_cstr(cmd, "textit") ? EK_LATEX_FONT_IT : EK_LATEX_FONT_TEXT);
       return n;
     }
 
@@ -797,8 +797,8 @@ static ek_math_node_t *ek_mp_parse_atom(ek_math_parser_t *p) {
       if (p->pos < p->len && p->src[p->pos] == '*') { star = true; p->pos++; }
       sp_str_t txt = {0};
       if (!ek_mp_read_braced_text(p, &txt)) return NULL;
-      ek_math_node_t *n = ek_mp_node(p, EK_MATH_NODE_OP_WORD);
-      n->cls = EK_MATH_ATOM_OP;
+      ek_latex_node_t *n = ek_mp_node(p, EK_LATEX_NODE_OP_WORD);
+      n->cls = EK_LATEX_ATOM_OP;
       n->text = txt;
       n->flag = star;
       return n;
@@ -809,8 +809,8 @@ static ek_math_node_t *ek_mp_parse_atom(ek_math_parser_t *p) {
       sp_str_t cname = {0};
       if (!ek_mp_read_braced_text(p, &cname)) return NULL;
       ek_color_t col = EK_WHITE;
-      if (!ek_math_parse_color(cname, &col)) { ek_mp_error(p, "unknown colour"); return NULL; }
-      ek_math_node_t *n = ek_mp_node(p, EK_MATH_NODE_COLOR);
+      if (!ek_latex_parse_color(cname, &col)) { ek_mp_error(p, "unknown colour"); return NULL; }
+      ek_latex_node_t *n = ek_mp_node(p, EK_LATEX_NODE_COLOR);
       n->color = col;
       p->depth++;
       n->child = ek_mp_parse_arg(p);
@@ -821,8 +821,8 @@ static ek_math_node_t *ek_mp_parse_atom(ek_math_parser_t *p) {
       sp_str_t cname = {0};
       if (!ek_mp_read_braced_text(p, &cname)) return NULL;
       ek_color_t col = EK_WHITE;
-      if (!ek_math_parse_color(cname, &col)) { ek_mp_error(p, "unknown colour"); return NULL; }
-      ek_math_node_t *n = ek_mp_node(p, EK_MATH_NODE_COLOR);
+      if (!ek_latex_parse_color(cname, &col)) { ek_mp_error(p, "unknown colour"); return NULL; }
+      ek_latex_node_t *n = ek_mp_node(p, EK_LATEX_NODE_COLOR);
       n->color = col;
       n->flag = true; // group-scoped color switch
       return n;
@@ -832,8 +832,8 @@ static ek_math_node_t *ek_mp_parse_atom(ek_math_parser_t *p) {
     if (sp_str_equal_cstr(cmd, "ek")) {
       sp_str_t key = {0};
       if (!ek_mp_read_braced_text(p, &key)) return NULL;
-      ek_math_node_t *n = ek_mp_node(p, EK_MATH_NODE_TAG);
-      n->tag = ek_math_fnv1a(key);
+      ek_latex_node_t *n = ek_mp_node(p, EK_LATEX_NODE_TAG);
+      n->tag = ek_latex_fnv1a(key);
       p->depth++;
       n->child = ek_mp_parse_arg(p);
       p->depth--;
@@ -845,29 +845,29 @@ static ek_math_node_t *ek_mp_parse_atom(ek_math_parser_t *p) {
       sp_str_t env = {0};
       if (!ek_mp_read_braced_text(p, &env)) return NULL;
       p->depth++;
-      ek_math_node_t *arr = ek_mp_parse_env(p, env);
+      ek_latex_node_t *arr = ek_mp_parse_env(p, env);
       p->depth--;
       return arr;
     }
 
     // Named operator words (\sin, \cos, \lim, ...)
-    for (u32 i = 0; i < EK_ARRAY_COUNT(EK_MATH_FUNCS); i++) {
-      if (sp_str_equal_cstr(cmd, EK_MATH_FUNCS[i].name)) {
-        ek_math_node_t *n = ek_mp_node(p, EK_MATH_NODE_OP_WORD);
-        n->cls = EK_MATH_ATOM_OP;
-        n->text = sp_cstr_as_str(EK_MATH_FUNCS[i].name);
-        n->flag = EK_MATH_FUNCS[i].limits;
+    for (u32 i = 0; i < EK_ARRAY_COUNT(EK_LATEX_FUNCS); i++) {
+      if (sp_str_equal_cstr(cmd, EK_LATEX_FUNCS[i].name)) {
+        ek_latex_node_t *n = ek_mp_node(p, EK_LATEX_NODE_OP_WORD);
+        n->cls = EK_LATEX_ATOM_OP;
+        n->text = sp_cstr_as_str(EK_LATEX_FUNCS[i].name);
+        n->flag = EK_LATEX_FUNCS[i].limits;
         return n;
       }
     }
 
     // Named symbols (Greek, ops, relations, arrows...)
-    for (u32 i = 0; i < EK_ARRAY_COUNT(EK_MATH_SYMS); i++) {
-      if (sp_str_equal_cstr(cmd, EK_MATH_SYMS[i].name)) {
-        ek_math_node_t *n = ek_mp_node(p, EK_MATH_NODE_SYMBOL);
-        n->codepoint = EK_MATH_SYMS[i].cp;
-        n->cls = EK_MATH_SYMS[i].cls;
-        n->flag = EK_MATH_SYMS[i].big_limits;
+    for (u32 i = 0; i < EK_ARRAY_COUNT(EK_LATEX_SYMS); i++) {
+      if (sp_str_equal_cstr(cmd, EK_LATEX_SYMS[i].name)) {
+        ek_latex_node_t *n = ek_mp_node(p, EK_LATEX_NODE_SYMBOL);
+        n->codepoint = EK_LATEX_SYMS[i].cp;
+        n->cls = EK_LATEX_SYMS[i].cls;
+        n->flag = EK_LATEX_SYMS[i].big_limits;
         return n;
       }
     }
@@ -878,49 +878,49 @@ static ek_math_node_t *ek_mp_parse_atom(ek_math_parser_t *p) {
 
   // Ordinary character (ASCII or UTF-8)
   u32 cp = ek_mp_read_utf8(p);
-  ek_math_node_t *n = ek_mp_node(p, EK_MATH_NODE_SYMBOL);
+  ek_latex_node_t *n = ek_mp_node(p, EK_LATEX_NODE_SYMBOL);
   n->codepoint = cp;
   switch (cp) {
-    case '+': case '*': n->cls = EK_MATH_ATOM_BIN; break;
-    case '-': n->codepoint = 0x2212u; n->cls = EK_MATH_ATOM_BIN; break; // true minus sign
-    case '=': case '<': case '>': case ':': n->cls = EK_MATH_ATOM_REL; break;
-    case '(': case '[': n->cls = EK_MATH_ATOM_OPEN; break;
-    case ')': case ']': n->cls = EK_MATH_ATOM_CLOSE; break;
-    case ',': case ';': n->cls = EK_MATH_ATOM_PUNCT; break;
-    default: n->cls = EK_MATH_ATOM_ORD; break;
+    case '+': case '*': n->cls = EK_LATEX_ATOM_BIN; break;
+    case '-': n->codepoint = 0x2212u; n->cls = EK_LATEX_ATOM_BIN; break; // true minus sign
+    case '=': case '<': case '>': case ':': n->cls = EK_LATEX_ATOM_REL; break;
+    case '(': case '[': n->cls = EK_LATEX_ATOM_OPEN; break;
+    case ')': case ']': n->cls = EK_LATEX_ATOM_CLOSE; break;
+    case ',': case ';': n->cls = EK_LATEX_ATOM_PUNCT; break;
+    default: n->cls = EK_LATEX_ATOM_ORD; break;
   }
   return n;
 }
 
-static ek_math_node_t *ek_mp_parse_arg(ek_math_parser_t *p) {
-  ek_math_node_t *a = ek_mp_parse_atom(p);
+static ek_latex_node_t *ek_mp_parse_arg(ek_latex_parser_t *p) {
+  ek_latex_node_t *a = ek_mp_parse_atom(p);
   if (!a && !p->err) ek_mp_error(p, "missing argument");
   return a;
 }
 
-static ek_math_node_t *ek_mp_parse_atom_with_scripts(ek_math_parser_t *p) {
-  ek_math_node_t *base = ek_mp_parse_atom(p);
+static ek_latex_node_t *ek_mp_parse_atom_with_scripts(ek_latex_parser_t *p) {
+  ek_latex_node_t *base = ek_mp_parse_atom(p);
   if (!base || p->err) return base;
 
-  ek_math_limits_t lim = EK_MATH_LIMITS_AUTO;
-  ek_math_node_t *sup = NULL;
-  ek_math_node_t *sub = NULL;
+  ek_latex_limits_t lim = EK_LATEX_LIMITS_AUTO;
+  ek_latex_node_t *sup = NULL;
+  ek_latex_node_t *sub = NULL;
 
   for (;;) {
     ek_mp_skip_ws(p);
     if (p->pos >= p->len) break;
-    if (ek_mp_peek_cmd(p, "limits")) { ek_mp_read_cmd(p); lim = EK_MATH_LIMITS_ON; continue; }
-    if (ek_mp_peek_cmd(p, "nolimits")) { ek_mp_read_cmd(p); lim = EK_MATH_LIMITS_OFF; continue; }
+    if (ek_mp_peek_cmd(p, "limits")) { ek_mp_read_cmd(p); lim = EK_LATEX_LIMITS_ON; continue; }
+    if (ek_mp_peek_cmd(p, "nolimits")) { ek_mp_read_cmd(p); lim = EK_LATEX_LIMITS_OFF; continue; }
     c8 c = p->src[p->pos];
     if (c == '\'') {
       // One or more primes become superscript \prime(s)
-      ek_math_node_t *prow = ek_mp_node(p, EK_MATH_NODE_ROW);
-      ek_math_node_t **tail = &prow->child;
+      ek_latex_node_t *prow = ek_mp_node(p, EK_LATEX_NODE_ROW);
+      ek_latex_node_t **tail = &prow->child;
       while (p->pos < p->len && p->src[p->pos] == '\'') {
         p->pos++;
-        ek_math_node_t *pr = ek_mp_node(p, EK_MATH_NODE_SYMBOL);
+        ek_latex_node_t *pr = ek_mp_node(p, EK_LATEX_NODE_SYMBOL);
         pr->codepoint = 0x2032u;
-        pr->cls = EK_MATH_ATOM_ORD;
+        pr->cls = EK_LATEX_ATOM_ORD;
         *tail = pr;
         tail = &pr->next;
       }
@@ -930,16 +930,16 @@ static ek_math_node_t *ek_mp_parse_atom_with_scripts(ek_math_parser_t *p) {
     if (c == '^') {
       p->pos++;
       p->depth++;
-      ek_math_node_t *s = ek_mp_parse_arg(p);
+      ek_latex_node_t *s = ek_mp_parse_arg(p);
       p->depth--;
       if (p->err) return NULL;
       if (!sup) {
         sup = s;
       } else {
         // Combine e.g. f'^2
-        ek_math_node_t *row = ek_mp_node(p, EK_MATH_NODE_ROW);
+        ek_latex_node_t *row = ek_mp_node(p, EK_LATEX_NODE_ROW);
         row->child = sup;
-        ek_math_node_t *last = sup;
+        ek_latex_node_t *last = sup;
         while (last->next) last = last->next;
         last->next = s;
         sup = row;
@@ -957,8 +957,8 @@ static ek_math_node_t *ek_mp_parse_atom_with_scripts(ek_math_parser_t *p) {
     break;
   }
 
-  if (!sup && !sub && lim == EK_MATH_LIMITS_AUTO) return base;
-  ek_math_node_t *sc = ek_mp_node(p, EK_MATH_NODE_SCRIPTS);
+  if (!sup && !sub && lim == EK_LATEX_LIMITS_AUTO) return base;
+  ek_latex_node_t *sc = ek_mp_node(p, EK_LATEX_NODE_SCRIPTS);
   sc->cls = base->cls;
   sc->child = base;
   sc->second = sup;
@@ -968,9 +968,9 @@ static ek_math_node_t *ek_mp_parse_atom_with_scripts(ek_math_parser_t *p) {
   return sc;
 }
 
-static ek_math_node_t *ek_mp_parse_seq(ek_math_parser_t *p, ek_mp_stop_t stop, u32 *out_stop_hit) {
-  ek_math_node_t *row = ek_mp_node(p, EK_MATH_NODE_ROW);
-  ek_math_node_t **tail = &row->child;
+static ek_latex_node_t *ek_mp_parse_seq(ek_latex_parser_t *p, ek_mp_stop_t stop, u32 *out_stop_hit) {
+  ek_latex_node_t *row = ek_mp_node(p, EK_LATEX_NODE_ROW);
+  ek_latex_node_t **tail = &row->child;
   if (out_stop_hit) *out_stop_hit = 0u;
 
   while (p->pos < p->len && !p->err) {
@@ -1003,8 +1003,8 @@ static ek_math_node_t *ek_mp_parse_seq(ek_math_parser_t *p, ek_mp_stop_t stop, u
     }
     if (c == '^' || c == '_') {
       // Allow leading script on an empty base (e.g. {}^{235}U)
-      ek_math_node_t *empty = ek_mp_node(p, EK_MATH_NODE_ROW);
-      ek_math_node_t *sc = ek_mp_node(p, EK_MATH_NODE_SCRIPTS);
+      ek_latex_node_t *empty = ek_mp_node(p, EK_LATEX_NODE_ROW);
+      ek_latex_node_t *sc = ek_mp_node(p, EK_LATEX_NODE_SCRIPTS);
       sc->child = empty;
       if (c == '^') { p->pos++; sc->second = ek_mp_parse_arg(p); }
       else          { p->pos++; sc->third  = ek_mp_parse_arg(p); }
@@ -1013,7 +1013,7 @@ static ek_math_node_t *ek_mp_parse_seq(ek_math_parser_t *p, ek_mp_stop_t stop, u
       tail = &sc->next;
       continue;
     }
-    ek_math_node_t *atom = ek_mp_parse_atom_with_scripts(p);
+    ek_latex_node_t *atom = ek_mp_parse_atom_with_scripts(p);
     if (p->err) return NULL;
     if (!atom) break;
     *tail = atom;
@@ -1027,10 +1027,10 @@ static ek_math_node_t *ek_mp_parse_seq(ek_math_parser_t *p, ek_mp_stop_t stop, u
   return row;
 }
 
-ek_math_node_t *ek_math_parse(ek_arena_t *arena, sp_str_t tex, sp_str_t *out_error) {
+ek_latex_node_t *ek_latex_parse(ek_arena_t *arena, sp_str_t tex, sp_str_t *out_error) {
   if (out_error) *out_error = (sp_str_t){0};
-  ek_math_parser_t p = { .arena = arena, .src = tex.data, .len = tex.len };
-  ek_math_node_t *root = ek_mp_parse_seq(&p, EK_MP_STOP_EOF, NULL);
+  ek_latex_parser_t p = { .arena = arena, .src = tex.data, .len = tex.len };
+  ek_latex_node_t *root = ek_mp_parse_seq(&p, EK_MP_STOP_EOF, NULL);
   if (p.err) {
     if (out_error) *out_error = p.err_msg;
     return NULL;

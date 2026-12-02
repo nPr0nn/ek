@@ -136,12 +136,12 @@ typedef struct {
   f32 radical_kern_after_degree;
   f32 radical_degree_bottom_raise; // fraction (radicalDegreeBottomRaisePercent / 100)
   f32 min_connector_overlap;
-} ek_math_constants_t;
+} ek_latex_constants_t;
 
 typedef struct {
   u32 glyph;
   f32 advance; // em (vertical height or horizontal width)
-} ek_math_variant_t;
+} ek_latex_variant_t;
 
 typedef struct {
   u32 glyph;
@@ -149,22 +149,22 @@ typedef struct {
   f32 end_connector;   // em
   f32 full_advance;    // em
   bool extender;       // true: may be repeated to reach target size
-} ek_math_part_t;
+} ek_latex_part_t;
 
-#define EK_MATH_MAX_VARIANTS 16u
-#define EK_MATH_MAX_PARTS    16u
+#define EK_LATEX_MAX_VARIANTS 16u
+#define EK_LATEX_MAX_PARTS    16u
 
 typedef struct {
   f32 italics_correction; // em
   u32 part_count;
-  ek_math_part_t parts[EK_MATH_MAX_PARTS];
-} ek_math_assembly_t;
+  ek_latex_part_t parts[EK_LATEX_MAX_PARTS];
+} ek_latex_assembly_t;
 
-bool ek_text_math_constants(ek_text_t *t, ek_font_h font, ek_math_constants_t *out);
+bool ek_text_math_constants(ek_text_t *t, ek_font_h font, ek_latex_constants_t *out);
 f32  ek_text_math_italic_corr(ek_text_t *t, ek_font_h font, u32 glyph);
 bool ek_text_math_accent_x(ek_text_t *t, ek_font_h font, u32 glyph, f32 *out_x);
-u32  ek_text_math_variants(ek_text_t *t, ek_font_h font, u32 glyph, bool vertical, ek_math_variant_t *out, u32 cap);
-bool ek_text_math_assembly(ek_text_t *t, ek_font_h font, u32 glyph, bool vertical, ek_math_assembly_t *out);
+u32  ek_text_math_variants(ek_text_t *t, ek_font_h font, u32 glyph, bool vertical, ek_latex_variant_t *out, u32 cap);
+bool ek_text_math_assembly(ek_text_t *t, ek_font_h font, u32 glyph, bool vertical, ek_latex_assembly_t *out);
 
 // Colour glyphs (emoji): a COLRv0 font draws some glyphs as layers of other
 // glyphs, each in a colour of its palette (palette 0) or the text's own

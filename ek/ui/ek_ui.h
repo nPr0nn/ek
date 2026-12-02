@@ -4,7 +4,7 @@
 #include "ek.h"
 
 // The UI: immediate-mode code, a retained cache.
-// One framework for developer tools (like Dear ImGui) and for game UI.
+// One framework for developer tools and for game UI.
 //
 // Every frame the program builds a tree of boxes (ek_ui_button(ui, "Play")
 // makes a few). A box with a key (a hash of its string and its parent's key)
@@ -14,7 +14,7 @@
 // (signals) use last frame's layout and this frame's input, so a widget knows
 // it was clicked the moment it is built.
 //
-// Layout follows clay's model, per axis: a box is FIT (its content), GROW
+// Layout, per axis: a box is FIT (its content), GROW
 // (shares what its parent has left), FIXED (pixels) or PERCENT (of its
 // parent), each with a min and max. Children go in a row or a column with a
 // gap, inside padding, aligned; when they don't fit, the ones that may shrink
@@ -27,7 +27,7 @@
 // EK_UI_THEME), each box's own description, and a skin function that may draw
 // any box itself, knowing what it is (its kind: a button, a tab, a window
 // title...) and its state (hovered, pressed, focused, selected). The default
-// look is raddebugger's: flat, dense, subtle.
+// look is flat, dense and subtle.
 //
 // Mouse, keyboard and gamepad all drive it: Tab and the arrows or the d-pad
 // move a focus ring between widgets, Enter, Space or the pad's south button
@@ -226,7 +226,7 @@ typedef struct {
   ek_vec2_t mouse;   // the mouse relative to the box's top left
 } ek_ui_signal_t;
 
-// The look. Colours follow raddebugger's palette; lengths are logical pixels.
+// The look. Lengths are logical pixels.
 typedef bool ek_ui_skin_fn(ek_t *e, const ek_ui_draw_item_t *item, void *user);
 
 typedef struct {
@@ -261,10 +261,10 @@ typedef struct {
   f32 border_width;
   f32 row_height;           // controls' height; 0: from the font
   f32 shadow_size;          // windows and popups
-  f32 blur;                 // floating panels blur what's under them this many pixels (raddebugger's 10); 0: none
+  f32 blur;                 // floating panels blur what's under them this many pixels (10); 0: none
   f32 scrollbar_width;
-  f32 animation;            // k in 1 - 2^(-k dt): hover settles in 6.6 / k s (60: 110 ms, raddebugger's); 0: instant
-  f32 tooltip_delay;        // seconds over a widget before its tooltip opens (raddebugger: 0)
+  f32 animation;            // k in 1 - 2^(-k dt): hover settles in 6.6 / k s (60: 110 ms); 0: instant
+  f32 tooltip_delay;        // seconds over a widget before its tooltip opens (0)
   bool no_hot_effects, no_active_effects;
   // Draws any box itself (return true) or leaves it to the default look
   // (false). May run on any lane; ek_ui_draw_default draws a box the default way.
@@ -272,7 +272,7 @@ typedef struct {
   void *skin_user;
 } ek_ui_theme_t;
 
-ek_ui_theme_t ek_ui_theme_dark(void);  // raddebugger's default dark
+ek_ui_theme_t ek_ui_theme_dark(void);  // the default
 ek_ui_theme_t ek_ui_theme_light(void); // and light
 
 // ---------------------------------------------------------------------------
@@ -681,9 +681,9 @@ void ek_ui_table_end(ek_ui_t *ui);
 // there is none): a modal with the folder's path, its files and folders
 // (folders first, filtered by extension), and the name. The state is the
 // program's: it holds the listing.
-// Math formula widget (host side, api/ek_math_api.c): measures and draws a
+// Math formula widget (host side, api/ek_latex_api.c): measures and draws a
 // LaTeX formula inline inside any UI box, respecting UI DPI scale.
-void ek_ui_math(ek_ui_t *ui, sp_str_t key, sp_str_t tex, f32 size, ek_color_t color);
+void ek_ui_latex(ek_ui_t *ui, sp_str_t key, sp_str_t tex, f32 size, ek_color_t color);
 
 #define EK_UI_FILES 512u
 typedef struct {

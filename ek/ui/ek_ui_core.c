@@ -207,7 +207,7 @@ struct ek_ui {
   ek_vec2_t prev_mouse;
   f64 time;
   f32 rate;      // this frame's animation step toward targets (hover, release)
-  f32 rate_fast; // menus opening, tabs growing, the dock preview (raddebugger's 70 to the hover's 60)
+  f32 rate_fast; // menus opening, tabs growing, the dock preview (70, to the hover's 60)
   f32 fx_alpha, fx_scale; // while emitting: the enclosing pop-in's opacity and scale about fx_pivot
   ek_vec2_t fx_pivot;
   f32 ease; // and scrolling's
@@ -298,7 +298,7 @@ struct ek_ui {
   s32 drop_index;           // a tab bar's slot (-1: the end; centre drops)
   f32 drop_ratio;           // a split's share for the new panel
   bool drop_cancel;         // over the dragged tab's own place: a release does nothing
-  bool drag_docked;         // dragging a docked tab: it stays until the drop (raddebugger's)
+  bool drag_docked;         // dragging a docked tab: it stays until the drop
   u64 dock_focus;           // a window in the focused panel (its tab or a press inside it)
   u64 ghost_frame;          // the dragged tab's tag is built once a frame
   u64 preview_window;       // the dragged tab's window, shown live in its tag (this frame; 0: none)
@@ -587,7 +587,7 @@ void ek_ui_frame_begin(ek_ui_t *ui, const ek_ui_input_t *input) {
   ui->theme_top = 0;
   ui->theme_depth = 0;
   ui->disabled_depth = 0;
-  // raddebugger's model: value += (target - value) * (1 - 2^(-k dt)); k = 60
+  // value += (target - value) * (1 - 2^(-k dt)); k = 60
   // settles hover in ~110 ms, menus open at 70.
   f32 speed = EK_MAX(ui->base.animation, 0.0f);
   ui->rate = speed > 0.0f ? 1.0f - ek_exp2f(-input->dt * speed) : 1.0f;
@@ -767,7 +767,7 @@ static ek_ui_box_t *ek_ui_box_begin_key(ek_ui_t *ui, ek_ui_key_t key, sp_str_t n
     f32 focus = key.v && (ui->focus.v == key.v || nav) ? 1.0f : 0.0f;
     if (b->frames <= 1) b->hot = b->active = b->focus = b->open_t = 0.0f;
     // Hover fades both ways; a press shows at once and fades after the
-    // release; focus is instant (raddebugger's timing).
+    // release; focus is instant.
     b->hot += (hot - b->hot) * ui->rate;
     if (ek_absf(hot - b->hot) < 0.005f) b->hot = hot;
     b->active = active > 0.0f ? 1.0f : b->active * (1.0f - ui->rate);
@@ -1103,7 +1103,7 @@ ek_cursor_t ek_ui_cursor(ek_ui_t *ui) {
 }
 
 // ---------------------------------------------------------------------------
-// Themes: raddebugger's default palettes.
+// Themes: the default palettes.
 
 ek_ui_theme_t ek_ui_theme_dark(void) {
   return (ek_ui_theme_t){
@@ -1125,10 +1125,10 @@ ek_ui_theme_t ek_ui_theme_dark(void) {
     .hover = EK_COLOR(255, 255, 255, 255),
     .focus_border = EK_COLOR(0x23, 0x92, 0xeb, 255),
     .focus_overlay = EK_COLOR(0x22, 0x92, 0xeb, 0x14),
-    .selection = EK_COLOR(0x99, 0xcc, 0xff, 0x40), // raddebugger: 0x0f, too faint on our darker fields
+    .selection = EK_COLOR(0x99, 0xcc, 0xff, 0x40), // 0x0f is too faint on our darker fields
     .cursor = EK_COLOR(0x8a, 0xff, 0x00, 255),
     .shadow = EK_COLOR(0, 0, 0, 0x7f),
-    .floating_background = EK_COLOR(0x1b, 0x1b, 0x1b, 0xc0), // over a blur (raddebugger's 0xaf, a little more solid)
+    .floating_background = EK_COLOR(0x1b, 0x1b, 0x1b, 0xc0), // over a blur
     .blur = 10.0f,
     .floating_border = EK_COLOR(0xbf, 0xbf, 0xbf, 0x1f),
     .tab = EK_COLOR(0x33, 0x33, 0x33, 255),

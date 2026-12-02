@@ -1,11 +1,11 @@
 // Pure L2 TeX Appendix G math layout engine & formula morph matcher.
 //
 // Boxes are constructed in em units with y UP from their baseline (matching
-// OpenType MATH & TeXbook conventions), then flattened into ek_math_layout_t
+// OpenType MATH & TeXbook conventions), then flattened into ek_latex_layout_t
 // with y DOWN from the formula's baseline (matching screen drawing).
 
-ek_math_font_constants_t ek_math_default_constants(void) {
-  return (ek_math_font_constants_t){
+ek_latex_font_constants_t ek_latex_default_constants(void) {
+  return (ek_latex_font_constants_t){
     .script_scale                      = 0.70f,
     .script_script_scale               = 0.50f,
     .display_operator_min_height       = 1.30f,
@@ -59,7 +59,7 @@ ek_math_font_constants_t ek_math_default_constants(void) {
 
 // TeX inter-atom spacing table (TeXbook p. 170):
 // 0 = none, 1 = thin (3mu), 2 = med (4mu, D/T only), 3 = thick (5mu, D/T only), -1 = thin (D/T only).
-static f32 ek_ml_atom_space(ek_math_atom_class_t left, ek_math_atom_class_t right, ek_math_tex_style_t style) {
+static f32 ek_ml_atom_space(ek_latex_atom_class_t left, ek_latex_atom_class_t right, ek_latex_tex_style_t style) {
   const s8 tbl[8][8] = {
     //         ORD  OP  BIN REL OPN CLS PUN INN
     /* ORD */ {  0,  1,  2,  3,  0,  0,  0, -1 },
@@ -72,7 +72,7 @@ static f32 ek_ml_atom_space(ek_math_atom_class_t left, ek_math_atom_class_t righ
     /* INN */ { -1,  1,  2,  3, -1,  0, -1, -1 },
   };
   s8 code = tbl[(u32)left & 7u][(u32)right & 7u];
-  bool script = style >= EK_MATH_STYLE_S;
+  bool script = style >= EK_LATEX_STYLE_S;
   if (code == 1) return 3.0f / 18.0f;
   if (script) return 0.0f;
   if (code == -1) return 3.0f / 18.0f;
@@ -83,12 +83,12 @@ static f32 ek_ml_atom_space(ek_math_atom_class_t left, ek_math_atom_class_t righ
 
 typedef struct {
   ek_arena_t *arena;
-  const ek_math_font_iface_t *font;
-  ek_math_font_constants_t mc;
+  const ek_latex_font_iface_t *font;
+  ek_latex_font_constants_t mc;
   // Flat output buffers (growable inside layout scope via fixed-cap arena chunk)
-  ek_math_glyph_t *glyphs;
+  ek_latex_glyph_t *glyphs;
   u32 glyph_count, glyph_cap;
-  ek_math_rule_t *rules;
+  ek_latex_rule_t *rules;
   u32 rule_count, rule_cap;
 } ek_ml_ctx_t;
 
@@ -101,31 +101,31 @@ typedef struct {
   f32 ascent;  // positive above baseline
   f32 descent; // positive below baseline
   f32 italic;  // trailing italic correction
-  ek_math_atom_class_t cls;
+  ek_latex_atom_class_t cls;
 } ek_ml_box_t;
 
 typedef struct {
-  ek_math_tex_style_t style;
+  ek_latex_tex_style_t style;
   bool cramped;
-  ek_math_font_variant_e font_var;
+  ek_latex_font_variant_e font_var;
   ek_color_t color;
   u32 tag;
 } ek_ml_env_t;
 
-static f32 ek_ml_scale(const ek_ml_ctx_t *ctx, ek_math_tex_style_t s) {
-  if (s == EK_MATH_STYLE_S) return ctx->mc.script_scale > 0.1f ? ctx->mc.script_scale : 0.70f;
-  if (s == EK_MATH_STYLE_SS) return ctx->mc.script_script_scale > 0.1f ? ctx->mc.script_script_scale : 0.50f;
+static f32 ek_ml_scale(const ek_ml_ctx_t *ctx, ek_latex_tex_style_t s) {
+  if (s == EK_LATEX_STYLE_S) return ctx->mc.script_scale > 0.1f ? ctx->mc.script_scale : 0.70f;
+  if (s == EK_LATEX_STYLE_SS) return ctx->mc.script_script_scale > 0.1f ? ctx->mc.script_script_scale : 0.50f;
   return 1.0f;
 }
 
-static ek_math_tex_style_t ek_ml_script_style(ek_math_tex_style_t s) {
-  return s <= EK_MATH_STYLE_T ? EK_MATH_STYLE_S : EK_MATH_STYLE_SS;
+static ek_latex_tex_style_t ek_ml_script_style(ek_latex_tex_style_t s) {
+  return s <= EK_LATEX_STYLE_T ? EK_LATEX_STYLE_S : EK_LATEX_STYLE_SS;
 }
 
-static ek_math_tex_style_t ek_ml_frac_style(ek_math_tex_style_t s) {
-  if (s == EK_MATH_STYLE_D) return EK_MATH_STYLE_T;
-  if (s == EK_MATH_STYLE_T) return EK_MATH_STYLE_S;
-  return EK_MATH_STYLE_SS;
+static ek_latex_tex_style_t ek_ml_frac_style(ek_latex_tex_style_t s) {
+  if (s == EK_LATEX_STYLE_D) return EK_LATEX_STYLE_T;
+  if (s == EK_LATEX_STYLE_T) return EK_LATEX_STYLE_S;
+  return EK_LATEX_STYLE_SS;
 }
 
 static void ek_ml_shift(ek_ml_ctx_t *ctx, ek_ml_box_t b, f32 dx, f32 dy) {
@@ -142,7 +142,7 @@ static void ek_ml_shift(ek_ml_ctx_t *ctx, ek_ml_box_t b, f32 dx, f32 dy) {
 static void ek_ml_push_glyph(ek_ml_ctx_t *ctx, u32 glyph, u32 cp, f32 x, f32 y, f32 scale, ek_color_t col, u32 tag) {
   if (ctx->glyph_count >= ctx->glyph_cap) return;
   u32 idx = ctx->glyph_count++;
-  ctx->glyphs[idx] = (ek_math_glyph_t){
+  ctx->glyphs[idx] = (ek_latex_glyph_t){
     .glyph = glyph, .codepoint = cp, .x = x, .y = y, .scale = scale,
     .color = col, .tag = tag, .atom_id = idx,
   };
@@ -150,7 +150,7 @@ static void ek_ml_push_glyph(ek_ml_ctx_t *ctx, u32 glyph, u32 cp, f32 x, f32 y, 
 
 static void ek_ml_push_rule(ek_ml_ctx_t *ctx, f32 x, f32 y_bottom, f32 w, f32 h, ek_color_t col, u32 tag) {
   if (ctx->rule_count >= ctx->rule_cap) return;
-  ctx->rules[ctx->rule_count++] = (ek_math_rule_t){
+  ctx->rules[ctx->rule_count++] = (ek_latex_rule_t){
     .x = x, .y = y_bottom, .w = w, .h = h, .color = col, .tag = tag,
   };
 }
@@ -160,10 +160,10 @@ static ek_ml_box_t ek_ml_empty_box(const ek_ml_ctx_t *ctx) {
 }
 
 static ek_ml_box_t ek_ml_glyph_box(ek_ml_ctx_t *ctx, u32 glyph, u32 cp, f32 scale, ek_color_t col, u32 tag,
-                                   ek_math_atom_class_t cls) {
+                                   ek_latex_atom_class_t cls) {
   ek_ml_box_t b = ek_ml_empty_box(ctx);
   b.cls = cls;
-  ek_math_font_metrics_t m = {0};
+  ek_latex_font_metrics_t m = {0};
   if (ctx->font && ctx->font->glyph_metrics && glyph) ctx->font->glyph_metrics(ctx->font->user, glyph, &m);
   f32 ic = (ctx->font && ctx->font->italic_corr && glyph) ? ctx->font->italic_corr(ctx->font->user, glyph) : 0.0f;
   ek_ml_push_glyph(ctx, glyph, cp, 0.0f, 0.0f, scale, col, tag);
@@ -175,8 +175,8 @@ static ek_ml_box_t ek_ml_glyph_box(ek_ml_ctx_t *ctx, u32 glyph, u32 cp, f32 scal
   return b;
 }
 
-static ek_ml_box_t ek_ml_codepoint_box(ek_ml_ctx_t *ctx, u32 cp, ek_ml_env_t env, ek_math_atom_class_t cls) {
-  u32 styled = ek_math_styled_codepoint(cp, env.font_var);
+static ek_ml_box_t ek_ml_codepoint_box(ek_ml_ctx_t *ctx, u32 cp, ek_ml_env_t env, ek_latex_atom_class_t cls) {
+  u32 styled = ek_latex_styled_codepoint(cp, env.font_var);
   u32 g = (ctx->font && ctx->font->glyph_index) ? ctx->font->glyph_index(ctx->font->user, styled) : 0u;
   if (!g && styled != cp && ctx->font && ctx->font->glyph_index) {
     g = ctx->font->glyph_index(ctx->font->user, cp);
@@ -186,19 +186,19 @@ static ek_ml_box_t ek_ml_codepoint_box(ek_ml_ctx_t *ctx, u32 cp, ek_ml_env_t env
 
 // Builds a vertical stretchy glyph (delimiter, radical, or display operator) of at least target_h ems.
 static ek_ml_box_t ek_ml_stretchy_v(ek_ml_ctx_t *ctx, u32 cp, f32 target_h, f32 scale, ek_color_t col, u32 tag,
-                                    ek_math_atom_class_t cls, bool center_on_axis) {
+                                    ek_latex_atom_class_t cls, bool center_on_axis) {
   if (!cp) return ek_ml_empty_box(ctx);
   u32 base_g = (ctx->font && ctx->font->glyph_index) ? ctx->font->glyph_index(ctx->font->user, cp) : 0u;
   if (!base_g) return ek_ml_empty_box(ctx);
 
   f32 want = target_h / scale;
-  ek_math_font_variant_t vars[EK_MATH_TS_MAX_VARIANTS];
+  ek_latex_font_variant_t vars[EK_LATEX_TS_MAX_VARIANTS];
   u32 vcount = (ctx->font && ctx->font->variants)
-      ? ctx->font->variants(ctx->font->user, base_g, true, vars, EK_MATH_TS_MAX_VARIANTS) : 0u;
+      ? ctx->font->variants(ctx->font->user, base_g, true, vars, EK_LATEX_TS_MAX_VARIANTS) : 0u;
 
   u32 chosen = base_g;
   bool found = false;
-  ek_math_font_metrics_t bm = {0};
+  ek_latex_font_metrics_t bm = {0};
   if (ctx->font->glyph_metrics) ctx->font->glyph_metrics(ctx->font->user, base_g, &bm);
   if ((bm.y1 - bm.y0) >= want) {
     found = true;
@@ -223,7 +223,7 @@ static ek_ml_box_t ek_ml_stretchy_v(ek_ml_ctx_t *ctx, u32 cp, f32 target_h, f32 
   }
 
   // Try OpenType MATH vertical glyph assembly.
-  ek_math_font_assembly_t as = {0};
+  ek_latex_font_assembly_t as = {0};
   if (ctx->font && ctx->font->assembly && ctx->font->assembly(ctx->font->user, base_g, true, &as) && as.part_count > 0) {
     f32 min_ov = EK_MAX(ctx->mc.min_connector_overlap, 0.02f);
     // Find minimum repetitions of extender parts to reach `want`.
@@ -261,7 +261,7 @@ static ek_ml_box_t ek_ml_stretchy_v(ek_ml_ctx_t *ctx, u32 cp, f32 target_h, f32 
     for (u32 i = 0; i < as.part_count; i++) {
       u32 cnt = as.parts[i].extender ? reps : 1u;
       for (u32 k = 0; k < cnt; k++) {
-        ek_math_font_metrics_t pm = {0};
+        ek_latex_font_metrics_t pm = {0};
         if (ctx->font->glyph_metrics) ctx->font->glyph_metrics(ctx->font->user, as.parts[i].glyph, &pm);
         if (!first) {
           f32 ov = EK_MIN(EK_MIN(prev_end, as.parts[i].start_connector), min_ov);
@@ -313,13 +313,13 @@ static ek_ml_box_t ek_ml_stretchy_h(ek_ml_ctx_t *ctx, u32 cp, f32 target_w, f32 
   u32 base_g = (ctx->font && ctx->font->glyph_index) ? ctx->font->glyph_index(ctx->font->user, cp) : 0u;
   if (!base_g) return ek_ml_empty_box(ctx);
   f32 want = target_w / scale;
-  ek_math_font_variant_t vars[EK_MATH_TS_MAX_VARIANTS];
+  ek_latex_font_variant_t vars[EK_LATEX_TS_MAX_VARIANTS];
   u32 vcount = (ctx->font && ctx->font->variants)
-      ? ctx->font->variants(ctx->font->user, base_g, false, vars, EK_MATH_TS_MAX_VARIANTS) : 0u;
+      ? ctx->font->variants(ctx->font->user, base_g, false, vars, EK_LATEX_TS_MAX_VARIANTS) : 0u;
 
   u32 chosen = base_g;
   bool found = false;
-  ek_math_font_metrics_t bm = {0};
+  ek_latex_font_metrics_t bm = {0};
   if (ctx->font->glyph_metrics) ctx->font->glyph_metrics(ctx->font->user, base_g, &bm);
   if (bm.advance >= want) {
     found = true;
@@ -329,9 +329,9 @@ static ek_ml_box_t ek_ml_stretchy_h(ek_ml_ctx_t *ctx, u32 cp, f32 target_w, f32 
       if (vars[i].advance >= want) { found = true; break; }
     }
   }
-  if (found) return ek_ml_glyph_box(ctx, chosen, cp, scale, col, tag, EK_MATH_ATOM_ORD);
+  if (found) return ek_ml_glyph_box(ctx, chosen, cp, scale, col, tag, EK_LATEX_ATOM_ORD);
 
-  ek_math_font_assembly_t as = {0};
+  ek_latex_font_assembly_t as = {0};
   if (ctx->font && ctx->font->assembly && ctx->font->assembly(ctx->font->user, base_g, false, &as) && as.part_count > 0) {
     f32 min_ov = EK_MAX(ctx->mc.min_connector_overlap, 0.02f);
     u32 reps = 0;
@@ -356,7 +356,7 @@ static ek_ml_box_t ek_ml_stretchy_h(ek_ml_ctx_t *ctx, u32 cp, f32 target_w, f32 
     for (u32 i = 0; i < as.part_count; i++) {
       u32 cnt = as.parts[i].extender ? reps : 1u;
       for (u32 k = 0; k < cnt; k++) {
-        ek_math_font_metrics_t pm = {0};
+        ek_latex_font_metrics_t pm = {0};
         if (ctx->font->glyph_metrics) ctx->font->glyph_metrics(ctx->font->user, as.parts[i].glyph, &pm);
         if (!first) x_cur -= EK_MIN(EK_MIN(prev_end, as.parts[i].start_connector), min_ov);
         ek_ml_push_glyph(ctx, as.parts[i].glyph, cp, x_cur * scale, 0.0f, scale, col, tag);
@@ -373,12 +373,12 @@ static ek_ml_box_t ek_ml_stretchy_h(ek_ml_ctx_t *ctx, u32 cp, f32 target_w, f32 
     b.descent = EK_MAX(-min_y * scale, 0.0f);
     return b;
   }
-  return ek_ml_glyph_box(ctx, chosen, cp, scale, col, tag, EK_MATH_ATOM_ORD);
+  return ek_ml_glyph_box(ctx, chosen, cp, scale, col, tag, EK_LATEX_ATOM_ORD);
 }
 
-static ek_ml_box_t ek_ml_layout_node(ek_ml_ctx_t *ctx, const ek_math_node_t *n, ek_ml_env_t env);
+static ek_ml_box_t ek_ml_layout_node(ek_ml_ctx_t *ctx, const ek_latex_node_t *n, ek_ml_env_t env);
 
-static ek_ml_box_t ek_ml_layout_text_run(ek_ml_ctx_t *ctx, sp_str_t s, ek_ml_env_t env, ek_math_atom_class_t cls) {
+static ek_ml_box_t ek_ml_layout_text_run(ek_ml_ctx_t *ctx, sp_str_t s, ek_ml_env_t env, ek_latex_atom_class_t cls) {
   ek_ml_box_t b = ek_ml_empty_box(ctx);
   b.cls = cls;
   f32 x = 0.0f, asc = 0.0f, desc = 0.0f;
@@ -410,31 +410,31 @@ static ek_ml_box_t ek_ml_layout_text_run(ek_ml_ctx_t *ctx, sp_str_t s, ek_ml_env
   return b;
 }
 
-static ek_ml_box_t ek_ml_layout_row(ek_ml_ctx_t *ctx, const ek_math_node_t *head, ek_ml_env_t env) {
+static ek_ml_box_t ek_ml_layout_row(ek_ml_ctx_t *ctx, const ek_latex_node_t *head, ek_ml_env_t env) {
   ek_ml_box_t out = ek_ml_empty_box(ctx);
   f32 x = 0.0f, asc = 0.0f, desc = 0.0f;
-  ek_math_atom_class_t prev_cls = EK_MATH_ATOM_OPEN; // forces leading +/- to be unary ORD
+  ek_latex_atom_class_t prev_cls = EK_LATEX_ATOM_OPEN; // forces leading +/- to be unary ORD
   bool has_prev = false;
 
-  for (const ek_math_node_t *cur = head; cur; cur = cur->next) {
+  for (const ek_latex_node_t *cur = head; cur; cur = cur->next) {
     // Group-scoped switches
-    if (cur->kind == EK_MATH_NODE_STYLE) { env.style = (ek_math_tex_style_t)cur->subkind; continue; }
-    if (cur->kind == EK_MATH_NODE_COLOR && cur->flag) { env.color = cur->color; continue; }
-    if (cur->kind == EK_MATH_NODE_SPACE) {
+    if (cur->kind == EK_LATEX_NODE_STYLE) { env.style = (ek_latex_tex_style_t)cur->subkind; continue; }
+    if (cur->kind == EK_LATEX_NODE_COLOR && cur->flag) { env.color = cur->color; continue; }
+    if (cur->kind == EK_LATEX_NODE_SPACE) {
       x += cur->value * ek_ml_scale(ctx, env.style);
       continue;
     }
 
-    ek_math_atom_class_t cls = cur->cls;
+    ek_latex_atom_class_t cls = cur->cls;
     // TeX Rule 5: Bin at start or after Bin/Op/Rel/Open/Punct becomes Ord (unary minus).
-    if (cls == EK_MATH_ATOM_BIN) {
-      bool unary = !has_prev || prev_cls == EK_MATH_ATOM_BIN || prev_cls == EK_MATH_ATOM_OP ||
-                   prev_cls == EK_MATH_ATOM_REL || prev_cls == EK_MATH_ATOM_OPEN || prev_cls == EK_MATH_ATOM_PUNCT;
+    if (cls == EK_LATEX_ATOM_BIN) {
+      bool unary = !has_prev || prev_cls == EK_LATEX_ATOM_BIN || prev_cls == EK_LATEX_ATOM_OP ||
+                   prev_cls == EK_LATEX_ATOM_REL || prev_cls == EK_LATEX_ATOM_OPEN || prev_cls == EK_LATEX_ATOM_PUNCT;
       if (!unary && cur->next) {
-        ek_math_atom_class_t nc = cur->next->cls;
-        if (nc == EK_MATH_ATOM_REL || nc == EK_MATH_ATOM_CLOSE || nc == EK_MATH_ATOM_PUNCT) unary = true;
+        ek_latex_atom_class_t nc = cur->next->cls;
+        if (nc == EK_LATEX_ATOM_REL || nc == EK_LATEX_ATOM_CLOSE || nc == EK_LATEX_ATOM_PUNCT) unary = true;
       }
-      if (unary) cls = EK_MATH_ATOM_ORD;
+      if (unary) cls = EK_LATEX_ATOM_ORD;
     }
 
     if (has_prev) {
@@ -455,15 +455,15 @@ static ek_ml_box_t ek_ml_layout_row(ek_ml_ctx_t *ctx, const ek_math_node_t *head
   out.width = x;
   out.ascent = asc;
   out.descent = desc;
-  out.cls = has_prev ? prev_cls : EK_MATH_ATOM_ORD;
+  out.cls = has_prev ? prev_cls : EK_LATEX_ATOM_ORD;
   return out;
 }
 
-static ek_ml_box_t ek_ml_layout_scripts(ek_ml_ctx_t *ctx, const ek_math_node_t *n, ek_ml_env_t env) {
+static ek_ml_box_t ek_ml_layout_scripts(ek_ml_ctx_t *ctx, const ek_latex_node_t *n, ek_ml_env_t env) {
   ek_ml_box_t out = ek_ml_empty_box(ctx);
   out.cls = n->cls;
   f32 sc = ek_ml_scale(ctx, env.style);
-  const ek_math_font_constants_t *mc = &ctx->mc;
+  const ek_latex_font_constants_t *mc = &ctx->mc;
 
   ek_ml_box_t base = ek_ml_layout_node(ctx, n->child, env);
   ek_ml_env_t sup_env = env;
@@ -478,10 +478,10 @@ static ek_ml_box_t ek_ml_layout_scripts(ek_ml_ctx_t *ctx, const ek_math_node_t *
 
   // Display limits above/below?
   bool do_limits = false;
-  if (n->cls == EK_MATH_ATOM_OP) {
-    ek_math_limits_t lim = (ek_math_limits_t)n->subkind;
-    if (lim == EK_MATH_LIMITS_ON) do_limits = true;
-    else if (lim == EK_MATH_LIMITS_AUTO && env.style == EK_MATH_STYLE_D && n->flag) do_limits = true;
+  if (n->cls == EK_LATEX_ATOM_OP) {
+    ek_latex_limits_t lim = (ek_latex_limits_t)n->subkind;
+    if (lim == EK_LATEX_LIMITS_ON) do_limits = true;
+    else if (lim == EK_LATEX_LIMITS_AUTO && env.style == EK_LATEX_STYLE_D && n->flag) do_limits = true;
   }
 
   if (do_limits) {
@@ -509,7 +509,7 @@ static ek_ml_box_t ek_ml_layout_scripts(ek_ml_ctx_t *ctx, const ek_math_node_t *
   }
 
   // Standard right-side scripts (TeX Rule 18 + OpenType MATH).
-  bool single_char = n->child && n->child->kind == EK_MATH_NODE_SYMBOL && n->child->cls != EK_MATH_ATOM_OP;
+  bool single_char = n->child && n->child->kind == EK_LATEX_NODE_SYMBOL && n->child->cls != EK_LATEX_ATOM_OP;
   f32 u = single_char ? 0.0f : EK_MAX(base.ascent - mc->superscript_baseline_drop_max * sc, 0.0f);
   f32 v = single_char ? 0.0f : EK_MAX(base.descent + mc->subscript_baseline_drop_min * sc, 0.0f);
 
@@ -532,7 +532,7 @@ static ek_ml_box_t ek_ml_layout_scripts(ek_ml_ctx_t *ctx, const ek_math_node_t *
 
   f32 sup_x = base.width + base.italic;
   f32 sub_x = base.width;
-  if (n->child && n->child->cls == EK_MATH_ATOM_OP) {
+  if (n->child && n->child->cls == EK_LATEX_ATOM_OP) {
     // Integral signs tuck subscript left by italic correction
     sub_x = EK_MAX(base.width - base.italic * 0.6f, base.width * 0.5f);
   }
@@ -551,15 +551,15 @@ static ek_ml_box_t ek_ml_layout_scripts(ek_ml_ctx_t *ctx, const ek_math_node_t *
   return out;
 }
 
-static ek_ml_box_t ek_ml_layout_frac(ek_ml_ctx_t *ctx, const ek_math_node_t *n, ek_ml_env_t env) {
+static ek_ml_box_t ek_ml_layout_frac(ek_ml_ctx_t *ctx, const ek_latex_node_t *n, ek_ml_env_t env) {
   ek_ml_box_t out = ek_ml_empty_box(ctx);
-  out.cls = EK_MATH_ATOM_INNER;
-  if (n->subkind == 1u) env.style = EK_MATH_STYLE_D;
-  else if (n->subkind == 2u) env.style = EK_MATH_STYLE_T;
+  out.cls = EK_LATEX_ATOM_INNER;
+  if (n->subkind == 1u) env.style = EK_LATEX_STYLE_D;
+  else if (n->subkind == 2u) env.style = EK_LATEX_STYLE_T;
 
   f32 sc = ek_ml_scale(ctx, env.style);
-  const ek_math_font_constants_t *mc = &ctx->mc;
-  bool disp = env.style == EK_MATH_STYLE_D;
+  const ek_latex_font_constants_t *mc = &ctx->mc;
+  bool disp = env.style == EK_LATEX_STYLE_D;
   bool binom = n->flag;
 
   ek_ml_env_t num_env = env;
@@ -601,11 +601,11 @@ static ek_ml_box_t ek_ml_layout_frac(ek_ml_ctx_t *ctx, const ek_math_node_t *n, 
   f32 x_off = pad;
   if (binom) {
     f32 total_h = (u + num.ascent) + (v + den.descent);
-    ek_ml_box_t ldel = ek_ml_stretchy_v(ctx, '(', total_h, sc, env.color, env.tag, EK_MATH_ATOM_OPEN, true);
+    ek_ml_box_t ldel = ek_ml_stretchy_v(ctx, '(', total_h, sc, env.color, env.tag, EK_LATEX_ATOM_OPEN, true);
     x_off = ldel.width + pad;
     ek_ml_shift(ctx, num, x_off + (body_w - num.width) * 0.5f, u);
     ek_ml_shift(ctx, den, x_off + (body_w - den.width) * 0.5f, -v);
-    ek_ml_box_t rdel = ek_ml_stretchy_v(ctx, ')', total_h, sc, env.color, env.tag, EK_MATH_ATOM_CLOSE, true);
+    ek_ml_box_t rdel = ek_ml_stretchy_v(ctx, ')', total_h, sc, env.color, env.tag, EK_LATEX_ATOM_CLOSE, true);
     ek_ml_shift(ctx, rdel, x_off + body_w + pad, 0.0f);
     out.width = x_off + body_w + pad + rdel.width;
     out.ascent = EK_MAX(EK_MAX(u + num.ascent, ldel.ascent), rdel.ascent);
@@ -623,21 +623,21 @@ static ek_ml_box_t ek_ml_layout_frac(ek_ml_ctx_t *ctx, const ek_math_node_t *n, 
   return out;
 }
 
-static ek_ml_box_t ek_ml_layout_radical(ek_ml_ctx_t *ctx, const ek_math_node_t *n, ek_ml_env_t env) {
+static ek_ml_box_t ek_ml_layout_radical(ek_ml_ctx_t *ctx, const ek_latex_node_t *n, ek_ml_env_t env) {
   ek_ml_box_t out = ek_ml_empty_box(ctx);
-  out.cls = EK_MATH_ATOM_ORD;
+  out.cls = EK_LATEX_ATOM_ORD;
   f32 sc = ek_ml_scale(ctx, env.style);
-  const ek_math_font_constants_t *mc = &ctx->mc;
+  const ek_latex_font_constants_t *mc = &ctx->mc;
 
   ek_ml_env_t body_env = env;
   body_env.cramped = true;
   ek_ml_box_t body = ek_ml_layout_node(ctx, n->child, body_env);
 
   f32 theta = mc->radical_rule_thickness * sc;
-  f32 phi = (env.style == EK_MATH_STYLE_D ? mc->radical_display_vertical_gap : mc->radical_vertical_gap) * sc;
+  f32 phi = (env.style == EK_LATEX_STYLE_D ? mc->radical_display_vertical_gap : mc->radical_vertical_gap) * sc;
   f32 clear = phi + 0.25f * theta;
   f32 want_h = body.ascent + body.descent + clear + theta;
-  ek_ml_box_t rad = ek_ml_stretchy_v(ctx, 0x221Au, want_h, sc, env.color, env.tag, EK_MATH_ATOM_ORD, false);
+  ek_ml_box_t rad = ek_ml_stretchy_v(ctx, 0x221Au, want_h, sc, env.color, env.tag, EK_LATEX_ATOM_ORD, false);
 
   // Align radical top with body.ascent + clear + theta.
   f32 rad_h = rad.ascent + rad.descent;
@@ -652,7 +652,7 @@ static ek_ml_box_t ek_ml_layout_radical(ek_ml_ctx_t *ctx, const ek_math_node_t *
   f32 deg_asc = 0.0f;
   if (n->second) {
     ek_ml_env_t deg_env = env;
-    deg_env.style = EK_MATH_STYLE_SS;
+    deg_env.style = EK_LATEX_STYLE_SS;
     ek_ml_box_t deg = ek_ml_layout_node(ctx, n->second, deg_env);
     f32 before = mc->radical_kern_before_degree * sc;
     f32 after = mc->radical_kern_after_degree * sc;
@@ -672,7 +672,7 @@ static ek_ml_box_t ek_ml_layout_radical(ek_ml_ctx_t *ctx, const ek_math_node_t *
   if (ctx->font && ctx->font->glyph_metrics && rad.g1 > rad.g0) {
     ink_right = 0.0f;
     for (u32 i = rad.g0; i < rad.g1; i++) {
-      ek_math_font_metrics_t gm = {0};
+      ek_latex_font_metrics_t gm = {0};
       ctx->font->glyph_metrics(ctx->font->user, ctx->glyphs[i].glyph, &gm);
       ink_right = EK_MAX(ink_right, ctx->glyphs[i].x - x_start + gm.x1 * ctx->glyphs[i].scale);
     }
@@ -690,9 +690,9 @@ static ek_ml_box_t ek_ml_layout_radical(ek_ml_ctx_t *ctx, const ek_math_node_t *
   return out;
 }
 
-static ek_ml_box_t ek_ml_layout_delim(ek_ml_ctx_t *ctx, const ek_math_node_t *n, ek_ml_env_t env) {
+static ek_ml_box_t ek_ml_layout_delim(ek_ml_ctx_t *ctx, const ek_latex_node_t *n, ek_ml_env_t env) {
   ek_ml_box_t out = ek_ml_empty_box(ctx);
-  out.cls = EK_MATH_ATOM_INNER;
+  out.cls = EK_LATEX_ATOM_INNER;
   f32 sc = ek_ml_scale(ctx, env.style);
   f32 axis = ctx->mc.axis_height * sc;
 
@@ -700,9 +700,9 @@ static ek_ml_box_t ek_ml_layout_delim(ek_ml_ctx_t *ctx, const ek_math_node_t *n,
   f32 half = EK_MAX(body.ascent - axis, body.descent + axis);
   f32 target_h = EK_MAX(half * 2.0f * 0.92f, 0.95f * sc);
 
-  ek_ml_box_t ldel = ek_ml_stretchy_v(ctx, n->codepoint, target_h, sc, env.color, env.tag, EK_MATH_ATOM_OPEN, true);
+  ek_ml_box_t ldel = ek_ml_stretchy_v(ctx, n->codepoint, target_h, sc, env.color, env.tag, EK_LATEX_ATOM_OPEN, true);
   ek_ml_shift(ctx, body, ldel.width, 0.0f);
-  ek_ml_box_t rdel = ek_ml_stretchy_v(ctx, n->codepoint2, target_h, sc, env.color, env.tag, EK_MATH_ATOM_CLOSE, true);
+  ek_ml_box_t rdel = ek_ml_stretchy_v(ctx, n->codepoint2, target_h, sc, env.color, env.tag, EK_LATEX_ATOM_CLOSE, true);
   ek_ml_shift(ctx, rdel, ldel.width + body.width, 0.0f);
 
   out.g1 = ctx->glyph_count;
@@ -713,9 +713,9 @@ static ek_ml_box_t ek_ml_layout_delim(ek_ml_ctx_t *ctx, const ek_math_node_t *n,
   return out;
 }
 
-static ek_ml_box_t ek_ml_layout_accent(ek_ml_ctx_t *ctx, const ek_math_node_t *n, ek_ml_env_t env) {
+static ek_ml_box_t ek_ml_layout_accent(ek_ml_ctx_t *ctx, const ek_latex_node_t *n, ek_ml_env_t env) {
   ek_ml_box_t out = ek_ml_empty_box(ctx);
-  out.cls = EK_MATH_ATOM_ORD;
+  out.cls = EK_LATEX_ATOM_ORD;
   f32 sc = ek_ml_scale(ctx, env.style);
   ek_ml_env_t base_env = env;
   base_env.cramped = true;
@@ -730,12 +730,12 @@ static ek_ml_box_t ek_ml_layout_accent(ek_ml_ctx_t *ctx, const ek_math_node_t *n
 
   ek_ml_box_t acc = n->flag
       ? ek_ml_stretchy_h(ctx, n->codepoint, base.width, sc, env.color, env.tag)
-      : ek_ml_codepoint_box(ctx, n->codepoint, env, EK_MATH_ATOM_ORD);
+      : ek_ml_codepoint_box(ctx, n->codepoint, env, EK_LATEX_ATOM_ORD);
 
   // Determine accent's ink box to position it cleanly above the base.
   f32 acc_x0 = 0.0f, acc_x1 = acc.width, acc_y0 = 0.0f;
   if (acc.g1 - acc.g0 == 1u && ctx->font && ctx->font->glyph_metrics) {
-    ek_math_font_metrics_t am = {0};
+    ek_latex_font_metrics_t am = {0};
     ctx->font->glyph_metrics(ctx->font->user, ctx->glyphs[acc.g0].glyph, &am);
     acc_x0 = am.x0 * sc;
     acc_x1 = am.x1 * sc;
@@ -754,36 +754,36 @@ static ek_ml_box_t ek_ml_layout_accent(ek_ml_ctx_t *ctx, const ek_math_node_t *n
   return out;
 }
 
-static ek_ml_box_t ek_ml_layout_overunder(ek_ml_ctx_t *ctx, const ek_math_node_t *n, ek_ml_env_t env) {
+static ek_ml_box_t ek_ml_layout_overunder(ek_ml_ctx_t *ctx, const ek_latex_node_t *n, ek_ml_env_t env) {
   ek_ml_box_t out = ek_ml_empty_box(ctx);
   out.cls = n->cls;
   f32 sc = ek_ml_scale(ctx, env.style);
-  const ek_math_font_constants_t *mc = &ctx->mc;
-  ek_math_overunder_kind_t k = (ek_math_overunder_kind_t)n->subkind;
+  const ek_latex_font_constants_t *mc = &ctx->mc;
+  ek_latex_overunder_kind_t k = (ek_latex_overunder_kind_t)n->subkind;
 
   ek_ml_env_t b_env = env;
-  if (k == EK_MATH_OU_OVERLINE) b_env.cramped = true;
+  if (k == EK_LATEX_OU_OVERLINE) b_env.cramped = true;
   ek_ml_box_t base = ek_ml_layout_node(ctx, n->child, b_env);
 
-  if (k == EK_MATH_OU_OVERLINE) {
+  if (k == EK_LATEX_OU_OVERLINE) {
     f32 gap = mc->overbar_vertical_gap * sc, th = mc->overbar_rule_thickness * sc;
     ek_ml_push_rule(ctx, 0.0f, base.ascent + gap, base.width, th, env.color, env.tag);
     out.width = base.width;
     out.ascent = base.ascent + gap + th + mc->overbar_extra_ascender * sc;
     out.descent = base.descent;
-  } else if (k == EK_MATH_OU_UNDERLINE) {
+  } else if (k == EK_LATEX_OU_UNDERLINE) {
     f32 gap = mc->underbar_vertical_gap * sc, th = mc->underbar_rule_thickness * sc;
     ek_ml_push_rule(ctx, 0.0f, -(base.descent + gap + th), base.width, th, env.color, env.tag);
     out.width = base.width;
     out.ascent = base.ascent;
     out.descent = base.descent + gap + th + mc->underbar_extra_descender * sc;
-  } else if (k == EK_MATH_OU_OVERBRACE || k == EK_MATH_OU_UNDERBRACE) {
-    u32 bcp = k == EK_MATH_OU_OVERBRACE ? 0x23DEu : 0x23DFu;
+  } else if (k == EK_LATEX_OU_OVERBRACE || k == EK_LATEX_OU_UNDERBRACE) {
+    u32 bcp = k == EK_LATEX_OU_OVERBRACE ? 0x23DEu : 0x23DFu;
     ek_ml_box_t brace = ek_ml_stretchy_h(ctx, bcp, base.width, sc, env.color, env.tag);
     f32 w = EK_MAX(base.width, brace.width);
     ek_ml_shift(ctx, base, (w - base.width) * 0.5f, 0.0f);
     f32 gap = 0.08f * sc;
-    if (k == EK_MATH_OU_OVERBRACE) {
+    if (k == EK_LATEX_OU_OVERBRACE) {
       f32 dy = base.ascent + gap + brace.descent;
       ek_ml_shift(ctx, brace, (w - brace.width) * 0.5f, dy);
       out.ascent = dy + brace.ascent;
@@ -803,7 +803,7 @@ static ek_ml_box_t ek_ml_layout_overunder(ek_ml_ctx_t *ctx, const ek_math_node_t
     f32 w = EK_MAX(base.width, ann.width);
     ek_ml_shift(ctx, base, (w - base.width) * 0.5f, 0.0f);
     f32 gap = 0.14f * sc;
-    if (k == EK_MATH_OU_OVERSET) {
+    if (k == EK_LATEX_OU_OVERSET) {
       f32 dy = base.ascent + gap + ann.descent;
       ek_ml_shift(ctx, ann, (w - ann.width) * 0.5f, dy);
       out.ascent = dy + ann.ascent;
@@ -821,15 +821,15 @@ static ek_ml_box_t ek_ml_layout_overunder(ek_ml_ctx_t *ctx, const ek_math_node_t
   return out;
 }
 
-static ek_ml_box_t ek_ml_layout_array(ek_ml_ctx_t *ctx, const ek_math_node_t *n, ek_ml_env_t env) {
+static ek_ml_box_t ek_ml_layout_array(ek_ml_ctx_t *ctx, const ek_latex_node_t *n, ek_ml_env_t env) {
   ek_ml_box_t out = ek_ml_empty_box(ctx);
-  out.cls = EK_MATH_ATOM_INNER;
+  out.cls = EK_LATEX_ATOM_INNER;
   if (!n->rows || !n->cols) return out;
 
   f32 sc = ek_ml_scale(ctx, env.style);
-  ek_math_array_kind_t ak = (ek_math_array_kind_t)n->subkind;
+  ek_latex_array_kind_t ak = (ek_latex_array_kind_t)n->subkind;
   ek_ml_env_t cell_env = env;
-  if (ak != EK_MATH_ARRAY_ALIGNED) cell_env.style = EK_MATH_STYLE_T;
+  if (ak != EK_LATEX_ARRAY_ALIGNED) cell_env.style = EK_LATEX_STYLE_T;
 
   u32 total = n->rows * n->cols;
   ek_temp_t temp = ek_scratch_begin(ctx->arena);
@@ -842,7 +842,7 @@ static ek_ml_box_t ek_ml_layout_array(ek_ml_ctx_t *ctx, const ek_math_node_t *n,
     row_a[r] = 0.72f * sc;
     row_d[r] = 0.28f * sc;
     for (u32 c = 0; c < n->cols; c++) {
-      ek_math_node_t *cell = n->cells[r * n->cols + c];
+      ek_latex_node_t *cell = n->cells[r * n->cols + c];
       ek_ml_box_t b = cell ? ek_ml_layout_node(ctx, cell, cell_env) : ek_ml_empty_box(ctx);
       boxes[r * n->cols + c] = b;
       if (b.width > col_w[c]) col_w[c] = b.width;
@@ -851,7 +851,7 @@ static ek_ml_box_t ek_ml_layout_array(ek_ml_ctx_t *ctx, const ek_math_node_t *n,
     }
   }
 
-  f32 col_gap = (ak == EK_MATH_ARRAY_ALIGNED ? 0.15f : 0.85f) * sc;
+  f32 col_gap = (ak == EK_LATEX_ARRAY_ALIGNED ? 0.15f : 0.85f) * sc;
   f32 row_gap = 0.30f * sc;
   f32 grid_h = 0.0f;
   for (u32 r = 0; r < n->rows; r++) {
@@ -861,7 +861,7 @@ static ek_ml_box_t ek_ml_layout_array(ek_ml_ctx_t *ctx, const ek_math_node_t *n,
   f32 grid_w = 0.0f;
   for (u32 c = 0; c < n->cols; c++) {
     grid_w += col_w[c];
-    if (c + 1u < n->cols) grid_w += (ak == EK_MATH_ARRAY_ALIGNED && (c & 1u)) ? 1.2f * sc : col_gap;
+    if (c + 1u < n->cols) grid_w += (ak == EK_LATEX_ARRAY_ALIGNED && (c & 1u)) ? 1.2f * sc : col_gap;
   }
 
   // Center grid vertically on math axis.
@@ -870,17 +870,17 @@ static ek_ml_box_t ek_ml_layout_array(ek_ml_ctx_t *ctx, const ek_math_node_t *n,
 
   u32 lcp = 0, rcp = 0;
   switch (ak) {
-    case EK_MATH_ARRAY_PMATRIX:  lcp = '('; rcp = ')'; break;
-    case EK_MATH_ARRAY_BMATRIX:  lcp = '['; rcp = ']'; break;
-    case EK_MATH_ARRAY_BRMATRIX: lcp = '{'; rcp = '}'; break;
-    case EK_MATH_ARRAY_VMATRIX:  lcp = '|'; rcp = '|'; break;
-    case EK_MATH_ARRAY_DVMATRIX: lcp = 0x2016u; rcp = 0x2016u; break;
-    case EK_MATH_ARRAY_CASES:    lcp = '{'; rcp = 0;   break;
+    case EK_LATEX_ARRAY_PMATRIX:  lcp = '('; rcp = ')'; break;
+    case EK_LATEX_ARRAY_BMATRIX:  lcp = '['; rcp = ']'; break;
+    case EK_LATEX_ARRAY_BRMATRIX: lcp = '{'; rcp = '}'; break;
+    case EK_LATEX_ARRAY_VMATRIX:  lcp = '|'; rcp = '|'; break;
+    case EK_LATEX_ARRAY_DVMATRIX: lcp = 0x2016u; rcp = 0x2016u; break;
+    case EK_LATEX_ARRAY_CASES:    lcp = '{'; rcp = 0;   break;
     default: break;
   }
 
   f32 pad = (lcp || rcp) ? 0.12f * sc : 0.0f;
-  ek_ml_box_t ldel = lcp ? ek_ml_stretchy_v(ctx, lcp, grid_h + 0.12f * sc, sc, env.color, env.tag, EK_MATH_ATOM_OPEN, true)
+  ek_ml_box_t ldel = lcp ? ek_ml_stretchy_v(ctx, lcp, grid_h + 0.12f * sc, sc, env.color, env.tag, EK_LATEX_ATOM_OPEN, true)
                          : ek_ml_empty_box(ctx);
   f32 x_origin = ldel.width + pad;
 
@@ -891,16 +891,16 @@ static ek_ml_box_t ek_ml_layout_array(ek_ml_ctx_t *ctx, const ek_math_node_t *n,
     for (u32 c = 0; c < n->cols; c++) {
       ek_ml_box_t b = boxes[r * n->cols + c];
       f32 dx = 0.0f;
-      if (ak == EK_MATH_ARRAY_CASES) dx = 0.0f; // left-aligned
-      else if (ak == EK_MATH_ARRAY_ALIGNED) dx = (c & 1u) ? 0.0f : (col_w[c] - b.width); // R L R L
+      if (ak == EK_LATEX_ARRAY_CASES) dx = 0.0f; // left-aligned
+      else if (ak == EK_LATEX_ARRAY_ALIGNED) dx = (c & 1u) ? 0.0f : (col_w[c] - b.width); // R L R L
       else dx = (col_w[c] - b.width) * 0.5f; // centered
       ek_ml_shift(ctx, b, x_cur + dx, baseline);
-      x_cur += col_w[c] + ((ak == EK_MATH_ARRAY_ALIGNED && (c & 1u)) ? 1.2f * sc : col_gap);
+      x_cur += col_w[c] + ((ak == EK_LATEX_ARRAY_ALIGNED && (c & 1u)) ? 1.2f * sc : col_gap);
     }
     y_cur -= row_a[r] + row_d[r] + row_gap;
   }
 
-  ek_ml_box_t rdel = rcp ? ek_ml_stretchy_v(ctx, rcp, grid_h + 0.12f * sc, sc, env.color, env.tag, EK_MATH_ATOM_CLOSE, true)
+  ek_ml_box_t rdel = rcp ? ek_ml_stretchy_v(ctx, rcp, grid_h + 0.12f * sc, sc, env.color, env.tag, EK_LATEX_ATOM_CLOSE, true)
                          : ek_ml_empty_box(ctx);
   ek_ml_shift(ctx, rdel, x_origin + grid_w + pad, 0.0f);
 
@@ -913,70 +913,70 @@ static ek_ml_box_t ek_ml_layout_array(ek_ml_ctx_t *ctx, const ek_math_node_t *n,
   return out;
 }
 
-static ek_ml_box_t ek_ml_layout_node(ek_ml_ctx_t *ctx, const ek_math_node_t *n, ek_ml_env_t env) {
+static ek_ml_box_t ek_ml_layout_node(ek_ml_ctx_t *ctx, const ek_latex_node_t *n, ek_ml_env_t env) {
   if (!n) return ek_ml_empty_box(ctx);
   f32 sc = ek_ml_scale(ctx, env.style);
   switch (n->kind) {
-    case EK_MATH_NODE_ROW:
+    case EK_LATEX_NODE_ROW:
       return ek_ml_layout_row(ctx, n->child, env);
-    case EK_MATH_NODE_SYMBOL: {
-      if (n->cls == EK_MATH_ATOM_OP && env.style == EK_MATH_STYLE_D) {
+    case EK_LATEX_NODE_SYMBOL: {
+      if (n->cls == EK_LATEX_ATOM_OP && env.style == EK_LATEX_STYLE_D) {
         return ek_ml_stretchy_v(ctx, n->codepoint, ctx->mc.display_operator_min_height * sc, sc, env.color, env.tag,
-                                EK_MATH_ATOM_OP, true);
+                                EK_LATEX_ATOM_OP, true);
       }
       return ek_ml_codepoint_box(ctx, n->codepoint, env, n->cls);
     }
-    case EK_MATH_NODE_OP_WORD: {
+    case EK_LATEX_NODE_OP_WORD: {
       ek_ml_env_t op_env = env;
-      op_env.font_var = EK_MATH_FONT_RM;
-      return ek_ml_layout_text_run(ctx, n->text, op_env, EK_MATH_ATOM_OP);
+      op_env.font_var = EK_LATEX_FONT_RM;
+      return ek_ml_layout_text_run(ctx, n->text, op_env, EK_LATEX_ATOM_OP);
     }
-    case EK_MATH_NODE_TEXT: {
+    case EK_LATEX_NODE_TEXT: {
       ek_ml_env_t t_env = env;
-      t_env.font_var = (ek_math_font_variant_e)n->subkind;
-      return ek_ml_layout_text_run(ctx, n->text, t_env, EK_MATH_ATOM_ORD);
+      t_env.font_var = (ek_latex_font_variant_e)n->subkind;
+      return ek_ml_layout_text_run(ctx, n->text, t_env, EK_LATEX_ATOM_ORD);
     }
-    case EK_MATH_NODE_SCRIPTS:
+    case EK_LATEX_NODE_SCRIPTS:
       return ek_ml_layout_scripts(ctx, n, env);
-    case EK_MATH_NODE_FRAC:
+    case EK_LATEX_NODE_FRAC:
       return ek_ml_layout_frac(ctx, n, env);
-    case EK_MATH_NODE_RADICAL:
+    case EK_LATEX_NODE_RADICAL:
       return ek_ml_layout_radical(ctx, n, env);
-    case EK_MATH_NODE_DELIM:
+    case EK_LATEX_NODE_DELIM:
       return ek_ml_layout_delim(ctx, n, env);
-    case EK_MATH_NODE_SIZED_DELIM:
+    case EK_LATEX_NODE_SIZED_DELIM:
       return ek_ml_stretchy_v(ctx, n->codepoint, n->value * sc, sc, env.color, env.tag, n->cls, true);
-    case EK_MATH_NODE_ACCENT:
+    case EK_LATEX_NODE_ACCENT:
       return ek_ml_layout_accent(ctx, n, env);
-    case EK_MATH_NODE_OVERUNDER:
+    case EK_LATEX_NODE_OVERUNDER:
       return ek_ml_layout_overunder(ctx, n, env);
-    case EK_MATH_NODE_ARRAY:
+    case EK_LATEX_NODE_ARRAY:
       return ek_ml_layout_array(ctx, n, env);
-    case EK_MATH_NODE_FONT: {
+    case EK_LATEX_NODE_FONT: {
       ek_ml_env_t f_env = env;
-      f_env.font_var = (ek_math_font_variant_e)n->subkind;
+      f_env.font_var = (ek_latex_font_variant_e)n->subkind;
       return ek_ml_layout_node(ctx, n->child, f_env);
     }
-    case EK_MATH_NODE_COLOR: {
+    case EK_LATEX_NODE_COLOR: {
       ek_ml_env_t c_env = env;
       c_env.color = n->color;
       return ek_ml_layout_node(ctx, n->child, c_env);
     }
-    case EK_MATH_NODE_TAG: {
+    case EK_LATEX_NODE_TAG: {
       ek_ml_env_t t_env = env;
       t_env.tag = n->tag;
       return ek_ml_layout_node(ctx, n->child, t_env);
     }
-    case EK_MATH_NODE_SPACE:
-    case EK_MATH_NODE_STYLE:
+    case EK_LATEX_NODE_SPACE:
+    case EK_LATEX_NODE_STYLE:
       return ek_ml_empty_box(ctx);
   }
   return ek_ml_empty_box(ctx);
 }
 
-ek_math_layout_t ek_math_layout_ast(ek_arena_t *arena, const ek_math_font_iface_t *font, const ek_math_node_t *root,
+ek_latex_layout_t ek_latex_layout_ast(ek_arena_t *arena, const ek_latex_font_iface_t *font, const ek_latex_node_t *root,
                                     bool display_style, ek_color_t default_color) {
-  ek_math_layout_t out = {0};
+  ek_latex_layout_t out = {0};
   if (!arena || !font || !root) return out;
   if (!default_color.r && !default_color.g && !default_color.b && !default_color.a) default_color = EK_WHITE;
 
@@ -985,15 +985,15 @@ ek_math_layout_t ek_math_layout_ast(ek_arena_t *arena, const ek_math_font_iface_
   ek_ml_ctx_t ctx = {
     .arena = temp.arena,
     .font = font,
-    .mc = font->consts.axis_height > 0.0f ? font->consts : ek_math_default_constants(),
-    .glyphs = EK_PUSH_ARRAY(temp.arena, ek_math_glyph_t, gcap),
+    .mc = font->consts.axis_height > 0.0f ? font->consts : ek_latex_default_constants(),
+    .glyphs = EK_PUSH_ARRAY(temp.arena, ek_latex_glyph_t, gcap),
     .glyph_cap = gcap,
-    .rules = EK_PUSH_ARRAY(temp.arena, ek_math_rule_t, rcap),
+    .rules = EK_PUSH_ARRAY(temp.arena, ek_latex_rule_t, rcap),
     .rule_cap = rcap,
   };
   ek_ml_env_t env = {
-    .style = display_style ? EK_MATH_STYLE_D : EK_MATH_STYLE_T,
-    .font_var = EK_MATH_FONT_DEFAULT,
+    .style = display_style ? EK_LATEX_STYLE_D : EK_LATEX_STYLE_T,
+    .font_var = EK_LATEX_FONT_DEFAULT,
     .color = default_color,
   };
   ek_ml_box_t box = ek_ml_layout_node(&ctx, root, env);
@@ -1005,14 +1005,14 @@ ek_math_layout_t ek_math_layout_ast(ek_arena_t *arena, const ek_math_font_iface_
   out.glyph_count = ctx.glyph_count;
   out.rule_count = ctx.rule_count;
   if (ctx.glyph_count) {
-    out.glyphs = EK_PUSH_ARRAY(arena, ek_math_glyph_t, ctx.glyph_count);
+    out.glyphs = EK_PUSH_ARRAY(arena, ek_latex_glyph_t, ctx.glyph_count);
     for (u32 i = 0; i < ctx.glyph_count; i++) {
       out.glyphs[i] = ctx.glyphs[i];
       out.glyphs[i].y = -ctx.glyphs[i].y;
     }
   }
   if (ctx.rule_count) {
-    out.rules = EK_PUSH_ARRAY(arena, ek_math_rule_t, ctx.rule_count);
+    out.rules = EK_PUSH_ARRAY(arena, ek_latex_rule_t, ctx.rule_count);
     for (u32 i = 0; i < ctx.rule_count; i++) {
       out.rules[i] = ctx.rules[i];
       // Rule y was bottom in y-up -> top in y-down is -(y_bottom + h).
@@ -1023,25 +1023,25 @@ ek_math_layout_t ek_math_layout_ast(ek_arena_t *arena, const ek_math_font_iface_
   return out;
 }
 
-ek_math_layout_t ek_math_typeset(ek_arena_t *arena, const ek_math_font_iface_t *font, sp_str_t tex,
+ek_latex_layout_t ek_latex_typeset(ek_arena_t *arena, const ek_latex_font_iface_t *font, sp_str_t tex,
                                  bool display_style, ek_color_t default_color) {
-  if (!arena || !font) return (ek_math_layout_t){0};
+  if (!arena || !font) return (ek_latex_layout_t){0};
   ek_temp_t temp = ek_scratch_begin(arena);
   sp_str_t err = {0};
-  ek_math_node_t *ast = ek_math_parse(temp.arena, tex, &err);
+  ek_latex_node_t *ast = ek_latex_parse(temp.arena, tex, &err);
   if (ast) {
-    ek_math_layout_t layout = ek_math_layout_ast(arena, font, ast, display_style, default_color);
+    ek_latex_layout_t layout = ek_latex_layout_ast(arena, font, ast, display_style, default_color);
     ek_temp_end(temp);
     return layout;
   }
   // Parse error: render the raw TeX string in red so live editors never break.
-  ek_math_node_t err_node = {
-    .kind = EK_MATH_NODE_TEXT,
-    .cls = EK_MATH_ATOM_ORD,
+  ek_latex_node_t err_node = {
+    .kind = EK_LATEX_NODE_TEXT,
+    .cls = EK_LATEX_ATOM_ORD,
     .text = tex,
-    .subkind = EK_MATH_FONT_TT,
+    .subkind = EK_LATEX_FONT_TT,
   };
-  ek_math_layout_t layout = ek_math_layout_ast(arena, font, &err_node, false, EK_COLOR(0xFC, 0x55, 0x55, 255));
+  ek_latex_layout_t layout = ek_latex_layout_ast(arena, font, &err_node, false, EK_COLOR(0xFC, 0x55, 0x55, 255));
   layout.error = true;
   layout.error_msg = err;
   ek_temp_end(temp);
@@ -1051,8 +1051,8 @@ ek_math_layout_t ek_math_typeset(ek_arena_t *arena, const ek_math_font_iface_t *
 // ---------------------------------------------------------------------------
 // Formula morph glyph matching (\ek{key} tags first, then LCS on glyph/codepoint).
 
-ek_math_morph_plan_t ek_math_morph_match(ek_arena_t *arena, const ek_math_layout_t *from, const ek_math_layout_t *to) {
-  ek_math_morph_plan_t plan = {0};
+ek_latex_morph_plan_t ek_latex_morph_match(ek_arena_t *arena, const ek_latex_layout_t *from, const ek_latex_layout_t *to) {
+  ek_latex_morph_plan_t plan = {0};
   if (!arena || !from || !to) return plan;
   u32 n = from->glyph_count, m = to->glyph_count;
   if (!n && !m) return plan;
@@ -1090,9 +1090,9 @@ ek_math_morph_plan_t ek_math_morph_match(ek_arena_t *arena, const ek_math_layout
     u32 cols = nb + 1u;
     u16 *dp = EK_PUSH_ARRAY(temp.arena, u16, (u64)(na + 1u) * cols);
     for (u32 i = na; i-- > 0;) {
-      const ek_math_glyph_t *ga = &from->glyphs[ua[i]];
+      const ek_latex_glyph_t *ga = &from->glyphs[ua[i]];
       for (u32 j = nb; j-- > 0;) {
-        const ek_math_glyph_t *gb = &to->glyphs[ub[j]];
+        const ek_latex_glyph_t *gb = &to->glyphs[ub[j]];
         bool same = (ga->glyph && ga->glyph == gb->glyph) || (ga->codepoint && ga->codepoint == gb->codepoint);
         if (same) {
           dp[i * cols + j] = (u16)(dp[(i + 1u) * cols + (j + 1u)] + 1u);
@@ -1105,8 +1105,8 @@ ek_math_morph_plan_t ek_math_morph_match(ek_arena_t *arena, const ek_math_layout
     }
     u32 i = 0, j = 0;
     while (i < na && j < nb) {
-      const ek_math_glyph_t *ga = &from->glyphs[ua[i]];
-      const ek_math_glyph_t *gb = &to->glyphs[ub[j]];
+      const ek_latex_glyph_t *ga = &from->glyphs[ua[i]];
+      const ek_latex_glyph_t *gb = &to->glyphs[ub[j]];
       bool same = (ga->glyph && ga->glyph == gb->glyph) || (ga->codepoint && ga->codepoint == gb->codepoint);
       if (same && dp[i * cols + j] == (u16)(dp[(i + 1u) * cols + (j + 1u)] + 1u)) {
         match_from[ua[i]] = (s32)ub[j];
@@ -1122,18 +1122,18 @@ ek_math_morph_plan_t ek_math_morph_match(ek_arena_t *arena, const ek_math_layout
 
   // Emit unified pair list: matched pairs, then unmatched outgoing, then unmatched incoming.
   u32 cap = n + m;
-  plan.pairs = EK_PUSH_ARRAY(arena, ek_math_morph_pair_t, cap);
+  plan.pairs = EK_PUSH_ARRAY(arena, ek_latex_morph_pair_t, cap);
   for (u32 i = 0; i < n; i++) {
     if (match_from[i] >= 0) {
-      plan.pairs[plan.pair_count++] = (ek_math_morph_pair_t){ (s32)i, match_from[i] };
+      plan.pairs[plan.pair_count++] = (ek_latex_morph_pair_t){ (s32)i, match_from[i] };
       plan.matched_count++;
     } else {
-      plan.pairs[plan.pair_count++] = (ek_math_morph_pair_t){ (s32)i, -1 };
+      plan.pairs[plan.pair_count++] = (ek_latex_morph_pair_t){ (s32)i, -1 };
     }
   }
   for (u32 j = 0; j < m; j++) {
     if (match_to[j] < 0) {
-      plan.pairs[plan.pair_count++] = (ek_math_morph_pair_t){ -1, (s32)j };
+      plan.pairs[plan.pair_count++] = (ek_latex_morph_pair_t){ -1, (s32)j };
     }
   }
   ek_temp_end(temp);

@@ -8,7 +8,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 mkdir -p out/tests
-clang -std=c11 -O2 --target=wasm32 -nostdlib -matomics -mbulk-memory -isystem ek/vendors \
+clang -std=c11 -O2 --target=wasm32 -nostdlib -matomics -mbulk-memory -isystem ek/_vendors \
   -Wl,--no-entry -Wl,--allow-undefined -Wl,--shared-memory -Wl,--import-memory -Wl,--max-memory=1073741824 \
   -Wl,--export=__wasm_init_tls -Wl,--export=__stack_pointer \
   tests/wasm_threads/spike.c -o out/tests/wasm_threads_spike.wasm

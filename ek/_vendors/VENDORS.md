@@ -26,7 +26,7 @@ A credits file generated from this list ships with every build.
 | stb_image_write.h  | `stb/`     | PNG writing (screenshots) | runtime (desktop; web later) + tools | public domain or MIT  | v1.19, commit not recorded | none |
 | minih264e.h        | `minih264/` | H.264 encoding (video capture: `.mov`, `.mp4`) | runtime (desktop capture) | CC0 1.0 (public domain; `minih264/LICENSE`) | lieff/minih264 @ 207dee34 (2026-11-16) | see below |
 | pl_mpeg.h          | `pl_mpeg/` | MPEG-1 video + MP2 audio decoding (video playback) | runtime | MIT (in the header) | phoboslab/pl_mpeg @ c871f2be (2025-12-30) | see below |
-| cgltf.h            | `../../tools/cook/vendors/cgltf/` | glTF import               | tools                     | MIT                              | v1.15            | none          |
+| cgltf.h            | `../../tools/cook/_vendors/cgltf/` | glTF import               | tools                     | MIT                              | v1.15            | none          |
 | slangc             | `../../tools/bin/` | shader compiling     | tools (binary, not committed) | confirm before shipping      | not installed    | none          |
 | OpenXR loader      | (later)    | VR                        | runtime (VR builds)       | Apache-2.0                       | later            | none          |
 

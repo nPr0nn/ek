@@ -166,7 +166,7 @@ typedef struct {
   f32 x, y, width, height;
 } ek_rect_t;
 
-// sRGB, straight (not premultiplied) alpha, like raylib and CSS.
+// sRGB, straight (not premultiplied) alpha, like CSS.
 typedef struct {
   u8 r, g, b, a;
 } ek_color_t;
@@ -187,7 +187,7 @@ typedef struct {
 #define EK_PURPLE    EK_COLOR(200, 122, 255, 255)
 #define EK_MAGENTA   EK_COLOR(255, 0, 255, 255)
 
-// A 2D camera, raylib's Camera2D: the world point target appears at offset
+// A 2D camera: the world point target appears at offset
 // on screen, turned by rotation degrees (clockwise on a y-down screen) and
 // scaled by zoom (0 counts as 1).
 typedef struct {
@@ -224,7 +224,7 @@ static inline ek_vec2_t ek_camera2d_to_world(const ek_camera2d_t *cam, ek_vec2_t
   return (ek_vec2_t){ c * x + s * y + cam->target.x, -s * x + c * y + cam->target.y };
 }
 
-// Splines (raylib's GetSplinePoint*): a segment's point at t in 0..1.
+// Splines: a segment's point at t in 0..1.
 typedef enum {
   EK_SPLINE_LINEAR = 0,       // through every point
   EK_SPLINE_BASIS,            // B-spline: near the points, not through them; 4 points a segment, sliding by 1

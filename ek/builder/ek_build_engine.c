@@ -141,11 +141,11 @@ static void ek_build_push_dirs(ek_build_t *b, ek_build_engine_t *e, ek_build_str
   sp_da_push(*flags, EK_F(b, "-I{}", EK_STR(e->dir)));
   // A system include path, so vendored code doesn't trip our warnings.
   sp_da_push(*flags, EK_S("-isystem"));
-  sp_da_push(*flags, EK_F(b, "{}/vendors", EK_STR(e->dir)));
+  sp_da_push(*flags, EK_F(b, "{}/_vendors", EK_STR(e->dir)));
 }
 
 // Linux: X11, Wayland, Vulkan, PipeWire and ALSA, all loaded at runtime. Nothing beyond the C library's headers is
-// needed: X11's headers and Vulkan's are in ek/vendors, the rest is declared where it is used.
+// needed: X11's headers and Vulkan's are in ek/_vendors, the rest is declared where it is used.
 static bool ek_build_plan_linux(ek_build_t *b, ek_build_engine_t *e) {
   if (ek_build_host() != EK_BUILD_LINUX) {
     EK_ERROR(b, "Linux builds are made on Linux");
@@ -318,7 +318,7 @@ static bool ek_build_plan_engine(ek_build_t *b, ek_build_engine_t *e) {
     ek_build_push_common(b, lists[i]);
   }
   ek_build_add_shaders(b, EK_F(b, "{}/shaders", EK_STR(e->dir)), EK_F(b, "{}/data/shaders", EK_STR(b->out)));
-  ek_build_add_copy_dir(b, EK_F(b, "{}/vendors/fonts", EK_STR(e->dir)), EK_F(b, "{}/data/fonts", EK_STR(b->out))); // with their licences
+  ek_build_add_copy_dir(b, EK_F(b, "{}/_vendors/fonts", EK_STR(e->dir)), EK_F(b, "{}/data/fonts", EK_STR(b->out))); // with their licences
   return true;
 }
 

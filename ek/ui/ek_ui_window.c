@@ -135,7 +135,7 @@ static void ek_ui_dock_place(ek_ui_t *ui, u64 window, u32 node, ek_ui_dock_side_
     ui->dock[b].tabs[0] = window;
     bool first = side == EK_UI_DOCK_LEFT || side == EK_UI_DOCK_TOP;
     f32 r = EK_CLAMP(ratio > 0.0f ? ratio : 0.5f, 0.05f, 0.95f);
-    // It opens from nothing (raddebugger's: the new panel's rect grows from a sliver at its neighbour's edge).
+    // It opens from nothing (the new panel's rect grows from a sliver at its neighbour's edge).
     *n = (ek_ui_dock_node_t){ .space = space, .parent = old.parent, .split = (side == EK_UI_DOCK_LEFT || side == EK_UI_DOCK_RIGHT) ? 1 : 2,
                               .ratio = first ? r : 1.0f - r, .rect = old.rect, .shown = first ? 0.0f : 1.0f,
                               .shown_set = ui->frame_index > 5u };
@@ -197,18 +197,18 @@ bool ek_ui_window_show(ek_ui_t *ui, sp_str_t title) {
 }
 
 // ---------------------------------------------------------------------------
-// Tabs, as raddebugger draws them: a rounded top and a border all around
+// Tabs: a rounded top and a border all around
 // (blue on the selected tab), apart by 0.4em; a new tab grows from nothing and
 // its neighbours slide to make room; the selected tab of the focused panel
 // grows by 2.5em for its menu button; the close button is always there.
-// Lengths: em is raddebugger's unit, 0.75 of the font's size.
+// Lengths: an em is 0.75 of the font's size.
 
 static f32 ek_ui_em(ek_ui_t *ui) {
   return ek_ui_theme(ui)->font_size * 0.75f;
 }
 
 static f32 ek_ui_tab_bar_h(ek_ui_t *ui) {
-  return ek_floorf(3.0f * ek_ui_em(ui)); // raddebugger's 3em
+  return ek_floorf(3.0f * ek_ui_em(ui)); // 3em
 }
 
 // Scrolls sideways (the wheel too) when its tabs don't fit.
@@ -221,10 +221,10 @@ static ek_ui_box_desc_t ek_ui_tab_bar_desc(ek_ui_t *ui) {
 
 static bool ek_ui_drag_moved(ek_ui_t *ui) {
   f32 dx = ui->in.mouse.x - ui->press_pos.x, dy = ui->in.mouse.y - ui->press_pos.y;
-  return dx * dx + dy * dy > 100.0f * ui->in.scale * ui->in.scale; // raddebugger's 10 pixels
+  return dx * dx + dy * dy > 100.0f * ui->in.scale * ui->in.scale; // 10 pixels
 }
 
-// raddebugger's small buttons on a tab or a title: a slot 2.5em wide, the pill
+// Small buttons on a tab or a title: a slot 2.5em wide, the pill
 // inset half an em each side, the glyph about three quarters of a line;
 // transparent until hovered. True when clicked; rect: the pill's (for menus).
 static bool ek_ui_pill_button(ek_ui_t *ui, const char *name, ek_ui_icon_t icon, f32 height, ek_rect_t *rect) {
@@ -256,7 +256,7 @@ typedef struct {
   bool active;   // the selected tab
   bool closable; // a close button
   bool menu;     // the selected tab of the focused panel: a menu button (it grows for it)
-  bool hollow;   // being dragged elsewhere: an outline in its place (raddebugger's)
+  bool hollow;   // being dragged elsewhere: an outline in its place
   ek_ui_icon_t icon;
   ek_ui_image_t image;
 } ek_ui_tab_look_t;
@@ -273,7 +273,7 @@ static ek_ui_box_t *ek_ui_tab_build(ek_ui_t *ui, ek_ui_key_t key, sp_str_t title
   f32 em = ek_ui_em(ui), h = ek_ui_tab_bar_h(ui) - 1.0f;
   bool has_icon = look.icon != EK_UI_ICON_NONE || look.image.svg.v || look.image.texture.v;
   *out = (ek_ui_tab_out_t){0};
-  // The width it wants (logical pixels), raddebugger's: title + 1em + the buttons' slots.
+  // The width it wants (logical pixels): title + 1em + the buttons' slots.
   ek_ui_text_style_t st = ek_ui_text_resolve(ui, NULL);
   f32 text_w = ek_ui_measure(ui, title, st.font, st.size, 0.0f).x / ui->in.scale;
   f32 slot = ek_floorf(2.5f * em);
@@ -334,7 +334,7 @@ static bool ek_ui_dock_has(const ek_ui_dock_node_t *n, u64 window) {
   return false;
 }
 
-// A drop site, raddebugger's: a tile (popping in) with a picture of where the
+// A drop site: a tile (popping in) with a picture of where the
 // window would go. icon: 0 the middle, 1-4 left, right, top, bottom, 5 between
 // panels side by side, 6 between stacked ones.
 static void ek_ui_dock_site(ek_ui_t *ui, ek_ui_key_t key, ek_rect_t r, u32 icon, bool on) {
@@ -367,7 +367,7 @@ static void ek_ui_dock_site(ek_ui_t *ui, ek_ui_key_t key, ek_rect_t r, u32 icon,
 }
 
 // The tag a dragged tab leaves the panels with: its icon and title at the
-// mouse, and under them the window itself, live and small (raddebugger's): the
+// mouse, and under them the window itself, live and small: the
 // host redraws its panel's draw items into the preview box (ek_ui_engine.c).
 static void ek_ui_dock_drag_tag(ek_ui_t *ui) {
   if (!ui->drag_docked || !ek_ui_drag_moved(ui) || ui->ghost_frame == ui->frame_index) return;
@@ -405,7 +405,7 @@ static void ek_ui_dock_drag_tag(ek_ui_t *ui) {
 }
 
 // Where a dragged window would land, from last frame's rects, before the
-// panels are built (their bars show the placeholder). raddebugger's sites:
+// panels are built (their bars show the placeholder). Sites:
 // on every boundary between panels and on the space's edges (a new panel
 // there); over a panel's tab bar, the slot between tabs nearest the mouse (a
 // tab there: also how tabs reorder); over a panel, its cross of five. Over a
@@ -579,8 +579,8 @@ static void ek_ui_dock_node_build(ek_ui_t *ui, u64 space, u32 i, ek_ui_size_t w,
     u32 c0 = n->child[0] - 1u, c1 = n->child[1] - 1u;
     ek_ui_dock_node_build(ui, space, c0, across ? ek_ui_dock_size(share, true) : EK_UI_GROW(),
                           across ? EK_UI_GROW() : ek_ui_dock_size(share, true), depth + 1u);
-    // raddebugger's splitters: an invisible strip in the gutter; a double click evens the two sides.
-    // 4 pixels of gutter; the grip that takes the mouse is wider (raddebugger's 2/3 of a line).
+    // Splitters: an invisible strip in the gutter; a double click evens the two sides.
+    // 4 pixels of gutter; the grip that takes the mouse is wider (2/3 of a line).
     ek_ui_box_t *line = ek_ui_box_begin_key(ui, ek_ui_key_mix(base, "##splitter"), sp_str_lit("##splitter"), &(ek_ui_box_desc_t){
       .width = across ? EK_UI_FIXED(4) : EK_UI_GROW(), .height = across ? EK_UI_GROW() : EK_UI_FIXED(4), .kind = EK_UI_KIND_SPLITTER });
     ek_ui_box_t *sp = ek_ui_box_begin(ui, sp_str_lit("##grip"), &(ek_ui_box_desc_t){
@@ -612,7 +612,7 @@ static void ek_ui_dock_node_build(ek_ui_t *ui, u64 space, u32 i, ek_ui_size_t w,
     ek_ui_box_desc_t bar_desc = ek_ui_tab_bar_desc(ui);
     ek_ui_box_t *bar = ek_ui_box_begin_key(ui, ek_ui_key_mix(base, "##tabs"), sp_str_lit("##tabs"), &bar_desc);
     for (u32 j = 0; j <= n->tab_count; j++) {
-      // Where a dragged tab would go: an outline 4em wide, growing open (raddebugger's).
+      // Where a dragged tab would go: an outline 4em wide, growing open.
       if (ui->drop_tab_leaf == (s32)i && ui->drop_index == (s32)j) {
         f32 em = ek_ui_em(ui);
         ek_ui_box_t *ph = ek_ui_box_begin_key(ui, ek_ui_key_global(sp_str_lit("##ek_tab_slot")), sp_str_lit("##slot"), &(ek_ui_box_desc_t){
@@ -768,7 +768,7 @@ static void ek_ui_dock_frame_end(ek_ui_t *ui) {
       if (sb) n->rect = ui->boxes[sb].rect;
     }
   }
-  // A press inside a panel focuses it (raddebugger's: the others are shaded).
+  // A press inside a panel focuses it (the others are shaded).
   if (ui->in.mouse_pressed[0] && ui->press_box.v) {
     for (u32 p = ek_ui_find(ui, ui->press_box); p; p = ui->boxes[p].parent) {
       if (ui->boxes[p].desc.kind != EK_UI_KIND_DOCK) continue;
@@ -1144,7 +1144,7 @@ void ek_ui_window_end(ek_ui_t *ui) {
     ek_ui_box_end(ui);
   } else if (kind == 2) { // docked: content, then the leaf (a parent push)
     ek_ui_scroll_end(ui);
-    // raddebugger's shade over a panel without the focus (drawn only: clicks go through).
+    // A shade over a panel without the focus (drawn only: clicks go through).
     s32 leaf = ui->windows[EK_MIN(ui->window_depth, EK_UI_WINDOWS - 1u)].leaf;
     if (leaf >= 0 && !ek_ui_dock_focused(ui, &ui->dock[leaf])) {
       ek_ui_box_begin(ui, (sp_str_t){0}, &(ek_ui_box_desc_t){

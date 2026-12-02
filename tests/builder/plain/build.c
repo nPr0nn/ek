@@ -1,5 +1,5 @@
 // A plain C project: no engine. ek/ is a copy or a link of the engine's folder
-// (only ek/builder and ek/vendors/sp are needed).
+// (only ek/builder and ek/_vendors/sp are needed).
 #include "ek/builder/ek_build.c"
 
 static s32 say(ek_build_t *b, ek_build_strs_t args) {

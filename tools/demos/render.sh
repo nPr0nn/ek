@@ -3,7 +3,7 @@
 # headless through its sample, every frame and its sound captured offline (no
 # dropped frames, the same file each time) to out/demos/<sample>.mp4.
 #
-#   tools/demos/render.sh [sample...]     e.g. tools/demos/render.sh 25_math
+#   tools/demos/render.sh [sample...]     e.g. tools/demos/render.sh 25_latex
 #
 # One at a time, niced, on EK_LANES lanes (default 2) so the desktop stays
 # usable. Release binaries (./build -release) render far faster.

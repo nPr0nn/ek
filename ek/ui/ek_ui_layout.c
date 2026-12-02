@@ -177,8 +177,7 @@ static void ek_ui_fit(ek_ui_t *ui, u32 count, u32 axis) {
       min = (along ? sum_min + gaps : most_min) + k->pad[axis];
       // Scrolling boxes don't grow with what they scroll, and clipping boxes
       // (panels, windows' content) may get smaller than what's in them: it is
-      // cut at their edge, never pushed out over their neighbours (raddebugger's
-      // panels shrink to 50 px whatever they hold).
+      // cut at their edge, never pushed out over their neighbours.
       if (k->bits & (EK_UI_NODE_CLIPS | (EK_UI_NODE_SCROLL_X << axis))) min = k->pad[axis];
     }
     k->pref[axis] = ek_ui_clamp_size(k, axis, pref);
@@ -218,7 +217,7 @@ static void ek_ui_distribute(ek_ui_node_t *nodes, const ek_ui_node_t *b, u32 axi
   }
   used += b->count > 1 ? b->gap * (f32)(b->count - 1) : 0.0f;
   f32 left = content - used;
-  // Growing: the smallest growers first, until they are even (clay's rule),
+  // Growing: the smallest growers first, until they are even,
   // never past a max. Shrinking: the largest shrinkable first, never below a
   // min. A scrolling box never squeezes its children.
   for (u32 round = 0; round < 32 && ek_absf(left) > 0.01f; round++) {

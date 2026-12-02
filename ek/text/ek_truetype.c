@@ -48,7 +48,7 @@ typedef struct {
   u32 math_table;
   u32 math_glyph_info;
   u32 math_variants;
-  ek_math_constants_t math_consts;
+  ek_latex_constants_t math_consts;
 } ek_tt_font_t;
 
 static u16 ek_tt_u16(const u8 *p) { return (u16)((u32)p[0] << 8 | p[1]); }
@@ -119,7 +119,7 @@ static ek_tt_font_t *ek_tt_open(ek_arena_t *arena, const u8 *data, u64 size, ek_
     if (c_off && (u64)math + c_off + 214u <= size) {
       const u8 *c = data + math + c_off;
       f32 s = f->scale;
-      ek_math_constants_t mc = { .present = true };
+      ek_latex_constants_t mc = { .present = true };
       mc.script_scale                = (f32)ek_tt_s16(c + 0) / 100.0f;
       mc.script_script_scale         = (f32)ek_tt_s16(c + 2) / 100.0f;
       mc.delimited_sub_formula_min_h = (f32)ek_tt_u16(c + 4) * s;
@@ -275,7 +275,7 @@ static u32 ek_tt_math_construction(ek_tt_font_t *f, u32 glyph, bool vertical) {
   return rel && (u64)mv + rel + 4u <= f->size ? mv + rel : 0u;
 }
 
-static u32 ek_tt_math_variants(ek_tt_font_t *f, u32 glyph, bool vertical, ek_math_variant_t *out, u32 cap) {
+static u32 ek_tt_math_variants(ek_tt_font_t *f, u32 glyph, bool vertical, ek_latex_variant_t *out, u32 cap) {
   u32 con = ek_tt_math_construction(f, glyph, vertical);
   if (!con) return 0u;
   const u8 *d = f->info.data;
@@ -283,7 +283,7 @@ static u32 ek_tt_math_variants(ek_tt_font_t *f, u32 glyph, bool vertical, ek_mat
   if ((u64)con + 4u + (u64)cnt * 4u > f->size) return 0u;
   for (u32 i = 0; i < cnt && i < cap; i++) {
     const u8 *r = d + con + 4u + i * 4u;
-    out[i] = (ek_math_variant_t){
+    out[i] = (ek_latex_variant_t){
       .glyph = ek_tt_u16(r),
       .advance = (f32)ek_tt_u16(r + 2) * f->scale,
     };
@@ -291,8 +291,8 @@ static u32 ek_tt_math_variants(ek_tt_font_t *f, u32 glyph, bool vertical, ek_mat
   return cnt;
 }
 
-static bool ek_tt_math_assembly(ek_tt_font_t *f, u32 glyph, bool vertical, ek_math_assembly_t *out) {
-  *out = (ek_math_assembly_t){0};
+static bool ek_tt_math_assembly(ek_tt_font_t *f, u32 glyph, bool vertical, ek_latex_assembly_t *out) {
+  *out = (ek_latex_assembly_t){0};
   u32 con = ek_tt_math_construction(f, glyph, vertical);
   if (!con) return false;
   const u8 *d = f->info.data;
@@ -303,10 +303,10 @@ static bool ek_tt_math_assembly(ek_tt_font_t *f, u32 glyph, bool vertical, ek_ma
   out->italics_correction = (f32)ek_tt_s16(d + as) * f->scale;
   u32 cnt = ek_tt_u16(d + as + 4);
   if ((u64)as + 6u + (u64)cnt * 10u > f->size) return false;
-  u32 n = EK_MIN(cnt, (u32)EK_MATH_MAX_PARTS);
+  u32 n = EK_MIN(cnt, (u32)EK_LATEX_MAX_PARTS);
   for (u32 i = 0; i < n; i++) {
     const u8 *p = d + as + 6u + i * 10u;
-    out->parts[i] = (ek_math_part_t){
+    out->parts[i] = (ek_latex_part_t){
       .glyph = ek_tt_u16(p),
       .start_connector = (f32)ek_tt_u16(p + 2) * f->scale,
       .end_connector = (f32)ek_tt_u16(p + 4) * f->scale,

@@ -359,7 +359,7 @@ static ek_ui_signal_t ek_ui_edit_widget(ek_ui_t *ui, sp_str_t label, c8 *buf, u3
         if (y > b.y + 0.5f || lh <= 0.0f) break;
       }
     }
-    // raddebugger's caret: no blink; a comet trail from where it was (easing
+    // The caret: no blink; a comet trail from where it was (easing
     // at the hover rate) to where it is, bright at the caret, a tenth at the tail.
     if (ui->caret_anim_key != f->key.v || ui->caret_reset) {
       ui->caret_anim_key = f->key.v;

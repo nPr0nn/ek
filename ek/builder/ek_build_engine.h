@@ -54,7 +54,7 @@ typedef struct {
 ek_build_program_t *ek_build_game(ek_build_t *b, const ek_build_game_t *game);
 // Every folder in dir that has a main.c.
 void                ek_build_games_in(ek_build_t *b, const c8 *dir);
-// Defines for the engine and every game: "-DEK_NO_VIDEO -DEK_NO_MATH" (what there is: ek/ek_engine.c).
+// Defines for the engine and every game: "-DEK_NO_VIDEO -DEK_NO_LATEX" (what there is: ek/ek_engine.c).
 void                ek_build_engine_flags(ek_build_t *b, const c8 *flags);
 // The engine's folder (ek), from build.c's.
 const c8           *ek_build_engine_dir(ek_build_t *b);

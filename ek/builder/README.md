@@ -64,7 +64,7 @@ ek_build_game(b, &(ek_build_game_t){
 
 ## Any C project
 
-Only `ek/builder` and `ek/vendors/sp` are needed.
+Only `ek/builder` and `ek/_vendors/sp` are needed.
 
 ```c
 #include "ek/builder/ek_build.c"

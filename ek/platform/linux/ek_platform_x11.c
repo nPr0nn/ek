@@ -1540,7 +1540,7 @@ static void ek_x11_poll(ek_platform_t *p) {
       continue;
     }
     // A key it filters still counts now: it hands the key back (fcitx and IBus over XIM do) only after a round trip
-    // to its process, a frame later or more, and that copy then gives only its text (GLFW does the same).
+    // to its process, a frame later or more, and that copy then gives only its text.
     ev.xkey.keycode = kc;
     u32 kind = ev.type == KeyPress ? 0u : 1u;
     if (filtered) {

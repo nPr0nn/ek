@@ -4,8 +4,7 @@
 #include "base/ek_arena.h"
 
 // DEFLATE (RFC 1951), our own, with the zlib (RFC 1950) and gzip (RFC 1952)
-// wrappers: raylib's CompressData/DecompressData, and what PNG, zip, gzip and
-// HTTP speak. Not the format for ek's own packs (those want a faster codec).
+// wrappers: what PNG, zip, gzip and HTTP speak. Not the format for ek's own packs (those want a faster codec).
 //
 // Compression: LZ77 over a 32 KB window with hash chains (zlib's search
 // settings per level, lazy matching from level 4), then each block written

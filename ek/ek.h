@@ -1,8 +1,8 @@
 #ifndef EK_H
 #define EK_H
 
-// The public API: the only header a game includes. raylib's shape (one flat
-// ek_ namespace, plain structs, begin/end pairs) with an explicit context, so
+// The public API: the only header a game includes. One flat ek_
+// namespace, plain structs and begin/end pairs, with an explicit context, so
 // nothing is global and every call works from any lane.
 
 #include "base/ek_base.h"
@@ -20,7 +20,7 @@
 #include "image/ek_image.h"
 #include "render/ek_mesh.h"
 #include "vector/ek_vector.h"
-#include "math/ek_math_typeset.h"
+#include "text/latex/ek_latex.h"
 #include "anim/ek_anim.h"
 
 typedef struct ek ek_t;
@@ -161,7 +161,7 @@ ek_stats_t ek_stats(ek_t *e);
 // seeded from EK_SEED (0 when unset), so runs and replays repeat. Lane 0
 // only; wide code uses ek_hash_rand (base/ek_random.h).
 ek_rng_t *ek_rng(ek_t *e);
-s32       ek_random(ek_t *e, s32 lo, s32 hi); // [lo, hi] from ek_rng: raylib's GetRandomValue
+s32       ek_random(ek_t *e, s32 lo, s32 hi); // [lo, hi] from ek_rng
 
 // The window's close button (or the OS asking to quit) stops the game after
 // the frame it arrives in. A game that wants a say ("save first?") calls this
@@ -234,7 +234,7 @@ ek_monitor_t ek_monitor(ek_t *e, u32 index);
 bool         ek_monitors_changed(ek_t *e); // this frame: plugged, unplugged, rearranged
 u32          ek_window_monitor(ek_t *e);   // the one holding most of the window. Lane 0.
 
-// Waiting for input (raylib's EnableEventWaiting): with a timeout above 0,
+// Waiting for input: with a timeout above 0,
 // each frame first sleeps until input arrives or that many seconds pass.
 // Tools and editors that only change on input then use no CPU while idle.
 // Desktop only (the browser drives the web's frames); replays don't wait.
@@ -535,8 +535,7 @@ void     ek_bus_set_volume(ek_t *e, ek_bus_t bus, f32 volume);
 void     ek_bus_fade(ek_t *e, ek_bus_t bus, f32 volume, f32 seconds);
 void     ek_bus_set_mute(ek_t *e, ek_bus_t bus, bool mute);
 void     ek_bus_set_lowpass(ek_t *e, ek_bus_t bus, f32 hz); // 0: off (muffled under water, behind a door)
-// fn processes the bus's frames in place on the audio thread (raylib's audio
-// processors): filters, delays, meters. NULL removes it. Bus 0 is the whole mix.
+// fn processes the bus's frames in place on the audio thread: filters, delays, meters. NULL removes it. Bus 0 is the whole mix.
 void     ek_bus_set_effect(ek_t *e, ek_bus_t bus, ek_audio_fn_t *fn, void *user);
 
 // A chain of effects (audio/ek_dsp.h: equaliser, reverb, delay, ...) on a bus; NULL: none. The arena it is in has to
@@ -610,7 +609,7 @@ void         ek_texture_set_wrap(ek_t *e, ek_texture_t texture, ek_wrap_t wrap);
 u32          ek_texture_width(ek_t *e, ek_texture_t texture);
 u32          ek_texture_height(ek_t *e, ek_texture_t texture);
 void         ek_texture_unload(ek_t *e, ek_texture_t texture);
-// A texture views can draw into (raylib's RenderTexture): pass it as
+// A texture views can draw into: pass it as
 // ek_view_t.target, then draw it like any texture.
 ek_texture_t ek_render_target_create(ek_t *e, u32 width, u32 height);
 
@@ -762,7 +761,7 @@ void ek_draw_svg_pro(ek_t *e, ek_svg_t svg, ek_rect_t dst, ek_vec2_t origin, f32
 bool ek_draw_antialias(ek_t *e, bool on);
 
 // Textures, tinted (EK_WHITE: as they are). src is in texture pixels; a
-// negative width or height flips it. pro (raylib's DrawTexturePro): dst.x and
+// negative width or height flips it. pro: dst.x and
 // dst.y place origin (a point in dst's own pixels), and the texture turns
 // rotation degrees about it.
 void ek_draw_texture(ek_t *e, ek_texture_t texture, ek_vec2_t position, ek_color_t tint);
@@ -822,7 +821,7 @@ void            ek_draw_video(ek_t *e, ek_video_t video, ek_rect_t dst, ek_color
 // load files from strangers. Font calls: lane 0, outside ek_draw_begin/end.
 //
 // size is the em in target pixels (CSS's font-size). Text is placed by the
-// top left of its first line's box (ascent above the baseline), like raylib.
+// top left of its first line's box (ascent above the baseline).
 typedef struct { u32 v; } ek_font_t;
 
 typedef enum {
@@ -861,7 +860,7 @@ typedef struct {
   f32 line_spacing;    // times the font's line height; 0: 1
   f32 letter_spacing;  // pixels after every glyph
   ek_text_method_t method;
-  f32 rotation;        // degrees, clockwise, about origin (raylib's DrawTextPro)
+  f32 rotation;        // degrees, clockwise, about origin
   ek_vec2_t origin;    // pixels in the text's box; with a rotation, position is where it lands
   // Effects (AUTO picks MTSDF when any is set). Pixels at the text's size;
   // the field reaches about size / 5 past the outline, so keep them under that.
@@ -913,27 +912,27 @@ typedef struct {
   ek_color_t color;      // all zero: white
   bool inline_style;     // false: TeX display style; true: inline text style
   ek_text_method_t method; // 0: AUTO (Slug)
-} ek_math_style_t;
+} ek_latex_style_t;
 
 typedef enum {
   EK_MORPH_MATCH = 0,    // TransformMatchingTex: \ek{key} + LCS glyphs glide, unmatched fade
   EK_MORPH_REPLACE,      // outline curve morph between the whole formulas (ek_morph_make)
   EK_MORPH_WRITE,        // staggered outline write-in (ek_shape_partial) then fill fade-in
-} ek_math_morph_kind_t;
+} ek_latex_morph_kind_t;
 
 ek_font_t        ek_font_math(ek_t *e); // Latin Modern Math (loaded on demand on lane 0)
-ek_math_layout_t ek_math_layout(ek_t *e, ek_arena_t *arena, sp_str_t tex, const ek_math_style_t *style);
-ek_vec2_t        ek_measure_math(ek_t *e, sp_str_t tex, const ek_math_style_t *style);
-void             ek_draw_math(ek_t *e, const char *tex, ek_vec2_t position, f32 size, ek_color_t color);
-void             ek_draw_math_pro(ek_t *e, sp_str_t tex, ek_vec2_t position, const ek_math_style_t *style);
-void             ek_draw_math_layout(ek_t *e, const ek_math_layout_t *layout, ek_vec2_t position, const ek_math_style_t *style);
-bool             ek_shape_add_math(ek_t *e, ek_shape_t *shape, const ek_math_layout_t *layout, ek_vec2_t position,
-                                   const ek_math_style_t *style);
-ek_shape_t       ek_shape_from_math(ek_t *e, ek_arena_t *arena, sp_str_t tex, ek_vec2_t position, const ek_math_style_t *style);
+ek_latex_layout_t ek_latex_layout(ek_t *e, ek_arena_t *arena, sp_str_t tex, const ek_latex_style_t *style);
+ek_vec2_t        ek_measure_math(ek_t *e, sp_str_t tex, const ek_latex_style_t *style);
+void             ek_draw_latex(ek_t *e, const char *tex, ek_vec2_t position, f32 size, ek_color_t color);
+void             ek_draw_latex_pro(ek_t *e, sp_str_t tex, ek_vec2_t position, const ek_latex_style_t *style);
+void             ek_draw_latex_layout(ek_t *e, const ek_latex_layout_t *layout, ek_vec2_t position, const ek_latex_style_t *style);
+bool             ek_shape_add_math(ek_t *e, ek_shape_t *shape, const ek_latex_layout_t *layout, ek_vec2_t position,
+                                   const ek_latex_style_t *style);
+ek_shape_t       ek_shape_from_math(ek_t *e, ek_arena_t *arena, sp_str_t tex, ek_vec2_t position, const ek_latex_style_t *style);
 // Morphs between two laid-out formulas at t in 0..1 (position is the top-left
 // of the interpolated box; EK_MORPH_WRITE draws `to` when non-NULL else `from`).
-void             ek_draw_math_morph(ek_t *e, const ek_math_layout_t *from, const ek_math_layout_t *to, ek_vec2_t position,
-                                    const ek_math_style_t *style, f32 t, ek_math_morph_kind_t kind);
+void             ek_draw_latex_morph(ek_t *e, const ek_latex_layout_t *from, const ek_latex_layout_t *to, ek_vec2_t position,
+                                    const ek_latex_style_t *style, f32 t, ek_latex_morph_kind_t kind);
 // One-call vector morph between any two shapes (shape <-> text <-> math <-> projected 3D mesh).
 void             ek_draw_shape_morph(ek_t *e, const ek_shape_t *from, const ek_shape_t *to, f32 t, const ek_shape_style_t *style);
 
@@ -959,7 +958,7 @@ typedef struct {
 s32        ek_draw_layer(ek_t *e, s32 layer);
 f32        ek_draw_depth(ek_t *e, f32 depth);
 ek_blend_t ek_draw_blend(ek_t *e, ek_blend_t blend);
-ek_clip_t  ek_draw_clip(ek_t *e, ek_clip_t clip); // raylib's scissor mode
+ek_clip_t  ek_draw_clip(ek_t *e, ek_clip_t clip); // drawing only inside a rectangle
 
 // Views: where the following draws go and through which camera, 2D or 3D,
 // until ek_view_end (nesting works). Lane 0, outside assists. A zeroed view
@@ -1038,7 +1037,7 @@ typedef enum {
   EK_PROJECTION_ORTHOGRAPHIC,
 } ek_projection_t;
 
-// raylib's Camera3D. A zeroed camera sits at the origin looking down -Z.
+// A 3D camera. A zeroed camera sits at the origin looking down -Z.
 struct ek_camera3d {
   ek_vec3_t position;
   ek_vec3_t target;           // what it looks at; equal to position: down -Z
@@ -1206,8 +1205,8 @@ enum {
 };
 void ek_draw_mesh(ek_t *e, ek_mesh_t mesh, ek_material_t material, ek_mat4_t transform);
 void ek_draw_mesh_pro(ek_t *e, ek_mesh_t mesh, ek_material_t material, ek_mat4_t transform, ek_color_t tint, u32 flags);
-// Shapes in one call, with the default material in a colour (raylib's
-// DrawCube and friends), batched like any mesh.
+// Shapes in one call, with the default material in a colour,
+// batched like any mesh.
 void ek_draw_cube(ek_t *e, ek_vec3_t center, ek_vec3_t size, ek_color_t color);
 void ek_draw_sphere(ek_t *e, ek_vec3_t center, f32 radius, ek_color_t color);
 void ek_draw_cylinder(ek_t *e, ek_vec3_t a, ek_vec3_t b, f32 radius, ek_color_t color); // between the end centres
@@ -1220,7 +1219,7 @@ void ek_draw_quad_3d(ek_t *e, ek_vec3_t a, ek_vec3_t b, ek_vec3_t c, ek_vec3_t d
 void ek_draw_circle_3d(ek_t *e, ek_vec3_t center, ek_vec3_t normal, f32 radius, ek_color_t color);
 void ek_draw_ring_3d(ek_t *e, ek_vec3_t center, ek_vec3_t normal, f32 inner, f32 outer, ek_color_t color);
 
-// Billboards (raylib's DrawBillboard): a texture standing in the scene,
+// Billboards: a texture standing in the scene,
 // turned to the camera, unlit, see-through where it is (blended back to
 // front with the see-through meshes; no shadows). size: world units tall,
 // as wide as the texture's aspect. pro: src (texture pixels; zero: all of it;

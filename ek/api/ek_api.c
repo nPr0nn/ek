@@ -1238,7 +1238,7 @@ static void ek_draw_corners(ek_t *e, ek_texture_t texture, ek_rect_t src, const 
   u32 w = 0, h = 0;
   if (texture.v) ek_render_texture_size(e->render, ek_tex(texture), &w, &h);
   if (!w || !h) return; // a dead or zero handle draws nothing
-  // A negative size flips the same rectangle (raylib's rule): src.x, src.y
+  // A negative size flips the same rectangle: src.x, src.y
   // stay its top left.
   f32 sw = ek_absf(src.width), sh = ek_absf(src.height);
   f32 u0 = src.x / (f32)w, v0 = src.y / (f32)h, u1 = (src.x + sw) / (f32)w, v1 = (src.y + sh) / (f32)h;

@@ -17,8 +17,8 @@
 // when there is one, else the window), or the window over the canvas. Within
 // a target they sort by layer, then depth, then the order the program issued
 // them, whichever lane ran the code (ek_lane_order): the same picture on any
-// lane count. Views change only the camera and the target, like raylib's
-// BeginMode2D, so a view's draws interleave with the rest by that order.
+// lane count. Views change only the camera and the target, so a
+// view's draws interleave with the rest by that order.
 //
 // Batching. Neighbours in that order that share camera, blend and clip
 // rectangle become one instanced draw (up to 65536 sprites), across up to 8

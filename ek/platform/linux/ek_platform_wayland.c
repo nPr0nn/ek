@@ -1,6 +1,6 @@
 // Wayland window system. libwayland-client and libxkbcommon load at runtime, libdecor too when it is there; no
 // header of theirs is needed to build: the protocols are ours (ek_wayland_protocols.h, made by
-// tools/wayland/protocols.py from the XML in ek/vendors/wayland/), and the few library calls are declared below.
+// tools/wayland/protocols.py from the XML in ek/_vendors/wayland/), and the few library calls are declared below.
 // Their binary interfaces have only grown since 2012 (libwayland), 2014 (xkbcommon) and 2021 (libdecor 0.1).
 //
 // Decorations: the compositor's (xdg-decoration: KDE, Hyprland, Sway, ...) when it offers them, else libdecor

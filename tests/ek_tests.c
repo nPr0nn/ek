@@ -1832,9 +1832,9 @@ static void test_text(u32 *failures) {
   ek_lane_group_t *one = ek_lane_group_create(arena, 1);
   ek_lane_enter(ek_lane_group_ctx(one, 0));
   ek_text_t *text = ek_text_create(arena);
-  ek_font_h sans = test_font(text, arena, "ek/vendors/fonts/NotoSans-Regular.ttf");
-  ek_font_h arabic = test_font(text, arena, "ek/vendors/fonts/NotoSansArabic-Regular.ttf");
-  ek_font_h deva = test_font(text, arena, "ek/vendors/fonts/NotoSansDevanagari-Regular.ttf");
+  ek_font_h sans = test_font(text, arena, "ek/_vendors/fonts/NotoSans-Regular.ttf");
+  ek_font_h arabic = test_font(text, arena, "ek/_vendors/fonts/NotoSansArabic-Regular.ttf");
+  ek_font_h deva = test_font(text, arena, "ek/_vendors/fonts/NotoSansDevanagari-Regular.ttf");
   if (!sans.v || !arabic.v || !deva.v) {
     EK_LOG(EK_LOG_WARN, "test", "text: vendored fonts not found from here (run from the repository root); skipped");
     ek_text_destroy(text);
@@ -3354,7 +3354,7 @@ static void test_ui(u32 *failures) {
   ek_rect_t gr = ui_rect_of(ui, g);
   CHECK(gr.x == 65 && gr.y == 10 && gr.width == 225 && gr.height == 80); // 380 - 50 - 95 - 2 gaps; grows across too
 
-  // Growers even out (clay's rule), a max caps one; overflow shrinks text to its longest word, which wraps.
+  // Growers even out, a max caps one; overflow shrinks text to its longest word, which wraps.
   ek_ui_frame_begin(ui, &in);
   ek_ui_box_begin(ui, sp_str_lit("row2"), &(ek_ui_box_desc_t){ .width = EK_UI_FIXED(300), .direction = EK_UI_ROW });
   ek_ui_box_t *g1 = ek_ui_box_begin(ui, sp_str_lit("g1"), &(ek_ui_box_desc_t){ .width = EK_UI_GROW() });
@@ -4321,29 +4321,29 @@ static void test_video(u32 *failures) {
   ek_arena_destroy(arena);
 }
 
-// Bridge callbacks for testing ek/math/ with real Latin Modern Math OpenType MATH data.
+// Bridge callbacks for testing ek/text/latex/ with real Latin Modern Math OpenType MATH data.
 typedef struct { ek_text_t *text; ek_font_h font; } test_math_bridge_t;
 static u32 test_mb_glyph(void *u, u32 cp) { test_math_bridge_t *b = u; return ek_text_glyph_index(b->text, b->font, cp); }
-static bool test_mb_metrics(void *u, u32 g, ek_math_font_metrics_t *o) {
+static bool test_mb_metrics(void *u, u32 g, ek_latex_font_metrics_t *o) {
   test_math_bridge_t *b = u; ek_glyph_metrics_t m;
   if (!ek_text_glyph_metrics(b->text, b->font, g, &m)) return false;
-  *o = (ek_math_font_metrics_t){ m.advance, m.x0, m.y0, m.x1, m.y1 }; return true;
+  *o = (ek_latex_font_metrics_t){ m.advance, m.x0, m.y0, m.x1, m.y1 }; return true;
 }
 static f32 test_mb_italic(void *u, u32 g) { test_math_bridge_t *b = u; return ek_text_math_italic_corr(b->text, b->font, g); }
 static bool test_mb_accent(void *u, u32 g, f32 *x) { test_math_bridge_t *b = u; return ek_text_math_accent_x(b->text, b->font, g, x); }
-static u32 test_mb_variants(void *u, u32 g, bool v, ek_math_font_variant_t *o, u32 c) {
-  test_math_bridge_t *b = u; ek_math_variant_t tmp[EK_MATH_MAX_VARIANTS];
-  u32 n = ek_text_math_variants(b->text, b->font, g, v, tmp, EK_MIN(c, (u32)EK_MATH_MAX_VARIANTS));
-  for (u32 i = 0; i < n && i < c; i++) o[i] = (ek_math_font_variant_t){ tmp[i].glyph, tmp[i].advance };
+static u32 test_mb_variants(void *u, u32 g, bool v, ek_latex_font_variant_t *o, u32 c) {
+  test_math_bridge_t *b = u; ek_latex_variant_t tmp[EK_LATEX_MAX_VARIANTS];
+  u32 n = ek_text_math_variants(b->text, b->font, g, v, tmp, EK_MIN(c, (u32)EK_LATEX_MAX_VARIANTS));
+  for (u32 i = 0; i < n && i < c; i++) o[i] = (ek_latex_font_variant_t){ tmp[i].glyph, tmp[i].advance };
   return n;
 }
-static bool test_mb_assembly(void *u, u32 g, bool v, ek_math_font_assembly_t *o) {
-  test_math_bridge_t *b = u; ek_math_assembly_t a;
+static bool test_mb_assembly(void *u, u32 g, bool v, ek_latex_font_assembly_t *o) {
+  test_math_bridge_t *b = u; ek_latex_assembly_t a;
   if (!ek_text_math_assembly(b->text, b->font, g, v, &a)) return false;
   o->italics_correction = a.italics_correction;
-  o->part_count = EK_MIN(a.part_count, (u32)EK_MATH_TS_MAX_PARTS);
+  o->part_count = EK_MIN(a.part_count, (u32)EK_LATEX_TS_MAX_PARTS);
   for (u32 i = 0; i < o->part_count; i++) {
-    o->parts[i] = (ek_math_font_part_t){ a.parts[i].glyph, a.parts[i].start_connector, a.parts[i].end_connector,
+    o->parts[i] = (ek_latex_font_part_t){ a.parts[i].glyph, a.parts[i].start_connector, a.parts[i].end_connector,
                                          a.parts[i].full_advance, a.parts[i].extender };
   }
   return true;
@@ -4418,11 +4418,11 @@ static void test_math_and_morph(u32 *failures) {
 
   // 1. OpenType MATH table on Latin Modern Math + CFF outlines.
   sp_mem_slice_t font_bytes = {0};
-  if (ek_platform_file_read(NULL, arena, sp_str_lit("ek/vendors/fonts/latinmodern-math.otf"), &font_bytes) == EK_OK) {
+  if (ek_platform_file_read(NULL, arena, sp_str_lit("ek/_vendors/fonts/latinmodern-math.otf"), &font_bytes) == EK_OK) {
     ek_text_t *text = ek_text_create(arena);
     ek_font_h mf = ek_text_font_load(text, font_bytes, sp_str_lit("latinmodern-math.otf"));
     CHECK(mf.v != 0);
-    ek_math_constants_t mc = {0};
+    ek_latex_constants_t mc = {0};
     CHECK(ek_text_math_constants(text, mf, &mc) && mc.present);
     CHECK(mc.axis_height > 0.20f && mc.axis_height < 0.30f);
     CHECK(mc.fraction_rule_thickness > 0.03f && mc.fraction_rule_thickness < 0.06f);
@@ -4434,17 +4434,17 @@ static void test_math_and_morph(u32 *failures) {
     u32 g_int    = ek_text_glyph_index(text, mf, 0x222Bu);
     u32 g_rad    = ek_text_glyph_index(text, mf, 0x221Au);
     CHECK(g_lparen && g_int && g_rad);
-    ek_math_variant_t vars[16];
+    ek_latex_variant_t vars[16];
     CHECK(ek_text_math_variants(text, mf, g_lparen, true, vars, 16) >= 3u);
     CHECK(ek_text_math_variants(text, mf, g_int, true, vars, 16) >= 1u);
-    ek_math_assembly_t asm_p = {0};
+    ek_latex_assembly_t asm_p = {0};
     CHECK(ek_text_math_assembly(text, mf, g_lparen, true, &asm_p) && asm_p.part_count >= 2u);
     ek_glyph_outline_t outl = {0};
     CHECK(ek_text_glyph_outline(text, mf, g_int, arena, &outl) && outl.curve_count > 10u);
 
     // 2. LaTeX parser & TeX Appendix G layout checks.
     test_math_bridge_t br = { text, mf };
-    ek_math_font_iface_t iface = {
+    ek_latex_font_iface_t iface = {
       .user = &br,
       .consts = {
         .script_scale = mc.script_scale, .script_script_scale = mc.script_script_scale,
@@ -4476,24 +4476,24 @@ static void test_math_and_morph(u32 *failures) {
       .accent_x = test_mb_accent, .variants = test_mb_variants, .assembly = test_mb_assembly,
     };
 
-    ek_math_layout_t frac = ek_math_typeset(arena, &iface, sp_str_lit("\\frac{a}{b}"), true, EK_WHITE);
+    ek_latex_layout_t frac = ek_latex_typeset(arena, &iface, sp_str_lit("\\frac{a}{b}"), true, EK_WHITE);
     CHECK(!frac.error && frac.glyph_count == 2u && frac.rule_count == 1u);
     CHECK(frac.glyphs[0].y < frac.rules[0].y && frac.glyphs[1].y > frac.rules[0].y); // numerator above bar, denom below
 
-    ek_math_layout_t rad = ek_math_typeset(arena, &iface, sp_str_lit("\\sqrt[3]{x^2 + 1}"), true, EK_WHITE);
+    ek_latex_layout_t rad = ek_latex_typeset(arena, &iface, sp_str_lit("\\sqrt[3]{x^2 + 1}"), true, EK_WHITE);
     CHECK(!rad.error && rad.rule_count == 1u && rad.glyph_count >= 5u);
 
-    ek_math_layout_t mat = ek_math_typeset(arena, &iface, sp_str_lit("\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}"), true, EK_WHITE);
+    ek_latex_layout_t mat = ek_latex_typeset(arena, &iface, sp_str_lit("\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}"), true, EK_WHITE);
     CHECK(!mat.error && mat.glyph_count >= 6u && mat.ascent + mat.descent > 1.8f);
 
     // Invalid TeX produces a red error layout instead of crashing or empty output.
-    ek_math_layout_t bad = ek_math_typeset(arena, &iface, sp_str_lit("\\frac{a"), true, EK_WHITE);
+    ek_latex_layout_t bad = ek_latex_typeset(arena, &iface, sp_str_lit("\\frac{a"), true, EK_WHITE);
     CHECK(bad.error && bad.glyph_count > 0 && bad.glyphs[0].color.r > 200 && bad.glyphs[0].color.g < 120);
 
     // 3. Formula morph pairing (\ek{key} tags + LCS).
-    ek_math_layout_t ma = ek_math_typeset(arena, &iface, sp_str_lit("\\ek{a}{a^2} + \\ek{b}{b^2} = \\ek{c}{c^2}"), true, EK_WHITE);
-    ek_math_layout_t mb = ek_math_typeset(arena, &iface, sp_str_lit("\\ek{c}{c} = \\sqrt{\\ek{a}{a^2} + \\ek{b}{b^2}}"), true, EK_WHITE);
-    ek_math_morph_plan_t plan = ek_math_morph_match(arena, &ma, &mb);
+    ek_latex_layout_t ma = ek_latex_typeset(arena, &iface, sp_str_lit("\\ek{a}{a^2} + \\ek{b}{b^2} = \\ek{c}{c^2}"), true, EK_WHITE);
+    ek_latex_layout_t mb = ek_latex_typeset(arena, &iface, sp_str_lit("\\ek{c}{c} = \\sqrt{\\ek{a}{a^2} + \\ek{b}{b^2}}"), true, EK_WHITE);
+    ek_latex_morph_plan_t plan = ek_latex_morph_match(arena, &ma, &mb);
     CHECK(plan.matched_count >= 6u); // a, 2, +, b, 2, =, c all match across!
 
     ek_text_destroy(text);

@@ -14,10 +14,10 @@ steps() { grep -oE '[0-9]+ of [0-9]+ steps' "$TMP/log" | tail -1; }
 run() { ./build "$@" > "$TMP/log" 2>&1; }
 
 # --- a plain C project: only the builder and sp.h ---
-mkdir -p "$TMP/plain dir/ek/vendors" # the space is on purpose
+mkdir -p "$TMP/plain dir/ek/_vendors" # the space is on purpose
 cp -r plain/. "$TMP/plain dir/"
 cp -r "$REPO/ek/builder" "$TMP/plain dir/ek/"
-cp -r "$REPO/ek/vendors/sp" "$TMP/plain dir/ek/vendors/"
+cp -r "$REPO/ek/_vendors/sp" "$TMP/plain dir/ek/_vendors/"
 cd "$TMP/plain dir"
 check "bootstraps with no flags" "clang build.c -o build"
 run; check "builds everything" "[[ \$(steps) == '7 of 7 steps' && -x out/linux/hello ]]"

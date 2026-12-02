@@ -6,7 +6,7 @@
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Weverything"
 #endif
-#include "../vendors/sp/sp_http.h"
+#include "../_vendors/sp/sp_http.h"
 #if defined(__clang__)
 #pragma clang diagnostic pop
 #endif
