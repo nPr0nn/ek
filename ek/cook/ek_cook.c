@@ -15,7 +15,12 @@
 // A program of its own, built on the engine's base layer: cgltf links only
 // here, never into games (ek_engine.c leaves ek/cook out).
 #define EK_BASE_ONLY
+#define EK_CORE_ONLY // the base layer and the OS side: the meshes and the model format come below
 #include "ek_engine.c"
+#include "render/ek_mesh.h"
+#include "render/ek_mesh.c"
+#include "asset/ek_model.h"
+#include "asset/ek_model.c"
 
 #define CGLTF_IMPLEMENTATION
 #include "cgltf/cgltf.h"

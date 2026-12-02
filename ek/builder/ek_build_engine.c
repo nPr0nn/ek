@@ -519,13 +519,14 @@ static void ek_build_link_web(ek_build_t *b, const ek_build_program_t *p, const 
 }
 
 // The cooker (ek/cook/ek_cook.c), for this machine whatever the build is for: out/tools/ek_cook, one clang call. It
-// has the engine's base layer and cgltf, which never reach a game.
+// has the engine's core (EK_CORE_ONLY) and cgltf, which never reach a game. Unoptimised: it compiles in about half a
+// second, and cooks the 7 MB Flight Helmet in 29 ms (18 at -O2, which took 4.7 s to build).
 static sp_str_t ek_build_plan_cooker(ek_build_t *b, ek_build_engine_t *e) {
   bool windows = ek_build_host() == EK_BUILD_WINDOWS;
   sp_str_t out = EK_F(b, "out/tools/ek_cook{}", EK_CSTR(windows ? ".exe" : ""));
   sp_str_t source = EK_F(b, "{}/cook/ek_cook.c", EK_STR(e->dir));
   ek_build_job_t s = { .verb = "compile", .out = out, .inputs = ek_build_list(b), .depfile = EK_F(b, "{}.d", EK_STR(out)),
-                       .color = true, .label = source, .args = ek_build_words(b, "clang " EK_BUILD_WARNINGS " -O2 -g") };
+                       .color = true, .label = source, .args = ek_build_words(b, "clang " EK_BUILD_WARNINGS " -O0 -g") };
   ek_build_push_words(b, &s.args, windows ? EK_S("-DEK_PLATFORM_WIN32 -DEK_WSI_WIN32 -DEK_GPU_VULKAN -DUNICODE -D_UNICODE -DNOMINMAX")
                                           : EK_S("-D_DEFAULT_SOURCE -DEK_PLATFORM_LINUX -DEK_WSI_X11 -DEK_WSI_WAYLAND -DEK_GPU_VULKAN"));
   ek_build_push_dirs(b, e, &s.args);

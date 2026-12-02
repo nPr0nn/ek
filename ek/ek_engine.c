@@ -4,6 +4,9 @@
 //
 // EK_BASE_ONLY stops after the base layer, the OS side of the platform and
 // the pure services (input, images); tests use it and bring their own main.
+// EK_CORE_ONLY (with EK_BASE_ONLY) stops before the services: the base layer
+// and the platform's OS side, for build-time programs that bring the few parts
+// they use (the cooker: ek/cook/ek_cook.c), and so compile in a moment.
 //
 // Parts a game can leave out (./build -DEK_NO_VIDEO ...), and then delete:
 //   EK_NO_VIDEO  capture and playback: ek/video, api/ek_capture_api.c, api/ek_video_api.c,
@@ -63,6 +66,8 @@
 #else
   #error "no platform: build with -DEK_PLATFORM_LINUX, -DEK_PLATFORM_WIN32 or -DEK_PLATFORM_WEB"
 #endif
+
+#if !defined(EK_CORE_ONLY)
 
 // L2 services with no OS calls, so they build with the base layer for tests:
 // input, images, text (fonts, shaping, layout), vector
@@ -215,3 +220,5 @@
   #include "api/ek_model_api.c"
 
 #endif
+
+#endif // EK_CORE_ONLY
