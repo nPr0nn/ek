@@ -3905,6 +3905,9 @@ static void test_ui_nav(u32 *failures) {
     u32 leaves = 0;
     for (u32 i = 0; i < EK_UI_DOCK_NODES; i++) leaves += d->dock[i].space && !d->dock[i].split;
     CHECK(leaves == 2); // A+B, and C
+    // A hidden tab to the front by its title.
+    CHECK(d->dock[ek_ui_dock_leaf_of(d, wa)].active == wb && ek_ui_window_show(d, sp_str_lit("A")));
+    CHECK(d->dock[ek_ui_dock_leaf_of(d, wa)].active == wa && d->dock_focus == wa && !ek_ui_window_show(d, sp_str_lit("Z")));
   }
 
   // Tab in text: a one-line field hands the keyboard to the next field; a text area indents (Shift+Tab: out).

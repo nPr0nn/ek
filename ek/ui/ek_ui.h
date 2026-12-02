@@ -625,6 +625,9 @@ bool ek_ui_dockspace_empty(ek_ui_t *ui, sp_str_t key);
 // Arrange from code (a first layout): window into the space, splitting the
 // side of the leaf that holds `beside` (empty: the whole space) by ratio.
 void ek_ui_dock_window(ek_ui_t *ui, sp_str_t space, sp_str_t window, sp_str_t beside, ek_ui_dock_side_t side, f32 ratio);
+// A docked window's tab to the front of its panel, with the focus (it shows from the next frame). False when it isn't
+// docked.
+bool ek_ui_window_show(ek_ui_t *ui, sp_str_t title);
 
 // The windows' arrangement as text (docked splits, ratios and tabs; floating
 // places, sizes, collapsed), to keep between runs: save it, write it with

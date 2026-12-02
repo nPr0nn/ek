@@ -264,19 +264,25 @@ check "26 silence, a chord, the sequencer, silence" "python3 -I tests/automation
 check "26 the flood fills the voices and no more" "grep -q '255 of 300 voices started' $TMP/26_1.log"
 
 # 27: the image editor. The same pixels and the same files on 1 and all lanes (filters, resizes and blends split rows
-# across lanes); undo and redo; every export written and readable; the window read back into a layer.
+# across lanes); filters and adjustments seen live, Esc putting the layer back; undo, redo and the history; the
+# document made again from inside the frame (turn, crop, new, the example, drops: once a crash); every export written
+# and readable; the window read back into a layer; the GIF written dropped back as layers.
 for i in 1 2; do
   lanes=$([[ $i == 1 ]] && echo 1 || echo "$ALL")
-  sed "s#SHOT#$TMP/s27_$i#" tests/automation/27_image_editor.ekin > "$TMP/27_$i.ekin"
+  sed -e "s#SHOT#$TMP/s27_$i#" -e "s#SAVEDIR#$TMP/save27_$i#" tests/automation/27_image_editor.ekin > "$TMP/27_$i.ekin"
   EK_LANES=$lanes EK_SAVE_DIR="$TMP/save27_$i" EK_HEADLESS=1 EK_REPLAY="$TMP/27_$i.ekin" "$OUT/27_image_editor" > "$TMP/27_$i.log" 2>&1
 done
-check "27 image editor runs clean" "[[ -s $TMP/s27_1_d.png ]] && ! grep -qiE 'error|validation|sanitizer|fatal|warn' $TMP/27_1.log"
+shots27="f0 f1 preblur blur esc a b undone c opened turned cropped dropped diff d gif"
+check "27 image editor runs clean" "[[ -s $TMP/s27_1_gif.png ]] && ! grep -qiE 'error|validation|sanitizer|fatal|warn' $TMP/27_1.log"
 same27=1
-for f in s27_1_a.png s27_1_b.png s27_1_c.png s27_1_d.png s27_1_undone.png; do cmp -s "$TMP/$f" "$TMP/${f/_1_/_2_}" || same27=0; done
+for f in $shots27; do cmp -s "$TMP/s27_1_$f.png" "$TMP/s27_2_$f.png" || same27=0; done
 for f in image.png layers.gif sheet.png; do [[ -s $TMP/save27_1/$f ]] && cmp -s "$TMP/save27_1/$f" "$TMP/save27_2/$f" || same27=0; done
 check "27 image editor on 1 and all lanes, same pixels and files" "[[ $same27 == 1 ]]"
-check "27 undo and redo, and the capture, change the picture" "! cmp -s $TMP/s27_1_c.png $TMP/s27_1_undone.png && ! cmp -s $TMP/s27_1_c.png $TMP/s27_1_d.png && grep -q 'the window, 1400x860, as a layer' $TMP/27_1.log"
+check "27 undo and redo, the history, and the capture change the picture" "! cmp -s $TMP/s27_1_c.png $TMP/s27_1_undone.png && ! cmp -s $TMP/s27_1_c.png $TMP/s27_1_opened.png && ! cmp -s $TMP/s27_1_c.png $TMP/s27_1_d.png && grep -q 'the window, 1400x860, as a layer' $TMP/27_1.log"
+check "27 new documents: turned, cropped, a dropped PNG, the dropped GIF" "! cmp -s $TMP/s27_1_turned.png $TMP/s27_1_cropped.png && ! cmp -s $TMP/s27_1_cropped.png $TMP/s27_1_dropped.png && ! cmp -s $TMP/s27_1_d.png $TMP/s27_1_gif.png"
 if command -v ffmpeg >/dev/null 2>&1; then
+  canvas27() { ffmpeg -v error -i "$1" -vf crop=800:750:295:70 -f md5 - 2>/dev/null; }
+  check "27 a filter shows as soon as it is picked, an adjustment too; Esc puts the layer back" "[[ \$(canvas27 $TMP/s27_1_f0.png) != \$(canvas27 $TMP/s27_1_f1.png) && \$(canvas27 $TMP/s27_1_preblur.png) == \$(canvas27 $TMP/s27_1_esc.png) && \$(canvas27 $TMP/s27_1_esc.png) != \$(canvas27 $TMP/s27_1_a.png) ]]"
   check "27 exports decode with ffmpeg" "ffmpeg -v error -i $TMP/save27_1/layers.gif -f null - && ffmpeg -v error -i $TMP/save27_1/sheet.png -f null -"
 fi
 

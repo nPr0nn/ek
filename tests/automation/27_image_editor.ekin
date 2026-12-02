@@ -1,67 +1,129 @@
-# Sample 27: paint, shapes, filters, an adjustment, a selection and a fill, a gradient on a new layer, undo and redo,
-# then every export (to the saves folder) and a capture of the window back into a layer.
+# Sample 27: brush and shapes, filters and an adjustment seen live then applied (one cancelled), the wand and a fill
+# inside the selection, a rectangle selection cleared, a gradient on a new layer, undo and redo, the history, layer
+# and picture changes that make the document again (turn, flip, crop, new, the example: once a crash), a dropped
+# PNG, every export (to the saves folder), a capture of the window into a layer, and the exported GIF dropped back.
+# The window is 1400x860; the example picture (640x400) shows at x 333 + 1.131 px, y 221 + 1.131 py.
 0 resize 1400 860
 0 scale 1
 0 dt 0.016666668
-# The brush on the title layer, then a rectangle and an ellipse.
+# The brush on the hills (the layer selected at the start).
 5 key B
-+1 mouse_move 600 400
++1 mouse_move 560 600
 +1 mouse_down left
-+1 mouse_move 650 420
-+1 mouse_move 700 460
-+1 mouse_move 760 470
++1 mouse_move 620 620
++1 mouse_move 700 640
++1 mouse_move 780 610
 +1 mouse_up left
+# A new layer (Ctrl+Shift+N): a rectangle, a circle (Shift), a line.
++2 key_down LEFT_CTRL
++1 key_down LEFT_SHIFT
++1 key N mods ctrl+shift
++1 key_up LEFT_SHIFT
++1 key_up LEFT_CTRL
 +2 key R
 +1 mouse_move 420 450
 +1 mouse_down left
 +2 mouse_move 520 520
 +1 mouse_up left
 +2 key O
-+1 mouse_move 900 300
-+1 mouse_down left
-+2 mouse_move 980 380
-+1 mouse_up left
-# Filters: a glow on the title, the hills pixelated, the sky posterized with dither.
-+2 mouse_down left 120 412
-+1 mouse_up left 120 412
-+2 mouse_down left 103 728
-+1 mouse_up left 103 728
-+2 mouse_down left 1160 113
-+1 mouse_up left 1160 113
-+2 mouse_down left 171 728
-+1 mouse_up left 171 728
-+2 mouse_down left 1160 175
-+1 mouse_up left 1160 175
-+2 mouse_down left 50 759
-+1 mouse_up left 50 759
++1 key_down LEFT_SHIFT
++1 mouse_down left 900 280 mods shift
++2 mouse_move 980 330
++1 mouse_up left 980 330 mods shift
++1 key_up LEFT_SHIFT
++2 key L
++1 mouse_down left 360 640
++2 mouse_move 1000 600
++1 mouse_up left 1000 600
++3 screenshot "SHOT_f0.png"
+# Filter > Pixelate: previewed at once; its cell slider moved, applied with Enter.
++2 mouse_down left 295 14
++1 mouse_up left 295 14
++2 mouse_down left 340 202
++1 mouse_up left 340 202
++3 screenshot "SHOT_f1.png"
++2 mouse_down left 82 520
++2 mouse_move 120 520
++2 mouse_up left 120 520
++2 key ENTER
+# Title: Filter > Outer glow, applied; Ctrl+F does it again.
++2 mouse_down left 1200 149
++1 mouse_up left 1200 149
++2 mouse_down left 295 14
++1 mouse_up left 295 14
++2 mouse_down left 340 280
++1 mouse_up left 340 280
++3 key ENTER
++2 key_down LEFT_CTRL
++1 key F mods ctrl
++1 key_up LEFT_CTRL
+# Sky: Filter > Gaussian blur, previewed, then Esc: the sky as it was.
++2 mouse_down left 1200 340
++1 mouse_up left 1200 340
++3 screenshot "SHOT_preblur.png"
++2 mouse_down left 295 14
++1 mouse_up left 295 14
++2 mouse_down left 340 72
++1 mouse_up left 340 72
++3 screenshot "SHOT_blur.png"
++1 key ESCAPE
++3 screenshot "SHOT_esc.png"
+# Image > Adjustments (the Adjust tab comes to the front): the sky's hue turned, applied.
++2 mouse_down left 122 14
++1 mouse_up left 122 14
++2 mouse_down left 170 44
++1 mouse_up left 170 44
++2 mouse_down left 162 537
++2 mouse_move 200 537
++2 mouse_up left 200 537
++2 mouse_down left 37 717
++1 mouse_up left 37 717
 +3 screenshot "SHOT_a.png"
-# An adjustment: the hue of the sky turned, applied.
-+2 mouse_down left 40 412
-+1 mouse_up left 40 412
-+2 mouse_down left 162 542
-+2 mouse_move 200 542
-+2 mouse_up left 200 542
-+2 mouse_down left 39 728
-+1 mouse_up left 39 728
-# The magic wand on the hills, a fill of the title layer inside the selection, then nothing selected.
-+2 mouse_down left 1160 144
-+1 mouse_up left 1160 144
+# The wand on the hills, Shift adds the sun; a fill of a new layer inside the selection; then inverted and dropped.
++2 mouse_down left 1200 243
++1 mouse_up left 1200 243
 +1 key W
-+1 mouse_down left 700 620
-+1 mouse_up left 700 620
-+2 mouse_down left 1160 82
-+1 mouse_up left 1160 82
++1 mouse_down left 900 660
++1 mouse_up left 900 660
++2 key_down LEFT_SHIFT
++1 mouse_down left 820 470 mods shift
++1 mouse_up left 820 470 mods shift
++1 key_up LEFT_SHIFT
++2 key_down LEFT_CTRL
++1 key_down LEFT_SHIFT
++1 key N mods ctrl+shift
++1 key_up LEFT_SHIFT
++1 key_up LEFT_CTRL
 +1 key G
 +1 mouse_down left 500 640
 +1 mouse_up left 500 640
 +3 screenshot "SHOT_b.png"
 +1 key_down LEFT_CTRL
++1 key_down LEFT_SHIFT
++1 key I mods ctrl+shift
++1 key_up LEFT_SHIFT
 +1 key D mods ctrl
 +1 key_up LEFT_CTRL
-# A new layer with a conic gradient dragged across it, at half opacity; undone and done again.
-+2 mouse_down left 1153 206
-+1 mouse_up left 1153 206
-+1 key D
+# A rectangle selected on the hills' layer (now one lower) and cleared with Delete.
++2 mouse_down left 1200 291
++1 mouse_up left 1200 291
++1 key M
++1 mouse_down left 450 560
++2 mouse_move 650 640
++1 mouse_up left 650 640
++1 key DELETE
++2 key_down LEFT_CTRL
++1 key D mods ctrl
++1 key_up LEFT_CTRL
+# A new layer with a gradient (Shift+G) dragged across it; undone and done again; the layer at half opacity.
++2 key_down LEFT_CTRL
++1 key_down LEFT_SHIFT
++1 key N mods ctrl+shift
++1 key_up LEFT_SHIFT
++1 key_up LEFT_CTRL
++1 key_down LEFT_SHIFT
++1 key G mods shift
++1 key_up LEFT_SHIFT
 +1 mouse_down left 700 450
 +2 mouse_move 900 300
 +1 mouse_up left 900 300
@@ -72,20 +134,109 @@
 +1 key_down LEFT_CTRL
 +1 key Y mods ctrl
 +1 key_up LEFT_CTRL
-+2 mouse_down left 1257 299
-+1 mouse_up left 1257 299
++2 mouse_down left 1340 111
++2 mouse_move 1256 111
++1 mouse_up left 1256 111
 +3 screenshot "SHOT_c.png"
-# Exports, a toast's time apart (they show over the panel): the picture, the layers as a GIF and as a sheet; the
-# window captured back as a layer.
-+2 mouse_down left 1330 570
-+1 mouse_up left 1330 570
-+2 mouse_down left 1216 762
-+1 mouse_up left 1216 762
-+300 mouse_down left 1186 669
-+1 mouse_up left 1186 669
-+300 mouse_down left 1188 731
-+1 mouse_up left 1188 731
-+300 mouse_down left 1226 793
-+1 mouse_up left 1226 793
+# The history: back to the opened picture and forward again.
++2 mouse_down left 1155 545
++1 mouse_up left 1155 545
++2 mouse_down left 1168 610
++1 mouse_up left 1168 610
++3 screenshot "SHOT_opened.png"
++1 key_down LEFT_CTRL
++1 key Y mods ctrl
++1 key Y mods ctrl
++1 key Y mods ctrl
++1 key Y mods ctrl
++1 key Y mods ctrl
++1 key Y mods ctrl
++1 key Y mods ctrl
++1 key Y mods ctrl
++1 key Y mods ctrl
++1 key Y mods ctrl
++1 key Y mods ctrl
++1 key Y mods ctrl
++1 key_up LEFT_CTRL
+# Layers: duplicated (Ctrl+J), merged down (Ctrl+E), the title hidden and shown, Layer > Remove transparency.
++2 key_down LEFT_CTRL
++1 key J mods ctrl
++2 key E mods ctrl
++1 key_up LEFT_CTRL
++2 mouse_down left 1133 149
++1 mouse_up left 1133 149
++2 mouse_down left 1133 149
++1 mouse_up left 1133 149
++2 mouse_down left 182 14
++1 mouse_up left 182 14
++2 mouse_down left 230 150
++1 mouse_up left 230 150
+# The document made again: Image > Turn right, Flip across, a rectangle cropped to; File > New; File > The example.
++2 mouse_down left 122 14
++1 mouse_up left 122 14
++2 mouse_down left 160 176
++1 mouse_up left 160 176
++3 mouse_down left 122 14
++1 mouse_up left 122 14
++2 mouse_down left 160 202
++1 mouse_up left 160 202
++3 screenshot "SHOT_turned.png"
++1 key M
++1 mouse_down left 600 250
++2 mouse_move 800 500
++1 mouse_up left 800 500
++2 mouse_down left 122 14
++1 mouse_up left 122 14
++2 mouse_down left 160 98
++1 mouse_up left 160 98
++3 screenshot "SHOT_cropped.png"
++2 key_down LEFT_CTRL
++1 key N mods ctrl
++1 key_up LEFT_CTRL
++3 mouse_down left 24 14
++1 mouse_up left 24 14
++2 mouse_down left 80 70
++1 mouse_up left 80 70
+# A PNG dropped on the window opens; the example again.
++3 drop 700 400 "samples/08_sprites/data/sprites.png"
++3 screenshot "SHOT_dropped.png"
++2 mouse_down left 24 14
++1 mouse_up left 24 14
++2 mouse_down left 80 70
++1 mouse_up left 80 70
++3 key B
++1 mouse_down left 500 300
++2 mouse_move 700 380
++1 mouse_up left 700 380
+# View > the difference with the opened picture, on and off.
++2 mouse_down left 347 14
++1 mouse_up left 347 14
++2 mouse_down left 400 150
++1 mouse_up left 400 150
++3 screenshot "SHOT_diff.png"
++2 mouse_down left 347 14
++1 mouse_up left 347 14
++2 mouse_down left 400 150
++1 mouse_up left 400 150
+# Exports from the File menu: the picture, the layers as a GIF and as a sheet, the window captured as a layer.
++3 mouse_down left 24 14
++1 mouse_up left 24 14
++2 mouse_down left 80 124
++1 mouse_up left 80 124
++30 mouse_down left 24 14
++1 mouse_up left 24 14
++2 mouse_down left 80 176
++1 mouse_up left 80 176
++30 mouse_down left 24 14
++1 mouse_up left 24 14
++2 mouse_down left 80 202
++1 mouse_up left 80 202
++30 mouse_down left 24 14
++1 mouse_up left 24 14
++2 mouse_down left 80 228
++1 mouse_up left 80 228
 +10 screenshot "SHOT_d.png"
+# The GIF just written, dropped back: its frames as layers.
++30 drop 700 400 "SAVEDIR/layers.gif"
++3 screenshot "SHOT_gif.png"
 +2 quit

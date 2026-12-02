@@ -186,6 +186,16 @@ void ek_ui_dock_window(ek_ui_t *ui, sp_str_t space, sp_str_t window, sp_str_t be
   ek_ui_dock_insert(ui, wk, (u32)target, side, ratio, false);
 }
 
+// A docked window's tab to the front of its panel, focused (a menu item that opens a panel).
+bool ek_ui_window_show(ek_ui_t *ui, sp_str_t title) {
+  u64 wk = ek_ui_key_global(title).v;
+  s32 leaf = ek_ui_dock_leaf_of(ui, wk);
+  if (leaf < 0) return false;
+  ui->dock[leaf].active = wk;
+  ui->dock_focus = wk;
+  return true;
+}
+
 // ---------------------------------------------------------------------------
 // Tabs, as raddebugger draws them: a rounded top and a border all around
 // (blue on the selected tab), apart by 0.4em; a new tab grows from nothing and
