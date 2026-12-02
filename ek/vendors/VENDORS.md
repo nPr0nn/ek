@@ -11,6 +11,7 @@ A credits file generated from this list ships with every build.
 | Box3D              | `box3d/`   | 3D physics                | runtime                   | MIT                              | not vendored yet | none          |
 | volk               | `volk/`    | Vulkan loading            | runtime (Vulkan builds)   | MIT                              | `VOLK_HEADER_VERSION` 358, commit not recorded | none |
 | Vulkan headers     | `vulkan/`  | Vulkan API                | runtime (Vulkan builds)   | Apache-2.0 or MIT                | 1.4.358 (C headers + `vk_video/` only) | none |
+| Wayland protocols  | `wayland/` | Wayland protocol descriptions; `ek/platform/linux/ek_wayland_protocols.h` is made from them by `tools/wayland/protocols.py` | runtime (Linux) | MIT (in each file; their notices are copied into the generated header) | wayland 1.26.0 (`wayland.xml`), wayland-protocols 1.49 (the rest) | none |
 | kb_text_shape.h    | `kb/`      | segmentation, shaping     | runtime                   | zlib                             | v2.32, commit not recorded | none |
 | stb_truetype.h     | `stb/`     | font parsing (outlines, metrics); its rasterizer is our tests' reference | runtime | public domain or MIT | v1.28, commit not recorded | none |
 | Noto Sans, Sans Bold, Sans Mono, Sans Arabic, Sans Devanagari | `fonts/` | built-in fonts; script and fallback tests | runtime data (`data/fonts/`) | SIL OFL 1.1 (`fonts/OFL.txt`) | unhinted TTF, notofonts.github.io @ 28b15b4b (2024-11-21); versions 2.015, 2.015, 2.014, 2.013, 2.007 | none |

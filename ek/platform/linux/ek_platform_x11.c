@@ -718,6 +718,13 @@ static ek_native_window_t ek_x11_native_window(ek_platform_t *p) {
   };
 }
 
+static const c8 *ek_x11_describe(ek_platform_t *p) {
+  ek_x11_t *x = p->x11;
+  int opcode = 0, event = 0, error = 0;
+  if (!x->XQueryExtension(x->display, "XWAYLAND", &opcode, &event, &error)) return "X server";
+  return "XWayland: a Wayland session's X server; EK_WINDOWING=wayland opens a native Wayland window";
+}
+
 // ---------------------------------------------------------------------------
 // Window requests
 
@@ -1594,6 +1601,7 @@ const ek_linux_wsi_t ek_linux_x11 = {
   .close = ek_x11_close,
   .poll = ek_x11_poll,
   .native_window = ek_x11_native_window,
+  .describe = ek_x11_describe,
   .set_title = ek_x11_set_title,
   .set_size = ek_x11_set_size,
   .set_size_limits = ek_x11_set_size_limits,

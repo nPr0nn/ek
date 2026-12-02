@@ -231,6 +231,7 @@ typedef struct {
 typedef enum {
   EK_NATIVE_WINDOW_NONE = 0,
   EK_NATIVE_WINDOW_X11,
+  EK_NATIVE_WINDOW_WAYLAND,
   EK_NATIVE_WINDOW_WIN32,
   EK_NATIVE_WINDOW_WEB, // the page's canvas, which the JS side holds
 } ek_native_window_kind_t;
@@ -239,6 +240,7 @@ typedef struct {
   ek_native_window_kind_t kind;
   union {
     struct { void *display; u64 window; u64 visual_id; } x11; // Display*, Window, VisualID
+    struct { void *display; void *surface; } wayland;         // wl_display*, wl_surface*
     struct { void *instance; void *hwnd; } win32;             // HINSTANCE, HWND
   };
 } ek_native_window_t;

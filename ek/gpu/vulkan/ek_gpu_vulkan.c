@@ -7,6 +7,9 @@
 #if defined(EK_WSI_X11)
   #define VK_USE_PLATFORM_XLIB_KHR
 #endif
+#if defined(EK_WSI_WAYLAND)
+  #define VK_USE_PLATFORM_WAYLAND_KHR // vulkan_wayland.h needs no Wayland header: wl_display and wl_surface stay opaque
+#endif
 #if defined(EK_WSI_WIN32)
   #define VK_USE_PLATFORM_WIN32_KHR // windows.h is in already, through sp.h
 #endif
@@ -413,6 +416,9 @@ static const c8 *ek_vk_surface_extension(ek_native_window_kind_t kind) {
 #if defined(EK_WSI_X11)
     case EK_NATIVE_WINDOW_X11: return VK_KHR_XLIB_SURFACE_EXTENSION_NAME;
 #endif
+#if defined(EK_WSI_WAYLAND)
+    case EK_NATIVE_WINDOW_WAYLAND: return VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME;
+#endif
 #if defined(EK_WSI_WIN32)
     case EK_NATIVE_WINDOW_WIN32: return VK_KHR_WIN32_SURFACE_EXTENSION_NAME;
 #endif
@@ -505,6 +511,16 @@ static bool ek_vk_create_surface(ek_gpu_t *gpu, const ek_gpu_desc_t *desc) {
       r = vkCreateXlibSurfaceKHR(gpu->instance, &info, NULL, &gpu->surface);
     } break;
 #endif
+#if defined(EK_WSI_WAYLAND)
+    case EK_NATIVE_WINDOW_WAYLAND: {
+      VkWaylandSurfaceCreateInfoKHR info = {
+        .sType = VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR,
+        .display = (struct wl_display *)desc->window.wayland.display,
+        .surface = (struct wl_surface *)desc->window.wayland.surface,
+      };
+      r = vkCreateWaylandSurfaceKHR(gpu->instance, &info, NULL, &gpu->surface);
+    } break;
+#endif
 #if defined(EK_WSI_WIN32)
     case EK_NATIVE_WINDOW_WIN32: {
       VkWin32SurfaceCreateInfoKHR info = {
@@ -535,6 +551,10 @@ static bool ek_vk_can_present(ek_gpu_t *gpu, const ek_gpu_desc_t *desc, VkPhysic
     case EK_NATIVE_WINDOW_X11:
       return vkGetPhysicalDeviceXlibPresentationSupportKHR(pd, family, (Display *)desc->window.x11.display,
                                                            (VisualID)desc->window.x11.visual_id);
+#endif
+#if defined(EK_WSI_WAYLAND)
+    case EK_NATIVE_WINDOW_WAYLAND:
+      return vkGetPhysicalDeviceWaylandPresentationSupportKHR(pd, family, (struct wl_display *)desc->window.wayland.display);
 #endif
 #if defined(EK_WSI_WIN32)
     case EK_NATIVE_WINDOW_WIN32:

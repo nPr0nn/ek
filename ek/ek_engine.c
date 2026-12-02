@@ -149,8 +149,12 @@
     #include "platform/linux/ek_platform_linux_pads.c"
     #if defined(EK_WSI_X11)
       #include "platform/linux/ek_platform_x11.c"
-    #else
-      #error "Linux needs a window system: build with -DEK_WSI_X11"
+    #endif
+    #if defined(EK_WSI_WAYLAND)
+      #include "platform/linux/ek_platform_wayland.c"
+    #endif
+    #if !defined(EK_WSI_X11) && !defined(EK_WSI_WAYLAND)
+      #error "Linux needs a window system: build with -DEK_WSI_X11 and/or -DEK_WSI_WAYLAND"
     #endif
   #elif defined(EK_PLATFORM_WIN32)
     #include "platform/win32/ek_platform_win32_window.c"

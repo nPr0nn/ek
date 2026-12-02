@@ -286,6 +286,37 @@ if command -v ffmpeg >/dev/null 2>&1; then
   check "27 exports decode with ffmpeg" "ffmpeg -v error -i $TMP/save27_1/layers.gif -f null - && ffmpeg -v error -i $TMP/save27_1/sheet.png -f null -"
 fi
 
+# Native Wayland, on a headless Weston when it is installed (nothing shows): the window opens and presents, a replay
+# gives the headless run's pixels, a scaled output doubles the window's pixels from the first frame, and libdecor
+# draws the title bar where it is installed (Weston has no xdg-decoration). RenderDoc's layer hides
+# VK_KHR_wayland_surface, so it is off for these runs.
+if command -v weston >/dev/null 2>&1; then
+  wl_run() { # wl_run WESTON_ARGS -- CMD...: CMD against a fresh headless Weston
+    local args=() sock="ek-check-$$"
+    while [[ $1 != -- ]]; do args+=("$1"); shift; done
+    shift
+    weston --backend=headless --renderer=gl --socket=$sock --width=1280 --height=800 --idle-time=0 "${args[@]}" \
+      > "$TMP/weston.log" 2>&1 &
+    local pid=$!
+    for _ in $(seq 100); do grep -q "launching '.*weston-desktop-shell'" "$TMP/weston.log" && break; sleep 0.1; done
+    sleep 0.3
+    WAYLAND_DISPLAY=$sock EK_WINDOWING=wayland VK_LOADER_LAYERS_DISABLE='*renderdoc*' "$@"
+    local status=$?
+    kill $pid 2>/dev/null
+    wait $pid 2>/dev/null
+    return $status
+  }
+  sed "s#SHOT#$TMP/wl05.png#" tests/automation/05_shapes.ekin > "$TMP/wl05.ekin"
+  EK_LANES=1 EK_REPLAY="$TMP/wl05.ekin" wl_run -- "$OUT/05_shapes" > "$TMP/wl05.log" 2>&1
+  check "wayland: 05 opens a native window on Weston and its replay ends clean" "grep -q 'window system: wayland' $TMP/wl05.log && grep -q 'replay finished after frame 119' $TMP/wl05.log && ! grep -qiE 'error|validation|sanitizer' $TMP/wl05.log"
+  check "wayland: the replay's pixels are the headless run's" "[[ -s $TMP/wl05.png ]] && cmp -s $TMP/wl05.png $TMP/shot1.png"
+  EK_LANES=2 EK_QUIT_AFTER=30 wl_run --scale=2 -- "$OUT/05_shapes" > "$TMP/wl05s.log" 2>&1
+  check "wayland: an output at scale 2 makes the window 2560x1440 from its first frame" "[[ \$(grep -m1 'swapchain ' $TMP/wl05s.log) == *'swapchain 2560x1440'* ]] && ! grep -qiE 'error|sanitizer' $TMP/wl05s.log"
+  if [[ -e /usr/lib/libdecor-0.so.0 || -e /usr/lib/x86_64-linux-gnu/libdecor-0.so.0 || -e /usr/lib64/libdecor-0.so.0 ]]; then
+    check "wayland: libdecor draws the title bar where the compositor draws none" "grep -q 'title bar by libdecor' $TMP/wl05.log"
+  fi
+fi
+
 # A broken script fails the run.
 printf '0 key_down A\n5 jump\n' > "$TMP/bad.ekin"
 EK_HEADLESS=1 EK_REPLAY="$TMP/bad.ekin" "$OUT/05_shapes" > "$TMP/bad.log" 2>&1

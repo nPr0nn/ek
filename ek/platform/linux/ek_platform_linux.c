@@ -1,6 +1,6 @@
 // Linux: the OS side of the platform (time, memory, files, libraries, logging,
 // main) and the choice of window system. Each window system lives in its own
-// file (ek_platform_x11.c).
+// file (ek_platform_x11.c, ek_platform_wayland.c).
 //
 // The binary links only libc, libdl, libpthread and libm: window system, GPU
 // and audio libraries are loaded at runtime, so one binary runs on any distro.
@@ -29,6 +29,7 @@
 #define EK_LINUX_CLIPBOARD_MAX EK_MB(64)
 
 typedef struct ek_x11 ek_x11_t;
+typedef struct ek_wayland ek_wayland_t;
 typedef struct ek_linux_wsi ek_linux_wsi_t;
 typedef struct ek_linux_pads ek_linux_pads_t; // ek_platform_linux_pads.c
 
@@ -38,6 +39,7 @@ struct ek_platform {
   ek_window_state_t window;  // kept current by the window system
   const ek_linux_wsi_t *wsi; // the window system in use; NULL until a window opens
   ek_x11_t *x11;
+  ek_wayland_t *wayland;
   ek_arena_t *clipboard;     // holds clipboard_text while we own the clipboard
   sp_str_t clipboard_text;
   ek_linux_pads_t *pads;     // NULL until the first poll
@@ -54,26 +56,6 @@ struct ek_platform {
 // Window systems. One is picked at runtime when the window opens:
 // EK_WINDOWING=x11|wayland forces one, otherwise the first that opens wins.
 // Each fills p->window and pushes events; the code here only dispatches.
-//
-// Wayland slots in as a second entry in ek_linux_wsis, preferred when
-// WAYLAND_DISPLAY is set. Its plan:
-// - libwayland-client and libxkbcommon through dlopen, like libX11 here;
-//   protocol glue from wayland-scanner, vendored as generated C.
-// - xdg-shell for the window (min size = max size for a fixed-size one);
-//   xdg-decoration for server-side decorations,
-//   libdecor (dlopen) where the compositor draws none.
-// - fractional-scale-v1 + viewporter for the content scale, wl_output scale
-//   as the fallback; scale changes become EK_EVENT_WINDOW_SCALE_CHANGED.
-// - xkbcommon for keymaps, repeat (Wayland leaves key repeat to clients) and
-//   text; text-input-v3 for IMEs. evdev codes go through
-//   ek_linux_key_from_evdev, as on X11.
-// - cursor-shape-v1 for cursors, wayland-cursor themes as the fallback.
-// - relative-pointer-v1 + pointer-constraints-v1 for relative mode.
-// - wl_data_device for the clipboard.
-// - caps: undecorated and transparent; no positions (Wayland never lets a
-//   client place itself) and no always-on-top (xdg-shell has none).
-// - A new EK_NATIVE_WINDOW_WAYLAND (wl_display, wl_surface) and
-//   VK_KHR_wayland_surface in the Vulkan backend.
 struct ek_linux_wsi {
   const c8 *name;
   u32 caps; // EK_WINDOW_CAP_*: what open can do with the desc's options
@@ -81,6 +63,7 @@ struct ek_linux_wsi {
   void (*close)(ek_platform_t *p);
   void (*poll)(ek_platform_t *p);
   ek_native_window_t (*native_window)(ek_platform_t *p);
+  const c8 *(*describe)(ek_platform_t *p); // for the log: how it runs (XWayland, who draws the title bar)
   void (*set_title)(ek_platform_t *p, sp_str_t title);
   void (*set_size)(ek_platform_t *p, u32 width, u32 height);
   void (*set_size_limits)(ek_platform_t *p, u32 min_width, u32 min_height, u32 max_width, u32 max_height);
@@ -756,10 +739,16 @@ const char *__tsan_default_suppressions(void) {
 #if defined(EK_WSI_X11)
 extern const ek_linux_wsi_t ek_linux_x11; // ek_platform_x11.c
 #endif
+#if defined(EK_WSI_WAYLAND)
+extern const ek_linux_wsi_t ek_linux_wayland; // ek_platform_wayland.c
+#endif
 
 static const ek_linux_wsi_t *const ek_linux_wsis[] = {
 #if defined(EK_WSI_X11)
   &ek_linux_x11,
+#endif
+#if defined(EK_WSI_WAYLAND)
+  &ek_linux_wayland, // after X11 until it does all X11 does (clipboard, drops, input methods); then first
 #endif
 };
 
@@ -772,7 +761,7 @@ bool ek_platform_window_open(ek_platform_t *p, const ek_window_desc_t *desc) {
     p->wsi = wsi;
     p->window = (ek_window_state_t){ .scale = 1.0f };
     if (wsi->open(p, desc)) {
-      EK_LOG(EK_LOG_INFO, "platform", "window system: {}", sp_fmt_cstr(wsi->name));
+      EK_LOG(EK_LOG_INFO, "platform", "window system: {} ({})", sp_fmt_cstr(wsi->name), sp_fmt_cstr(wsi->describe(p)));
       ek_window_warn_unsupported(wsi->name, desc, wsi->caps);
       return true;
     }

@@ -46,7 +46,7 @@ int main(int argc, char **argv) {
   ek_build_games_in(b, "games");
   ek_build_copy_dir(b, "tests/data", ek_build_out(b, "data/tests")); // Twemoji, test sounds: for samples that show them
 
-  const c8 *engine = "-DEK_PLATFORM_LINUX -DEK_WSI_X11 -DEK_GPU_VULKAN"; // the base layer and pure services (EK_BASE_ONLY)
+  const c8 *engine = "-DEK_PLATFORM_LINUX -DEK_WSI_X11 -DEK_WSI_WAYLAND -DEK_GPU_VULKAN"; // the base layer and pure services (EK_BASE_ONLY)
   tool(b, "ek_serve", "serves a web build", "tools/serve/ek_serve.c", "", "");
   tool(b, "ek_cook", "glTF to cooked models", "tools/cook/ek_cook.c", ek_build_text(b, "{} -isystem tools/cook/vendors", sp_fmt_cstr(engine)), "-ldl -lpthread -lm");
   tool(b, "ek_audioconv", "WAV, QOA and Ogg to QOA or WAV", "tools/audio/ek_audioconv.c", engine, "-ldl -lpthread -lm");

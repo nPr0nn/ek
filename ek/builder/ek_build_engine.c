@@ -139,14 +139,14 @@ static void ek_build_push_dirs(ek_build_t *b, ek_build_engine_t *e, ek_build_str
   sp_da_push(*flags, EK_F(b, "{}/vendors", EK_STR(e->dir)));
 }
 
-// Linux: X11 and Vulkan, loaded at runtime.
+// Linux: X11, Wayland and Vulkan, loaded at runtime.
 static bool ek_build_plan_linux(ek_build_t *b, ek_build_engine_t *e) {
   if (ek_build_host() != EK_BUILD_LINUX) {
     EK_ERROR(b, "Linux builds are made on Linux");
     return false;
   }
   // _DEFAULT_SOURCE: glibc hides MAP_ANONYMOUS and madvise under strict -std=c11.
-  ek_build_push_words(b, &e->compile, EK_S("-D_DEFAULT_SOURCE -DEK_PLATFORM_LINUX -DEK_WSI_X11 -DEK_GPU_VULKAN -DEK_VIDEO_H264"));
+  ek_build_push_words(b, &e->compile, EK_S("-D_DEFAULT_SOURCE -DEK_PLATFORM_LINUX -DEK_WSI_X11 -DEK_WSI_WAYLAND -DEK_GPU_VULKAN -DEK_VIDEO_H264"));
   ek_build_push_dirs(b, e, &e->compile);
   // Audio backends: their headers give types only (libraries load at runtime); one without headers here is left out.
   if (ek_build_is_file("/usr/include/alsa/asoundlib.h")) sp_da_push(e->compile, EK_S("-DEK_AUDIO_ALSA"));
