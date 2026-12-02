@@ -263,6 +263,23 @@ check "26 synth on 1 and all lanes, same samples, pixels and MP3" "[[ -s $TMP/a2
 check "26 silence, a chord, the sequencer, silence" "python3 -I tests/automation/wav_levels.py $TMP/a26_1.wav 0.0:0.1:silent 0.75:1.1:loud 1.6:1.7:loud 7.0:7.3:silent"
 check "26 the flood fills the voices and no more" "grep -q '255 of 300 voices started' $TMP/26_1.log"
 
+# 27: the image editor. The same pixels and the same files on 1 and all lanes (filters, resizes and blends split rows
+# across lanes); undo and redo; every export written and readable; the window read back into a layer.
+for i in 1 2; do
+  lanes=$([[ $i == 1 ]] && echo 1 || echo "$ALL")
+  sed "s#SHOT#$TMP/s27_$i#" tests/automation/27_image_editor.ekin > "$TMP/27_$i.ekin"
+  EK_LANES=$lanes EK_SAVE_DIR="$TMP/save27_$i" EK_HEADLESS=1 EK_REPLAY="$TMP/27_$i.ekin" "$OUT/27_image_editor" > "$TMP/27_$i.log" 2>&1
+done
+check "27 image editor runs clean" "[[ -s $TMP/s27_1_d.png ]] && ! grep -qiE 'error|validation|sanitizer|fatal|warn' $TMP/27_1.log"
+same27=1
+for f in s27_1_a.png s27_1_b.png s27_1_c.png s27_1_d.png s27_1_undone.png; do cmp -s "$TMP/$f" "$TMP/${f/_1_/_2_}" || same27=0; done
+for f in image.png layers.gif sheet.png; do [[ -s $TMP/save27_1/$f ]] && cmp -s "$TMP/save27_1/$f" "$TMP/save27_2/$f" || same27=0; done
+check "27 image editor on 1 and all lanes, same pixels and files" "[[ $same27 == 1 ]]"
+check "27 undo and redo, and the capture, change the picture" "! cmp -s $TMP/s27_1_c.png $TMP/s27_1_undone.png && ! cmp -s $TMP/s27_1_c.png $TMP/s27_1_d.png && grep -q 'the window, 1400x860, as a layer' $TMP/27_1.log"
+if command -v ffmpeg >/dev/null 2>&1; then
+  check "27 exports decode with ffmpeg" "ffmpeg -v error -i $TMP/save27_1/layers.gif -f null - && ffmpeg -v error -i $TMP/save27_1/sheet.png -f null -"
+fi
+
 # A broken script fails the run.
 printf '0 key_down A\n5 jump\n' > "$TMP/bad.ekin"
 EK_HEADLESS=1 EK_REPLAY="$TMP/bad.ekin" "$OUT/05_shapes" > "$TMP/bad.log" 2>&1

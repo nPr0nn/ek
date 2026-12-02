@@ -1,7 +1,12 @@
 // Images and the services they can't include (ek.h): shapes (vector/) and
 // text (text/) on images.
 
+static void ek_image_shape_check(const ek_shape_t *shape) {
+  if (shape->overflow) EK_LOG(EK_LOG_WARN, "image", "a shape ran out of room for its curves (ek_shape_make's capacity): drawn without them");
+}
+
 void ek_image_fill_shape(ek_arena_t *scratch, ek_image_t target, const ek_shape_t *shape, ek_vec2_t position, const ek_image_paint_t *paint) {
+  ek_image_shape_check(shape);
   ek_temp_t t = ek_temp_begin(scratch);
   u32 cap = shape->curve_count + ek_shape_contours(shape);
   ek_curve_t *curves = EK_PUSH_ARRAY(scratch, ek_curve_t, EK_MAX(cap, 1u));
@@ -16,6 +21,7 @@ void ek_image_fill_shape(ek_arena_t *scratch, ek_image_t target, const ek_shape_
 }
 
 void ek_image_stroke_shape(ek_arena_t *scratch, ek_image_t target, const ek_shape_t *shape, ek_vec2_t position, f32 width, const ek_image_paint_t *paint) {
+  ek_image_shape_check(shape);
   for (u32 c = 0; c < ek_shape_contours(shape); c++) {
     ek_temp_t t = ek_temp_begin(scratch);
     u32 first, count, n = ek_shape_flatten(shape, c, 0.05f, NULL, 0);
