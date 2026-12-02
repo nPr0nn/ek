@@ -369,6 +369,7 @@ typedef struct {
 } ek_gpu_image_t;
 
 void ek_gpu_screenshot_request(ek_gpu_t *gpu);
+bool ek_gpu_screenshot_waits(ek_gpu_t *gpu); // false (the web): nothing can wait for pixels, use ek_gpu_texture_read
 bool ek_gpu_screenshot_read(ek_gpu_t *gpu, ek_arena_t *arena, ek_gpu_image_t *out);
 
 // Asynchronous readback ring (live video capture): 4 host-visible staging
@@ -388,6 +389,17 @@ bool ek_gpu_readback_request(ek_gpu_t *gpu, u64 tag);
 bool ek_gpu_readback_acquire(ek_gpu_t *gpu, ek_gpu_readback_t *out, bool wait);
 void ek_gpu_readback_release(ek_gpu_t *gpu);
 void ek_gpu_readback_discard(ek_gpu_t *gpu);
+
+// Copies of textures (RGBA8) or the window's image (handle 0) out of the GPU, without waiting: asked for any time, made
+// at the next ek_gpu_frame_end (after everything drawn; the window's, at the next one that has an image), ready a few
+// frames later. Up to EK_GPU_READS at once; 0 when none is free or the texture can't be read. take copies rows of RGBA
+// bytes, packed, and frees the ticket. Textures come as they are: premultiplied.
+#define EK_GPU_READS 8u
+typedef enum { EK_GPU_READ_PENDING = 0, EK_GPU_READ_READY, EK_GPU_READ_FAILED } ek_gpu_read_t;
+u32           ek_gpu_texture_read(ek_gpu_t *gpu, ek_gpu_texture_h texture);
+ek_gpu_read_t ek_gpu_read_poll(ek_gpu_t *gpu, u32 ticket, u32 *width, u32 *height);
+bool          ek_gpu_read_take(ek_gpu_t *gpu, u32 ticket, u8 *rgba);
+void          ek_gpu_read_free(ek_gpu_t *gpu, u32 ticket);
 
 // Hardware H.264 video encoder (Vulkan Video on GPUs that offer it; unsupported
 // on WebGPU). Takes planar I420 frames and produces Annex B H.264 NALUs (with

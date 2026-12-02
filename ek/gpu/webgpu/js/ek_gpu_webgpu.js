@@ -9,7 +9,7 @@
 /** Command ops, the same as EK_WG_OP_* in ek_gpu_webgpu.c. */
 const OP = {
   PASS_BEGIN: 1, PASS_END: 2, SET_PIPELINE: 3, DRAW: 4, BIND: 5, BIND_TEXTURES: 6, SCISSOR: 7, UPLOAD_TEXTURE: 8,
-  UPLOAD_BUFFER: 9, SET_INDEX: 10, DRAW_INDEXED: 11, VIEWPORT: 12,
+  UPLOAD_BUFFER: 9, SET_INDEX: 10, DRAW_INDEXED: 11, VIEWPORT: 12, READ: 13,
 };
 /** Pipeline state words, the same as EK_WG_STATE_* in ek_gpu_webgpu.c. */
 const STATE = {
@@ -204,6 +204,12 @@ export async function createGpu(canvas) {
   /** @type {GPUBindGroup | null} */
   let defaultTextureGroup = null;
   let canvasSlot = -1;
+  /**
+   * A texture's copy on its way to the program. state: 0 not here yet, 1 mapped, 2 failed.
+   * @typedef {{ state: number, width: number, height: number, stride: number, buffer: GPUBuffer | null }} Read
+   */
+  /** @type {(Read | undefined)[]} */
+  const reads = [];
   // The per-draw bindings (ek_gpu.h): one transient buffer, bound at group 0
   // as a uniform (binding 0) and a read-only storage buffer (binding 1), both
   // with dynamic offsets. Every pipeline uses this layout.
@@ -408,6 +414,7 @@ export async function createGpu(canvas) {
         device,
         format,
         viewFormats: [viewFormat],
+        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
         alphaMode: transparent ? 'premultiplied' : 'opaque',
       });
       canvasSlot = slot;
@@ -499,7 +506,7 @@ export async function createGpu(canvas) {
       const format = /** @type {GPUTextureFormat} */ (str(formatPtr, formatLen));
       const depth = format.startsWith('depth');
       // Multisampled targets live inside passes; depth textures are never written by the CPU.
-      let usage = samples > 1 ? 0 : GPUTextureUsage.TEXTURE_BINDING | (depth ? 0 : GPUTextureUsage.COPY_DST);
+      let usage = samples > 1 ? 0 : GPUTextureUsage.TEXTURE_BINDING | (depth ? 0 : GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC);
       if (renderTarget || samples > 1) usage |= GPUTextureUsage.RENDER_ATTACHMENT;
       /** @type {GPUTexture | undefined} */
       let texture;
@@ -594,6 +601,8 @@ export async function createGpu(canvas) {
       let canvasView = null;
       let passWidth = 0;
       let passHeight = 0;
+      /** @type {Read[]} */
+      const mapped = [];
       const ints = new Int32Array(buffer(), ptr, count);
 
       for (let i = 0; i < count;) {
@@ -762,6 +771,23 @@ export async function createGpu(canvas) {
             /** @type {GPURenderPassEncoder} */ (pass).drawIndexed(words[i], words[i + 1], words[i + 2], ints[i + 3], 0);
             i += 4;
             break;
+          case OP.READ: {
+            const slot = words[i++];
+            const from = words[i++];
+            const texture = from === canvasSlot ? /** @type {GPUCanvasContext} */ (context).getCurrentTexture() : textures[from]?.texture;
+            if (!texture) {
+              reads[slot] = { state: 2, width: 0, height: 0, stride: 0, buffer: null };
+              break;
+            }
+            const stride = (texture.width * 4 + 255) & ~255; // copies want rows 256 apart
+            const copy = d.createBuffer({ size: stride * texture.height, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+            encoder.copyTextureToBuffer({ texture }, { buffer: copy, bytesPerRow: stride }, [texture.width, texture.height]);
+            const read = { state: 0, width: texture.width, height: texture.height, stride, buffer: copy };
+            reads[slot]?.buffer?.destroy();
+            reads[slot] = read;
+            mapped.push(read);
+            break;
+          }
           default:
             error(`unknown command ${words[i - 1]} at word ${i - 1}`);
             return;
@@ -769,6 +795,36 @@ export async function createGpu(canvas) {
       }
       d.queue.submit([encoder.finish()]);
       recycle(blocks);
+      for (const read of mapped) {
+        /** @type {GPUBuffer} */ (read.buffer).mapAsync(GPUMapMode.READ).then(() => { read.state = 1; }, () => { read.state = 2; });
+      }
+    },
+
+    /** @param {number} slot @param {number} widthPtr @param {number} heightPtr */
+    ek_js_gpu_read_poll(slot, widthPtr, heightPtr) {
+      const read = reads[slot];
+      if (!read) return 2;
+      if (read.state === 1) {
+        new Uint32Array(buffer(), widthPtr, 1)[0] = read.width;
+        new Uint32Array(buffer(), heightPtr, 1)[0] = read.height;
+      }
+      return read.state;
+    },
+    /** @param {number} slot @param {number} ptr */
+    ek_js_gpu_read_take(slot, ptr) {
+      const read = reads[slot];
+      if (!read?.buffer || read.state !== 1) return 0;
+      const from = new Uint8Array(read.buffer.getMappedRange());
+      const to = new Uint8Array(buffer(), ptr, read.width * read.height * 4);
+      for (let y = 0; y < read.height; y++) to.set(from.subarray(y * read.stride, y * read.stride + read.width * 4), y * read.width * 4);
+      read.buffer.destroy();
+      reads[slot] = undefined;
+      return 1;
+    },
+    /** @param {number} slot */
+    ek_js_gpu_read_free(slot) {
+      reads[slot]?.buffer?.destroy();
+      reads[slot] = undefined;
     },
   };
 

@@ -187,6 +187,21 @@ struct ek_gpu {
     u32 frame_slot;
   } rb[4];
 
+  // ek_gpu_texture_read's copies.
+  struct {
+    VkBuffer buffer;
+    VkDeviceMemory memory;
+    u8 *data;
+    u64 size;
+    VkExtent2D extent;
+    ek_gpu_texture_h texture;
+    u32 state; // ek_vk_read_state_t
+    u32 generation;
+    bool bgra, opaque, dropped; // dropped: freed while the GPU was still at it
+    u64 submit_id;
+    u32 frame_slot;
+  } reads[EK_GPU_READS];
+
   ek_pool_t shader_pool;
   ek_vk_shader_t *shaders;
   ek_pool_t pipeline_pool;
@@ -1397,6 +1412,10 @@ void ek_gpu_shutdown(ek_gpu_t *gpu) {
       vkDestroyBuffer(gpu->device, gpu->rb[i].buffer, NULL);
       vkFreeMemory(gpu->device, gpu->rb[i].memory, NULL);
     }
+    for (u32 i = 0; i < EK_GPU_READS; i++) {
+      vkDestroyBuffer(gpu->device, gpu->reads[i].buffer, NULL);
+      vkFreeMemory(gpu->device, gpu->reads[i].memory, NULL);
+    }
     for (u32 i = 0; i < gpu->deferred_count; i++) {
       vkDestroyImageView(gpu->device, gpu->deferred[i].view, NULL);
       vkDestroyImage(gpu->device, gpu->deferred[i].image, NULL);
@@ -1733,7 +1752,8 @@ ek_gpu_texture_h ek_gpu_texture_create(ek_gpu_t *gpu, const ek_gpu_texture_desc_
     .tiling = VK_IMAGE_TILING_OPTIMAL,
     // Multisampled targets live and die inside passes.
     .usage = msaa ? attachment
-                  : VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | (target ? attachment : 0u),
+                  : VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                    (depth ? 0u : VK_IMAGE_USAGE_TRANSFER_SRC_BIT) | (target ? attachment : 0u),
     .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
     .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
   };
@@ -2154,6 +2174,11 @@ void ek_gpu_set_present(ek_gpu_t *gpu, ek_gpu_present_t present) {
   gpu->swapchain_dirty = true;
 }
 
+bool ek_gpu_screenshot_waits(ek_gpu_t *gpu) {
+  (void)gpu;
+  return true;
+}
+
 void ek_gpu_screenshot_request(ek_gpu_t *gpu) {
   gpu->shot_requested = true;
   gpu->shot_again = false;
@@ -2185,24 +2210,25 @@ bool ek_gpu_screenshot_read(ek_gpu_t *gpu, ek_arena_t *arena, ek_gpu_image_t *ou
   return true;
 }
 
-static bool ek_vk_rb_slot_reserve(ek_gpu_t *gpu, u32 idx, u64 size) {
-  if (gpu->rb[idx].buffer && gpu->rb[idx].size >= size) return true;
+// A host-visible buffer of at least size bytes in those fields; the GPU is done with the one that is there.
+static bool ek_vk_host_buffer(ek_gpu_t *gpu, VkBuffer *buffer, VkDeviceMemory *memory, u8 **data, u64 *have, u64 size) {
+  if (*buffer && *have >= size) return true;
   EK_VK_CHECK(vkDeviceWaitIdle(gpu->device));
-  vkDestroyBuffer(gpu->device, gpu->rb[idx].buffer, NULL);
-  vkFreeMemory(gpu->device, gpu->rb[idx].memory, NULL);
-  gpu->rb[idx].buffer = VK_NULL_HANDLE;
-  gpu->rb[idx].memory = VK_NULL_HANDLE;
-  gpu->rb[idx].data = NULL;
-  gpu->rb[idx].size = 0;
+  vkDestroyBuffer(gpu->device, *buffer, NULL);
+  vkFreeMemory(gpu->device, *memory, NULL);
+  *buffer = VK_NULL_HANDLE;
+  *memory = VK_NULL_HANDLE;
+  *data = NULL;
+  *have = 0;
   VkBufferCreateInfo info = {
     .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
     .size = size,
     .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
     .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
   };
-  if (vkCreateBuffer(gpu->device, &info, NULL, &gpu->rb[idx].buffer) != VK_SUCCESS) return false;
+  if (vkCreateBuffer(gpu->device, &info, NULL, buffer) != VK_SUCCESS) return false;
   VkMemoryRequirements req;
-  vkGetBufferMemoryRequirements(gpu->device, gpu->rb[idx].buffer, &req);
+  vkGetBufferMemoryRequirements(gpu->device, *buffer, &req);
   u32 type = 0;
   if (!ek_vk_pick_host_memory(gpu, req.memoryTypeBits, &type)) return false;
   VkMemoryAllocateInfo alloc = {
@@ -2211,29 +2237,24 @@ static bool ek_vk_rb_slot_reserve(ek_gpu_t *gpu, u32 idx, u64 size) {
     .memoryTypeIndex = type,
   };
   void *mapped = NULL;
-  if (vkAllocateMemory(gpu->device, &alloc, NULL, &gpu->rb[idx].memory) != VK_SUCCESS ||
-      vkBindBufferMemory(gpu->device, gpu->rb[idx].buffer, gpu->rb[idx].memory, 0) != VK_SUCCESS ||
-      vkMapMemory(gpu->device, gpu->rb[idx].memory, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS) {
+  if (vkAllocateMemory(gpu->device, &alloc, NULL, memory) != VK_SUCCESS ||
+      vkBindBufferMemory(gpu->device, *buffer, *memory, 0) != VK_SUCCESS ||
+      vkMapMemory(gpu->device, *memory, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS) {
     return false;
   }
-  gpu->rb[idx].data = mapped;
-  gpu->rb[idx].size = size;
+  *data = mapped;
+  *have = size;
   return true;
 }
 
-static void ek_vk_record_readback(ek_gpu_t *gpu, ek_gpu_cmd_t *cmd, u32 index) {
-  gpu->rb_requested = false;
-  if (!gpu->can_read_back || gpu->rb_count >= 4u) return;
-  ek_vk_texture_t *tex = ek_vk_texture(gpu, gpu->images[index]);
-  u64 size = (u64)tex->extent.width * tex->extent.height * 4u;
-  u32 slot = gpu->rb_tail;
-  if (!ek_vk_rb_slot_reserve(gpu, slot, size)) return;
+// One copy of an image into a host buffer, visible to the CPU once the frame's fence says so.
+static void ek_vk_copy_out(ek_gpu_cmd_t *cmd, ek_vk_texture_t *tex, VkBuffer buffer) {
   ek_vk_transition(cmd->cb, tex, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
   VkBufferImageCopy region = {
     .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
     .imageExtent = { tex->extent.width, tex->extent.height, 1 },
   };
-  vkCmdCopyImageToBuffer(cmd->cb, tex->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, gpu->rb[slot].buffer, 1, &region);
+  vkCmdCopyImageToBuffer(cmd->cb, tex->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &region);
   VkBufferMemoryBarrier2 to_host = {
     .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
     .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
@@ -2242,11 +2263,112 @@ static void ek_vk_record_readback(ek_gpu_t *gpu, ek_gpu_cmd_t *cmd, u32 index) {
     .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT,
     .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
     .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-    .buffer = gpu->rb[slot].buffer,
+    .buffer = buffer,
     .size = VK_WHOLE_SIZE,
   };
   VkDependencyInfo dep = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .bufferMemoryBarrierCount = 1, .pBufferMemoryBarriers = &to_host };
   vkCmdPipelineBarrier2(cmd->cb, &dep);
+}
+
+// --- texture reads ---
+
+typedef enum { EK_VK_READ_FREE = 0, EK_VK_READ_ASKED, EK_VK_READ_COPYING, EK_VK_READ_FAILED } ek_vk_read_state_t;
+
+static bool ek_vk_read_done(ek_gpu_t *gpu, u32 i) {
+  if (gpu->frames_submitted >= gpu->reads[i].submit_id + EK_VK_FRAMES_IN_FLIGHT) return true;
+  if (gpu->in_frame && gpu->frame == gpu->reads[i].frame_slot) return true; // its fence was waited on
+  if (gpu->frames_submitted <= gpu->reads[i].submit_id) return false;       // not submitted yet
+  return vkGetFenceStatus(gpu->device, gpu->frames[gpu->reads[i].frame_slot].done) == VK_SUCCESS;
+}
+
+static void ek_vk_record_reads(ek_gpu_t *gpu, ek_gpu_cmd_t *cmd) {
+  for (u32 i = 0; i < EK_GPU_READS; i++) {
+    if (gpu->reads[i].dropped && ek_vk_read_done(gpu, i)) gpu->reads[i].dropped = false, gpu->reads[i].state = EK_VK_READ_FREE;
+    if (gpu->reads[i].state != EK_VK_READ_ASKED) continue;
+    bool window = !gpu->reads[i].texture.v;
+    if (window && !gpu->acquired) continue; // the next frame that has an image
+    if (window ? !gpu->can_read_back : !ek_pool_alive(&gpu->texture_pool, gpu->reads[i].texture.v)) {
+      gpu->reads[i].state = EK_VK_READ_FAILED;
+      continue;
+    }
+    ek_vk_texture_t *tex = ek_vk_texture(gpu, window ? gpu->images[gpu->image_index] : gpu->reads[i].texture);
+    if (!ek_vk_host_buffer(gpu, &gpu->reads[i].buffer, &gpu->reads[i].memory, &gpu->reads[i].data, &gpu->reads[i].size,
+                           (u64)tex->extent.width * tex->extent.height * 4u)) {
+      gpu->reads[i].state = EK_VK_READ_FAILED;
+      continue;
+    }
+    ek_vk_copy_out(cmd, tex, gpu->reads[i].buffer);
+    if (!window) ek_vk_transition(cmd->cb, tex, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    VkFormat format = gpu->surface_format.format;
+    gpu->reads[i].extent = tex->extent;
+    gpu->reads[i].bgra = window && (format == VK_FORMAT_B8G8R8A8_SRGB || format == VK_FORMAT_B8G8R8A8_UNORM);
+    gpu->reads[i].opaque = window && !gpu->transparent;
+    gpu->reads[i].submit_id = gpu->frames_submitted;
+    gpu->reads[i].frame_slot = gpu->frame;
+    gpu->reads[i].state = EK_VK_READ_COPYING;
+  }
+}
+
+u32 ek_gpu_texture_read(ek_gpu_t *gpu, ek_gpu_texture_h texture) {
+  if (texture.v) {
+    if (!ek_pool_alive(&gpu->texture_pool, texture.v)) return 0;
+    const ek_vk_texture_t *tex = ek_vk_texture(gpu, texture);
+    if (tex->depth || tex->samples > 1 || (tex->format != EK_GPU_FORMAT_RGBA8_SRGB && tex->format != EK_GPU_FORMAT_RGBA8_UNORM)) return 0;
+  }
+  for (u32 i = 0; i < EK_GPU_READS; i++) {
+    if (gpu->reads[i].state != EK_VK_READ_FREE || gpu->reads[i].dropped) continue;
+    gpu->reads[i].state = EK_VK_READ_ASKED;
+    gpu->reads[i].texture = texture;
+    gpu->reads[i].generation = gpu->reads[i].generation % 0xFFFFu + 1u;
+    return i + 1u + gpu->reads[i].generation * 256u;
+  }
+  return 0;
+}
+
+// The ticket's slot, or EK_GPU_READS.
+static u32 ek_vk_read_slot(ek_gpu_t *gpu, u32 ticket) {
+  u32 i = (ticket & 255u) - 1u;
+  return i < EK_GPU_READS && gpu->reads[i].generation == ticket >> 8 && gpu->reads[i].state != EK_VK_READ_FREE && !gpu->reads[i].dropped ? i : EK_GPU_READS;
+}
+
+ek_gpu_read_t ek_gpu_read_poll(ek_gpu_t *gpu, u32 ticket, u32 *width, u32 *height) {
+  u32 i = ek_vk_read_slot(gpu, ticket);
+  if (i == EK_GPU_READS || gpu->reads[i].state == EK_VK_READ_FAILED) return EK_GPU_READ_FAILED;
+  if (gpu->reads[i].state != EK_VK_READ_COPYING || !ek_vk_read_done(gpu, i)) return EK_GPU_READ_PENDING;
+  *width = gpu->reads[i].extent.width;
+  *height = gpu->reads[i].extent.height;
+  return EK_GPU_READ_READY;
+}
+
+bool ek_gpu_read_take(ek_gpu_t *gpu, u32 ticket, u8 *rgba) {
+  u32 w, h, i = ek_vk_read_slot(gpu, ticket);
+  if (ek_gpu_read_poll(gpu, ticket, &w, &h) != EK_GPU_READ_READY) return false;
+  const u8 *src = gpu->reads[i].data; // coherent memory: no invalidate needed
+  for (u64 k = 0; k < (u64)w * h * 4u; k += 4u) {
+    rgba[k] = src[k + (gpu->reads[i].bgra ? 2u : 0u)];
+    rgba[k + 1u] = src[k + 1u];
+    rgba[k + 2u] = src[k + (gpu->reads[i].bgra ? 0u : 2u)];
+    rgba[k + 3u] = gpu->reads[i].opaque ? 255u : src[k + 3u];
+  }
+  gpu->reads[i].state = EK_VK_READ_FREE;
+  return true;
+}
+
+void ek_gpu_read_free(ek_gpu_t *gpu, u32 ticket) {
+  u32 i = ek_vk_read_slot(gpu, ticket);
+  if (i == EK_GPU_READS) return;
+  if (gpu->reads[i].state == EK_VK_READ_COPYING && !ek_vk_read_done(gpu, i)) gpu->reads[i].dropped = true;
+  else gpu->reads[i].state = EK_VK_READ_FREE;
+}
+
+static void ek_vk_record_readback(ek_gpu_t *gpu, ek_gpu_cmd_t *cmd, u32 index) {
+  gpu->rb_requested = false;
+  if (!gpu->can_read_back || gpu->rb_count >= 4u) return;
+  ek_vk_texture_t *tex = ek_vk_texture(gpu, gpu->images[index]);
+  u64 size = (u64)tex->extent.width * tex->extent.height * 4u;
+  u32 slot = gpu->rb_tail;
+  if (!ek_vk_host_buffer(gpu, &gpu->rb[slot].buffer, &gpu->rb[slot].memory, &gpu->rb[slot].data, &gpu->rb[slot].size, size)) return;
+  ek_vk_copy_out(cmd, tex, gpu->rb[slot].buffer);
   VkFormat format = gpu->surface_format.format;
   gpu->rb[slot].extent = tex->extent;
   gpu->rb[slot].bgra = format == VK_FORMAT_B8G8R8A8_SRGB || format == VK_FORMAT_B8G8R8A8_UNORM;
@@ -2310,6 +2432,7 @@ void ek_gpu_frame_end(ek_gpu_t *gpu, ek_gpu_cmd_t *cmd) {
   u32 index = gpu->image_index;
   if (gpu->acquired && gpu->shot_requested) ek_vk_record_screenshot(gpu, cmd, index);
   if (gpu->acquired && gpu->rb_requested) ek_vk_record_readback(gpu, cmd, index);
+  ek_vk_record_reads(gpu, cmd);
   if (gpu->headless || !gpu->acquired) {
     EK_VK_CHECK(vkEndCommandBuffer(cmd->cb));
     VkCommandBufferSubmitInfo only = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cmd->cb };

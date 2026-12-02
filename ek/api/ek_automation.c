@@ -55,6 +55,7 @@ typedef struct {
   // The screenshot waiting for its frame to render
   bool shot_pending;
   u32 shot_tries;
+  u32 shot_read; // where nothing can wait for the pixels: the copy on its way
   u64 shot_frame;
   c8 shot_path[512];
   u32 shot_path_len;
@@ -247,8 +248,22 @@ static void ek_automation_begin(ek_automation_t *a, ek_platform_t *p, ek_gpu_t *
 static void ek_automation_write_shot(ek_automation_t *a, ek_platform_t *p, ek_gpu_t *gpu, u64 frame) {
   ek_temp_t pixels = ek_scratch_begin(NULL);
   ek_temp_t work = ek_scratch_begin(pixels.arena);
-  ek_gpu_image_t image;
-  if (!ek_gpu_screenshot_read(gpu, pixels.arena, &image)) {
+  ek_gpu_image_t image = {0};
+  bool got = false;
+  if (ek_gpu_screenshot_waits(gpu)) {
+    got = ek_gpu_screenshot_read(gpu, pixels.arena, &image);
+  } else if (!a->shot_read) {
+    a->shot_read = ek_gpu_texture_read(gpu, (ek_gpu_texture_h){0});
+    a->shot_tries = 0;
+  } else {
+    ek_gpu_read_t state = ek_gpu_read_poll(gpu, a->shot_read, &image.width, &image.height);
+    if (state == EK_GPU_READ_READY) {
+      image.rgba = ek_arena_push_no_zero(pixels.arena, (u64)image.width * image.height * 4u, 16);
+      got = ek_gpu_read_take(gpu, a->shot_read, image.rgba);
+    }
+    if (state != EK_GPU_READ_PENDING) a->shot_read = 0;
+  }
+  if (!got) {
     ek_temp_end(work);
     ek_temp_end(pixels);
     if (++a->shot_tries >= EK_AUTOMATION_SHOT_RETRIES) {
@@ -263,6 +278,12 @@ static void ek_automation_write_shot(ek_automation_t *a, ek_platform_t *p, ek_gp
                                            (ek_image_t){ .rgba = image.rgba, .width = image.width, .height = image.height }, NULL);
   sp_str_t path = ek_automation_shot_path(a);
   ek_file_t file;
+  if (png.len && ek_platform_offer_file(p, path, png)) { // a browser's download
+    EK_LOG(EK_LOG_INFO, "automation", "screenshot {} ({}x{})", sp_fmt_str(path), sp_fmt_uint(image.width), sp_fmt_uint(image.height));
+    ek_temp_end(work);
+    ek_temp_end(pixels);
+    return;
+  }
   ek_err_t err = png.len ? ek_platform_file_create(p, &file, path) : EK_ERR_INVALID_DATA;
   if (err == EK_OK) {
     err = ek_platform_file_write(&file, png);

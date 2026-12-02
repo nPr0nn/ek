@@ -76,7 +76,7 @@ ek_gpu_texture_h ek_render_texture_create(ek_render_t *r, u32 width, u32 height,
 enum {
   EK_RENDER_TEXTURE_TARGET = 1u << 0,  // views can draw into it
   EK_RENDER_TEXTURE_MIPMAPS = 1u << 1, // a full mip chain, made on the CPU (in linear light), sampled trilinear
-                                       // and anisotropic where sampling picks levels (3D; 2D draws use level 0)
+                                       // (3D: anisotropic too; 2D: the level of a sprite's size on the target)
   EK_RENDER_TEXTURE_LINEAR = 1u << 2,  // data, not colour (normal maps, metal-rough): RGBA8 unorm, not premultiplied
 };
 ek_gpu_texture_h ek_render_texture_create_pro(ek_render_t *r, u32 width, u32 height, const u8 *texels, u32 flags);
@@ -96,6 +96,15 @@ ek_gpu_texture_h ek_render_texture_create_raw(ek_render_t *r, u32 width, u32 hei
 // when there is no frame or no frame memory: try again next frame.
 bool             ek_render_texture_upload(ek_render_t *r, ek_gpu_texture_h texture, u32 x, u32 y, u32 width,
                                           u32 height, const u8 *pixels, u64 stride, u32 texel_bytes);
+// A part of texels (the whole texture's) into the texture: in the frame when one is open (no waits; false when its
+// memory doesn't take it), else waiting for the GPU. One with mipmaps is written whole, outside frames only.
+bool             ek_render_texture_update_rect(ek_render_t *r, ek_gpu_texture_h texture, const u8 *texels, u32 x, u32 y, u32 width, u32 height);
+// Copies out (ek_gpu_texture_read's, with the alpha straight again): a ticket, 0 when none is free.
+#define EK_RENDER_READ_COLOR (1u << 31) // in a ticket
+u32              ek_render_texture_read(ek_render_t *r, ek_gpu_texture_h texture);
+ek_gpu_read_t    ek_render_read_poll(ek_render_t *r, u32 ticket, u32 *width, u32 *height);
+bool             ek_render_read_take(ek_render_t *r, u32 ticket, u8 *rgba);
+void             ek_render_read_free(ek_render_t *r, u32 ticket);
 void             ek_render_texture_destroy(ek_render_t *r, ek_gpu_texture_h texture);
 // Sampling: filter or wrap below 0 keeps that one as it is.
 void             ek_render_texture_sampling_part(ek_render_t *r, ek_gpu_texture_h texture, s32 filter, s32 wrap);

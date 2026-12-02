@@ -44,6 +44,7 @@ EK_WEB_IMPORT(ek_js_screen) void ek_js_screen(f32 *out);
 EK_WEB_IMPORT(ek_js_key_label) s32 ek_js_key_label(const c8 *code, u32 len, c8 *out, u32 cap);
 EK_WEB_IMPORT(ek_js_text_input) void ek_js_text_input(u32 on, f32 x, f32 y, f32 width, f32 height);
 EK_WEB_IMPORT(ek_js_open_url) u32 ek_js_open_url(const c8 *url, u32 len);
+EK_WEB_IMPORT(ek_js_offer_file) void ek_js_offer_file(const c8 *name, u32 len, const u8 *data, u32 size);
 EK_WEB_IMPORT(ek_js_drop_size) s32 ek_js_drop_size(const c8 *name, u32 len);
 EK_WEB_IMPORT(ek_js_drop_copy) void ek_js_drop_copy(const c8 *name, u32 len, u8 *dst);
 // A save request on IndexedDB (database "ek-saves:<db>", the page's
@@ -1060,6 +1061,12 @@ void ek_platform_text_input_stop(ek_platform_t *p) {
 
 // Popup blockers allow it within a few seconds of a click or key (transient
 // activation): call it from the frame that saw the input.
+bool ek_platform_offer_file(ek_platform_t *p, sp_str_t name, sp_mem_slice_t data) {
+  (void)p;
+  ek_js_offer_file(name.data, name.len, data.data, (u32)data.len);
+  return true;
+}
+
 bool ek_platform_open_url(ek_platform_t *p, sp_str_t url) {
   (void)p;
   if (!ek_platform_url_allowed(url)) {

@@ -338,6 +338,8 @@ void ek_platform_text_input_stop(ek_platform_t *p);
 // https and mailto URLs: nothing that would run or open a local file. False
 // when the URL is refused or nothing could open it.
 bool ek_platform_open_url(ek_platform_t *p, sp_str_t url);
+// A file the player keeps: the browser downloads it. False where there is a file system to write to instead.
+bool ek_platform_offer_file(ek_platform_t *p, sp_str_t name, sp_mem_slice_t data);
 
 // A dropped file's bytes (EK_EVENT_FILE_DROPPED's path). Desktop: the file at
 // that path; the web: what the browser handed the page (pages never see

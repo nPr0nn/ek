@@ -73,7 +73,7 @@ struct VertexOut {
 };
 
 // Sprite kinds (ek_render_kind_t).
-static const uint KIND_TEXTURE = 0;  // premultiplied texels, tinted
+static const uint KIND_TEXTURE = 0;  // premultiplied texels, tinted; data: the texture's size when it has mipmaps (width | height << 16), else 0
 static const uint KIND_COVERAGE = 1; // glyph coverage in red: the colour, that much
 static const uint KIND_SLUG = 2;     // a glyph's curves, evaluated here: uv are ems, data its record
 static const uint KIND_SDF = 3;      // a distance field in red: 0.5 on the edge
@@ -136,7 +136,8 @@ VertexOut vertex_main(uint vertex_id : SV_VertexID, uint instance_id : SV_Instan
   o.outline = float4(srgb_to_linear(oc.rgb) * oc.a, oc.a);
   o.em_per_px = float4(0.0);
   o.frame = ((s.c.y & SLUG_FRAME) != 0u ? 1u : 0u) | ((s.c.y >> 8) & 0xFF00u);
-  if (kind >= KIND_SLUG) {
+  if (kind == KIND_TEXTURE) o.extra = 0u; // the mip level's bits
+  if (kind >= KIND_SLUG || (kind == KIND_TEXTURE && data != 0u)) {
     // uv = E * Q^-1, from the edges on the target (Q) and in uv (E): the
     // camera is linear, so only the edges matter.
     float2 e1 = asfloat(s.a.zw), e3 = asfloat(s.b.xy);
@@ -146,6 +147,11 @@ VertexOut vertex_main(uint vertex_id : SV_VertexID, uint instance_id : SV_Instan
     float2 ea = float2(suv.z - suv.x, 0.0), eb = float2(0.0, suv.w - suv.y);
     // Q^-1 = [b.y -b.x; -a.y a.x] / det; its columns map target x and y steps.
     o.em_per_px = float4((ea * b.y - eb * a.y) * inv, (eb * a.x - ea * b.x) * inv);
+    if (kind == KIND_TEXTURE) {
+      float2 size = float2(float(data & 0xFFFFu), float(data >> 16));
+      float2 tx = o.em_per_px.xy * size, ty = o.em_per_px.zw * size;
+      o.extra = asuint(max(0.5 * log2(max(max(dot(tx, tx), dot(ty, ty)), 1e-12)), 0.0));
+    }
   }
   return o;
 }
@@ -458,17 +464,40 @@ float stroke_distance(uint flags, float2 p, Sprite A, Sprite B) {
   return best;
 }
 
-float4 sample_slot(uint slot, float2 uv) {
+// The level is explicit: an implicit-derivative sample may not sit in control
+// flow that varies per sprite (WGSL rejects it). Textures without mipmaps
+// only have level 0, whichever is asked for.
+float4 sample_slot(uint slot, float2 uv, float level) {
   switch (slot) {
-    case 0: return tex0.SampleLevel(smp0, uv, 0.0);
-    case 1: return tex1.SampleLevel(smp1, uv, 0.0);
-    case 2: return tex2.SampleLevel(smp2, uv, 0.0);
-    case 3: return tex3.SampleLevel(smp3, uv, 0.0);
-    case 4: return tex4.SampleLevel(smp4, uv, 0.0);
-    case 5: return tex5.SampleLevel(smp5, uv, 0.0);
-    case 6: return tex6.SampleLevel(smp6, uv, 0.0);
-    default: return tex7.SampleLevel(smp7, uv, 0.0);
+    case 0: return tex0.SampleLevel(smp0, uv, level);
+    case 1: return tex1.SampleLevel(smp1, uv, level);
+    case 2: return tex2.SampleLevel(smp2, uv, level);
+    case 3: return tex3.SampleLevel(smp3, uv, level);
+    case 4: return tex4.SampleLevel(smp4, uv, level);
+    case 5: return tex5.SampleLevel(smp5, uv, level);
+    case 6: return tex6.SampleLevel(smp6, uv, level);
+    default: return tex7.SampleLevel(smp7, uv, level);
   }
+}
+
+float2 slot_size(uint slot) {
+  uint w = 1, h = 1;
+  switch (slot) {
+    case 0: tex0.GetDimensions(w, h); break;
+    case 1: tex1.GetDimensions(w, h); break;
+    case 2: tex2.GetDimensions(w, h); break;
+    case 3: tex3.GetDimensions(w, h); break;
+    case 4: tex4.GetDimensions(w, h); break;
+    case 5: tex5.GetDimensions(w, h); break;
+    case 6: tex6.GetDimensions(w, h); break;
+    default: tex7.GetDimensions(w, h); break;
+  }
+  return float2(float(w), float(h));
+}
+
+// The mip level for steps of this many texels along the target's x and y.
+float mip_level(float2 dx, float2 dy) {
+  return max(0.5 * log2(max(max(dot(dx, dx), dot(dy, dy)), 1e-12)), 0.0);
 }
 
 float4 linear_color(uint c) {
@@ -501,7 +530,9 @@ float4 shape_fragment(VertexOut i) {
   uint gradient = (flags & F_GRADIENT) >> 1;
   if ((flags & F_TEXTURED) != 0u) {
     float4 g = asfloat(A.c);
-    color = sample_slot(i.slot, p * g.xy + g.zw) * i.color;
+    float2 size = slot_size(i.slot);
+    float level = mip_level(i.em_per_px.xy * extent * g.xy * size, i.em_per_px.zw * extent * g.xy * size);
+    color = sample_slot(i.slot, p * g.xy + g.zw, level) * i.color;
   } else if (gradient != 0u) {
     float4 c2 = linear_color(A.a.w);
     float4 g = asfloat(A.c);
@@ -529,11 +560,15 @@ float4 shape_fragment(VertexOut i) {
 }
 
 // A fill's paint (ek_render_paint_t) at p, in the record's space.
-float4 paint_color(Sprite P, float2 p, uint slot) {
+float4 paint_color(Sprite P, float2 p, uint slot, float4 em_per_px) {
   uint flags = P.a.x, kind = flags & 3u;
   float3 r0 = asfloat(P.a.yzw), r1 = asfloat(P.b.xyz);
   float2 q = float2(dot(r0.xy, p) + r0.z, dot(r1.xy, p) + r1.z);
-  if (kind == 3u) return sample_slot(slot, q);
+  if (kind == 3u) {
+    float2 size = slot_size(slot);
+    float2 dx = float2(dot(r0.xy, em_per_px.xy), dot(r1.xy, em_per_px.xy)), dy = float2(dot(r0.xy, em_per_px.zw), dot(r1.xy, em_per_px.zw));
+    return sample_slot(slot, q, mip_level(dx * size, dy * size));
+  }
   float t = kind == 1u ? q.x : length(q);
   uint spread = (flags >> 8) & 3u;
   if (spread == 1u) t = 1.0 - abs(1.0 - mod_pos(t, 2.0));
@@ -552,8 +587,6 @@ float4 paint_color(Sprite P, float2 p, uint slot) {
   return color;
 }
 
-// The level is explicit: there are no mipmaps yet, and an implicit-derivative
-// sample may not sit in control flow that varies per sprite (WGSL rejects it).
 // Khronos PBR Neutral: base colours under 0.76 keep their value; brighter
 // ones roll off towards white.
 float3 pbr_neutral(float3 color) {
@@ -574,7 +607,7 @@ float3 pbr_neutral(float3 color) {
 [shader("fragment")]
 float4 fragment_main(VertexOut i) : SV_Target {
   if (i.kind == KIND_SCENE) {
-    float4 hdr = sample_slot(i.slot, i.uv);
+    float4 hdr = sample_slot(i.slot, i.uv, 0.0);
     if (hdr.a <= 0.0) return float4(0.0);
     float3 c = pbr_neutral(max(hdr.rgb / hdr.a, float3(0.0)) * asfloat(i.data));
     return float4(c, 1.0) * min(hdr.a, 1.0) * i.color;
@@ -591,7 +624,7 @@ float4 fragment_main(VertexOut i) : SV_Target {
     if ((i.extra & 1u) != 0u) c = c >= 0.5 ? 1.0 : 0.0; // hard edges
     uint paint = i.extra >> 3;
     float4 color = i.color;
-    if (paint != 0u) color *= paint_color(sprites[paint - 1u], i.uv, i.slot);
+    if (paint != 0u) color *= paint_color(sprites[paint - 1u], i.uv, i.slot, i.em_per_px);
     return color * c;
   }
   if (i.kind == KIND_SHAPE || i.kind == KIND_STROKE) {
@@ -605,7 +638,7 @@ float4 fragment_main(VertexOut i) : SV_Target {
       float wsum = 0.0;
       for (int k = -6; k <= 6; k++) {
         float w = exp(-float(k * k) / 18.0);
-        acc += sample_slot(i.slot, i.uv + dir * (step * float(k))) * w;
+        acc += sample_slot(i.slot, i.uv + dir * (step * float(k)), 0.0) * w;
         wsum += w;
       }
       return acc / wsum;
@@ -623,10 +656,10 @@ float4 fragment_main(VertexOut i) : SV_Target {
     float2 q = abs(p) - h + r;
     float d = min(max(q.x, q.y), 0.0) + length(max(q, float2(0.0))) - r;
     float cover = saturate(0.5 - d);
-    float4 c = sample_slot(i.slot, i.uv);
+    float4 c = sample_slot(i.slot, i.uv, 0.0);
     return float4(c.rgb, 1.0) * cover;
   }
-  float4 t = sample_slot(i.slot, i.uv);
+  float4 t = sample_slot(i.slot, i.uv, i.kind == KIND_TEXTURE ? asfloat(i.extra) : 0.0);
   if (i.kind == KIND_COVERAGE) return i.color * text_contrast(t.r, i.frame);
   if (i.kind >= KIND_SDF) {
     // Distances in field pixels, positive inside: the fill from the median

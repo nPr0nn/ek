@@ -644,6 +644,66 @@ bool ek_render_texture_update(ek_render_t *r, ek_gpu_texture_h texture, const u8
   return texture.v && texels && r->attrs[ek_handle_index(texture.v)].handle == texture.v && ek_render_write(r, texture, texels);
 }
 
+bool ek_render_texture_update_rect(ek_render_t *r, ek_gpu_texture_h texture, const u8 *texels, u32 x, u32 y, u32 width, u32 height) {
+  EK_ASSERT(ek_lane_idx() == 0);
+  const ek_render_texture_attr_t *a = &r->attrs[ek_handle_index(texture.v)];
+  if (!texture.v || !texels || a->handle != texture.v) return false;
+  if (!width || !height || x >= a->width || y >= a->height || width > a->width - x || height > a->height - y) return false;
+  if (a->mips) return !r->cmd && ek_render_write(r, texture, texels); // every level has to follow
+  u64 row = (u64)width * 4u;
+  // Frame memory while a frame is open; it holds other things too, so a big part goes in strips and may not all fit.
+  ek_temp_t scratch = ek_scratch_begin(NULL);
+  u8 *line = ek_arena_push_no_zero(scratch.arena, row, 16);
+  bool ok = true;
+  if (r->cmd) {
+    ek_gpu_transient_t t = row * height <= EK_GPU_TRANSIENT_BYTES / 2u ? ek_gpu_transient_alloc(r->cmd, row * height) : (ek_gpu_transient_t){0};
+    ok = t.data != NULL;
+    for (u32 i = 0; i < height && ok; i++) {
+      const u8 *src = texels + ((u64)(y + i) * a->width + x) * 4u;
+      if (!a->linear) ek_render_premultiply(r, src, line, width);
+      EK_MEM_COPY((u8 *)t.data + i * row, a->linear ? src : line, row);
+    }
+    ok = ok && ek_gpu_texture_upload(r->cmd, texture, x, y, width, height, t);
+  } else {
+    u8 *part = ek_arena_push_no_zero(scratch.arena, row * height, 16);
+    for (u32 i = 0; i < height; i++) {
+      const u8 *src = texels + ((u64)(y + i) * a->width + x) * 4u;
+      if (a->linear) EK_MEM_COPY(part + i * row, src, row);
+      else ek_render_premultiply(r, src, part + i * row, width);
+    }
+    ok = ek_gpu_texture_write(r->gpu, texture, x, y, width, height, part);
+  }
+  ek_temp_end(scratch);
+  return ok;
+}
+
+u32 ek_render_texture_read(ek_render_t *r, ek_gpu_texture_h texture) {
+  EK_ASSERT(ek_lane_idx() == 0);
+  const ek_render_texture_attr_t *a = &r->attrs[ek_handle_index(texture.v)];
+  if (texture.v && a->handle != texture.v) return 0;
+  u32 ticket = ek_gpu_texture_read(r->gpu, texture);
+  return ticket && texture.v && !a->linear ? ticket | EK_RENDER_READ_COLOR : ticket;
+}
+
+ek_gpu_read_t ek_render_read_poll(ek_render_t *r, u32 ticket, u32 *width, u32 *height) {
+  return ek_gpu_read_poll(r->gpu, ticket & ~EK_RENDER_READ_COLOR, width, height);
+}
+
+bool ek_render_read_take(ek_render_t *r, u32 ticket, u8 *rgba) {
+  u32 w = 0, h = 0;
+  if (ek_render_read_poll(r, ticket, &w, &h) != EK_GPU_READ_READY || !ek_gpu_read_take(r->gpu, ticket & ~EK_RENDER_READ_COLOR, rgba)) return false;
+  if (!(ticket & EK_RENDER_READ_COLOR)) return true;
+  for (u64 i = 0; i < (u64)w * h; i++) { // textures are premultiplied in linear light: back to straight alpha
+    u8 *p = rgba + i * 4u;
+    if (p[3] == 255u) continue;
+    f32 k = p[3] ? 255.0f / (f32)p[3] : 0.0f;
+    for (u32 c = 0; c < 3u; c++) p[c] = ek_srgb_from_linear(ek_srgb_linear[p[c]] * k);
+  }
+  return true;
+}
+
+void ek_render_read_free(ek_render_t *r, u32 ticket) { ek_gpu_read_free(r->gpu, ticket & ~EK_RENDER_READ_COLOR); }
+
 void ek_render_texture_destroy(ek_render_t *r, ek_gpu_texture_h texture) {
   EK_ASSERT(ek_lane_idx() == 0);
   if (texture.v == r->white.v || texture.v == r->canvas.v) return;
@@ -952,7 +1012,9 @@ void ek_render_view_size(ek_render_t *r, u32 window_width, u32 window_height, u3
 
 void ek_render_sprite(ek_render_t *r, ek_gpu_texture_h texture, const ek_vec2_t corners[4], const f32 uv[4],
                       ek_color_t color) {
-  ek_render_sprite_pro(r, texture, corners, uv, color, EK_RENDER_KIND_TEXTURE, 0, 0);
+  const ek_render_texture_attr_t *a = &r->attrs[ek_handle_index(texture.v)];
+  u32 size = a->mips && a->handle == texture.v ? a->width | a->height << 16 : 0u; // the shader picks a level by it
+  ek_render_sprite_pro(r, texture, corners, uv, color, EK_RENDER_KIND_TEXTURE, size, 0);
 }
 
 void ek_render_sprite_pro(ek_render_t *r, ek_gpu_texture_h texture, const ek_vec2_t corners[4], const f32 uv[4],
@@ -1577,7 +1639,7 @@ static void ek_render_bind_batch(ek_render_t *r, ek_gpu_cmd_t *cmd, const ek_ren
     for (u32 s = 0; s < EK_GPU_TEXTURE_SLOTS; s++) {
       const ek_render_texture_attr_t *a = &r->attrs[ek_handle_index(textures[s])];
       th[s] = (ek_gpu_texture_h){ textures[s] };
-      sh[s] = r->samplers[a->filter][a->wrap];
+      sh[s] = a->mips ? r->mip_samplers[a->filter][a->wrap] : r->samplers[a->filter][a->wrap];
     }
     ek_gpu_bind_textures(cmd, th, sh);
     EK_MEM_COPY(bound->textures, textures, sizeof(textures));

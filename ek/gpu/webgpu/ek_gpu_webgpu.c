@@ -44,6 +44,11 @@ EK_WEBGPU_IMPORT(ek_js_gpu_set_global) void ek_js_gpu_set_global(u32 global, u32
 EK_WEBGPU_IMPORT(ek_js_gpu_submit)
 void ek_js_gpu_submit(const u32 *words, u32 count, const u8 *transient, u32 transient_used);
 
+// Texture reads. poll: 0 not yet, 1 ready, 2 failed; take copies the rows out (as they are in the texture) and frees.
+EK_WEBGPU_IMPORT(ek_js_gpu_read_poll) u32 ek_js_gpu_read_poll(u32 slot, u32 *width, u32 *height);
+EK_WEBGPU_IMPORT(ek_js_gpu_read_take) u32 ek_js_gpu_read_take(u32 slot, u8 *rows);
+EK_WEBGPU_IMPORT(ek_js_gpu_read_free) void ek_js_gpu_read_free(u32 slot);
+
 #define EK_WG_MAX_SHADERS 256u
 #define EK_WG_MAX_PIPELINES 256u
 #define EK_WG_MAX_TEXTURES EK_GPU_MAX_TEXTURES
@@ -88,6 +93,7 @@ enum {
   EK_WG_OP_SET_INDEX = 10,     // buffer slot + 1 (0: transient memory), offset, ek_gpu_index_t
   EK_WG_OP_DRAW_INDEXED = 11,  // index_count, instance_count, first_index, base_vertex (s32 bits)
   EK_WG_OP_VIEWPORT = 12,      // x, y (s32 bits), width, height
+  EK_WG_OP_READ = 13,          // read slot, texture slot (the canvas's: the canvas)
 };
 
 typedef struct {
@@ -129,7 +135,13 @@ struct ek_gpu {
   u32 dead_texture_count;
   ek_gpu_buffer_h dead_buffers[64];
   u32 dead_buffer_count;
-  bool warned_screenshot;
+  struct {
+    ek_gpu_texture_h texture;
+    u32 state; // 0 free, 1 asked, 2 with JS, 3 failed
+    u32 generation;
+    u32 width, height;
+    bool window;
+  } reads[EK_GPU_READS];
 };
 
 static const c8 *ek_wg_format_name(ek_gpu_format_t format) {
@@ -499,6 +511,23 @@ void ek_gpu_frame_end(ek_gpu_t *gpu, ek_gpu_cmd_t *cmd) {
   EK_ASSERT(gpu->in_frame && cmd == &gpu->cmd);
   EK_ASSERT(!cmd->in_pass);
   u64 used = EK_MIN(sp_atomic_u64_load(&cmd->transient_used, SP_ATOMIC_RELAXED), EK_GPU_TRANSIENT_BYTES);
+  for (u32 i = 0; i < EK_GPU_READS; i++) {
+    if (gpu->reads[i].state != 1u) continue;
+    ek_gpu_texture_h t = gpu->reads[i].window ? gpu->canvas : gpu->reads[i].texture;
+    const ek_wg_texture_t *tex = &gpu->textures[ek_handle_index(t.v)];
+    // The canvas only has an image to copy in a frame that drew.
+    if (gpu->reads[i].window && (!tex->width || !cmd->count)) continue;
+    if (!ek_pool_alive(&gpu->texture_pool, t.v)) {
+      gpu->reads[i].state = 3;
+      continue;
+    }
+    gpu->reads[i].width = tex->width;
+    gpu->reads[i].height = tex->height;
+    gpu->reads[i].state = 2;
+    ek_wg_emit(cmd, EK_WG_OP_READ);
+    ek_wg_emit(cmd, i);
+    ek_wg_emit(cmd, ek_handle_index(t.v));
+  }
   ek_js_gpu_submit(cmd->words, cmd->count, cmd->transient, (u32)used);
   gpu->in_frame = false;
   for (u32 i = 0; i < gpu->dead_texture_count; i++) ek_wg_texture_release(gpu, gpu->dead_textures[i]);
@@ -512,13 +541,13 @@ void ek_gpu_set_present(ek_gpu_t *gpu, ek_gpu_present_t present) {
   (void)present; // the browser presents at the display's rate
 }
 
-// shortcut: no readback yet. The canvas would need COPY_SRC and an async
-// mapAsync, and the file would go to ek_serve.
-void ek_gpu_screenshot_request(ek_gpu_t *gpu) {
-  if (gpu->warned_screenshot) return;
-  gpu->warned_screenshot = true;
-  EK_LOG(EK_LOG_WARN, "gpu", "screenshots are not supported on the web yet");
+// Reading back takes frames here (ek_gpu_texture_read): nothing can wait for it.
+bool ek_gpu_screenshot_waits(ek_gpu_t *gpu) {
+  (void)gpu;
+  return false;
 }
+
+void ek_gpu_screenshot_request(ek_gpu_t *gpu) { (void)gpu; }
 
 bool ek_gpu_screenshot_read(ek_gpu_t *gpu, ek_arena_t *arena, ek_gpu_image_t *out) {
   (void)gpu;
@@ -542,6 +571,58 @@ bool ek_gpu_readback_acquire(ek_gpu_t *gpu, ek_gpu_readback_t *out, bool wait) {
 
 void ek_gpu_readback_release(ek_gpu_t *gpu) { (void)gpu; }
 void ek_gpu_readback_discard(ek_gpu_t *gpu) { (void)gpu; }
+
+u32 ek_gpu_texture_read(ek_gpu_t *gpu, ek_gpu_texture_h texture) {
+  if (texture.v) {
+    if (!ek_pool_alive(&gpu->texture_pool, texture.v) || texture.v == gpu->canvas.v) return 0;
+    const ek_wg_texture_t *t = &gpu->textures[ek_handle_index(texture.v)];
+    if (t->samples > 1 || (t->format != EK_GPU_FORMAT_RGBA8_SRGB && t->format != EK_GPU_FORMAT_RGBA8_UNORM)) return 0;
+  }
+  for (u32 i = 0; i < EK_GPU_READS; i++) {
+    if (gpu->reads[i].state) continue;
+    gpu->reads[i].state = 1;
+    gpu->reads[i].texture = texture;
+    gpu->reads[i].window = !texture.v;
+    gpu->reads[i].generation = gpu->reads[i].generation % 0xFFFFu + 1u;
+    return i + 1u + gpu->reads[i].generation * 256u;
+  }
+  return 0;
+}
+
+static u32 ek_wg_read_slot(ek_gpu_t *gpu, u32 ticket) {
+  u32 i = (ticket & 255u) - 1u;
+  return i < EK_GPU_READS && gpu->reads[i].generation == ticket >> 8 && gpu->reads[i].state ? i : EK_GPU_READS;
+}
+
+ek_gpu_read_t ek_gpu_read_poll(ek_gpu_t *gpu, u32 ticket, u32 *width, u32 *height) {
+  u32 i = ek_wg_read_slot(gpu, ticket);
+  if (i == EK_GPU_READS || gpu->reads[i].state == 3u) return EK_GPU_READ_FAILED;
+  if (gpu->reads[i].state != 2u) return EK_GPU_READ_PENDING;
+  u32 state = ek_js_gpu_read_poll(i, width, height);
+  return state == 1u ? EK_GPU_READ_READY : state ? EK_GPU_READ_FAILED : EK_GPU_READ_PENDING;
+}
+
+bool ek_gpu_read_take(ek_gpu_t *gpu, u32 ticket, u8 *rgba) {
+  u32 w, h, i = ek_wg_read_slot(gpu, ticket);
+  if (ek_gpu_read_poll(gpu, ticket, &w, &h) != EK_GPU_READ_READY || !ek_js_gpu_read_take(i, rgba)) return false;
+  if (gpu->reads[i].window) {
+    bool bgra = gpu->format == EK_GPU_FORMAT_BGRA8_SRGB || gpu->format == EK_GPU_FORMAT_BGRA8_UNORM;
+    for (u64 k = 0; k < (u64)w * h * 4u; k += 4u) {
+      u8 b = rgba[k];
+      if (bgra) rgba[k] = rgba[k + 2u], rgba[k + 2u] = b;
+      rgba[k + 3u] = 255u; // what the page shows (a transparent canvas shows the page through: not read back)
+    }
+  }
+  gpu->reads[i].state = 0;
+  return true;
+}
+
+void ek_gpu_read_free(ek_gpu_t *gpu, u32 ticket) {
+  u32 i = ek_wg_read_slot(gpu, ticket);
+  if (i == EK_GPU_READS) return;
+  if (gpu->reads[i].state == 2u) ek_js_gpu_read_free(i);
+  gpu->reads[i].state = 0;
+}
 
 ek_gpu_texture_h ek_gpu_swapchain_texture(ek_gpu_t *gpu) {
   return gpu->canvas;

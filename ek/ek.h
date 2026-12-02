@@ -585,7 +585,7 @@ typedef enum { EK_WRAP_CLAMP = 0, EK_WRAP_REPEAT, EK_WRAP_MIRROR } ek_wrap_t;
 
 // How a texture is made (the _pro calls); zeroed: the plain calls' texture.
 typedef struct {
-  bool mipmaps;       // a mip chain (made at load, in linear light): smooth when small and far in 3D, a third more memory
+  bool mipmaps;       // a mip chain (made at load, in linear light): smooth when drawn small, in 2D and 3D; a third more memory
   bool linear;        // data, not colour: normal and metal-rough maps (kept as they are: not sRGB, not premultiplied)
   ek_filter_t filter;
   ek_wrap_t wrap;     // EK_WRAP_REPEAT for textures that tile across a surface
@@ -601,6 +601,10 @@ ek_texture_t ek_texture_load_pro(ek_t *e, const char *path, const ek_texture_con
 ek_texture_t ek_texture_create(ek_t *e, u32 width, u32 height, const void *rgba); // rgba may be NULL: transparent
 ek_texture_t ek_texture_create_pro(ek_t *e, u32 width, u32 height, const void *rgba, const ek_texture_config_t *config);
 bool         ek_texture_update(ek_t *e, ek_texture_t texture, const void *rgba);  // the whole texture; waits for the GPU
+// Part of image (the whole texture's picture) into it: the rect that changed. Between ek_draw_begin and ek_draw_end it
+// goes with the frame, without waiting (false, and nothing changed, when the frame's memory doesn't take it: up to
+// 32 MB); outside, it waits for the GPU. A texture with mipmaps is written whole, and outside only.
+bool         ek_texture_update_rect(ek_t *e, ek_texture_t texture, ek_image_t image, ek_image_rect_t rect);
 void         ek_texture_set_filter(ek_t *e, ek_texture_t texture, ek_filter_t filter);
 void         ek_texture_set_wrap(ek_t *e, ek_texture_t texture, ek_wrap_t wrap);
 u32          ek_texture_width(ek_t *e, ek_texture_t texture);
@@ -609,6 +613,17 @@ void         ek_texture_unload(ek_t *e, ek_texture_t texture);
 // A texture views can draw into (raylib's RenderTexture): pass it as
 // ek_view_t.target, then draw it like any texture.
 ek_texture_t ek_render_target_create(ek_t *e, u32 width, u32 height);
+
+// A texture's pixels back from the GPU (a render target's as this frame leaves it; {0}: the window's). It takes a few
+// frames: ask, poll, take. Lane 0. Up to 8 at once ({0} when none is free, or the texture has another format); taking
+// or freeing one gives its slot back.
+typedef struct { u32 v; } ek_readback_t;
+ek_readback_t       ek_texture_read(ek_t *e, ek_texture_t texture);
+ek_request_status_t ek_readback_status(ek_t *e, ek_readback_t r);
+bool                ek_readback_take(ek_t *e, ek_readback_t r, ek_arena_t *arena, ek_image_t *out); // once DONE
+void                ek_readback_free(ek_t *e, ek_readback_t r);
+// A file for the player to keep: a browser downloads it. False on the desktop (ek_fs_write where the player says).
+bool                ek_offer_file(ek_t *e, const char *name, const void *data, u64 size);
 
 // Drawing. Calls record, they don't draw: the engine renders the frame after
 // ek_game_frame returns. Between begin and end, any lane may draw (from
@@ -754,6 +769,17 @@ void ek_draw_texture(ek_t *e, ek_texture_t texture, ek_vec2_t position, ek_color
 void ek_draw_texture_rect(ek_t *e, ek_texture_t texture, ek_rect_t src, ek_rect_t dst, ek_color_t tint);
 void ek_draw_texture_pro(ek_t *e, ek_texture_t texture, ek_rect_t src, ek_rect_t dst, ek_vec2_t origin, f32 rotation,
                          ek_color_t tint);
+// A nine-patch: a picture whose corners keep their size while its edges and middle fill dst (panels, speech bubbles).
+// margin: texture pixels from every side.
+void ek_draw_nine_patch(ek_t *e, ek_texture_t texture, f32 margin, ek_rect_t dst, ek_color_t tint);
+typedef struct {
+  ek_rect_t src;                 // zero: the whole texture
+  f32 left, top, right, bottom;  // texture pixels
+  f32 scale;                     // of the borders; 0: 1. They shrink when dst is too small for them
+  bool tile;                     // edges and middle repeat instead of stretching
+  bool hollow;                   // no middle
+} ek_nine_patch_t;
+void ek_draw_nine_patch_pro(ek_t *e, ek_texture_t texture, const ek_nine_patch_t *patch, ek_rect_t dst, ek_color_t tint);
 
 // Video playback (MPEG-1 video + MP2 audio .mpg via pl_mpeg, all platforms
 // including the web). Decoded frames upload into an RGBA8 texture without GPU

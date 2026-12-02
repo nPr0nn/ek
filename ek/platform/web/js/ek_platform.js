@@ -281,6 +281,16 @@ export function createPlatform(canvas, options = {}) {
       opened.opener = null;
       return 1;
     },
+    /** @param {number} ptr @param {number} len @param {number} data @param {number} size */
+    ek_js_offer_file(ptr, len, data, size) {
+      // A copy: the program's memory may be shared, and grows.
+      const copy = bytes().slice(data, data + size);
+      const link = document.createElement('a');
+      link.href = URL.createObjectURL(new Blob([copy]));
+      link.download = str(ptr, len);
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+    },
     /** @param {number} ptr @param {number} len */
     ek_js_drop_size(ptr, len) {
       const file = dropped.get(str(ptr, len));

@@ -1172,6 +1172,11 @@ void ek_platform_text_input_stop(ek_platform_t *p) {
   ImmAssociateContextEx(w->hwnd, NULL, 0); // no input method context: keys go straight through
 }
 
+bool ek_platform_offer_file(ek_platform_t *p, sp_str_t name, sp_mem_slice_t data) {
+  (void)p, (void)name, (void)data;
+  return false;
+}
+
 bool ek_platform_open_url(ek_platform_t *p, sp_str_t url) {
   if (!ek_platform_url_allowed(url)) {
     EK_LOG(EK_LOG_WARN, "platform", "open_url: refused (only http, https and mailto, percent-encoded): {}",
