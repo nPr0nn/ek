@@ -722,7 +722,7 @@ static const c8 *ek_x11_describe(ek_platform_t *p) {
   ek_x11_t *x = p->x11;
   int opcode = 0, event = 0, error = 0;
   if (!x->XQueryExtension(x->display, "XWAYLAND", &opcode, &event, &error)) return "X server";
-  return "XWayland: a Wayland session's X server; EK_WINDOWING=wayland opens a native Wayland window";
+  return "XWayland: a Wayland session's X server";
 }
 
 // ---------------------------------------------------------------------------
@@ -1069,11 +1069,7 @@ static void ek_x11_xdnd(ek_platform_t *p, ek_x11_t *x, const XClientMessageEvent
   }
 }
 
-static u32 ek_x11_hex(c8 c) {
-  return c >= '0' && c <= '9' ? (u32)(c - '0') : c >= 'a' && c <= 'f' ? (u32)(c - 'a' + 10) : c >= 'A' && c <= 'F' ? (u32)(c - 'A' + 10) : 16u;
-}
-
-// The dropped text/uri-list: a file:// URI a line, percent-encoded.
+// The dropped text/uri-list (ek_linux_push_uri_list reads it).
 static void ek_x11_xdnd_data(ek_platform_t *p, ek_x11_t *x, const XSelectionEvent *sel) {
   Atom type = None;
   int format = 0;
@@ -1100,35 +1096,7 @@ static void ek_x11_xdnd_data(ek_platform_t *p, ek_x11_t *x, const XSelectionEven
   if (sel->property != None &&
       x->XGetWindowProperty(x->display, x->window, x->atom.ek_drop, 0, 1 << 20, True, AnyPropertyType, &type, &format,
                             &count, &after, &data) == Success && data) {
-    ek_temp_t temp = ek_temp_begin(p->arena);
-    c8 *path = ek_arena_push(p->arena, count + 1, 1);
-    sp_str_t list = { .data = (c8 *)data, .len = (u32)count };
-    u32 line_start = 0;
-    for (u32 i = 0; i <= list.len; i++) {
-      if (i < list.len && list.data[i] != '\n' && list.data[i] != '\r') continue;
-      sp_str_t line = { .data = list.data + line_start, .len = i - line_start };
-      line_start = i + 1;
-      if (!line.len || line.data[0] == '#' || !sp_str_starts_with(line, sp_str_lit("file://"))) continue;
-      // file://host/path: skip to the path (localhost or empty host).
-      u32 at = 7;
-      while (at < line.len && line.data[at] != '/') at++;
-      u32 n = 0;
-      for (; at < line.len; at++) {
-        c8 c = line.data[at];
-        if (c == '%' && at + 2 < line.len && ek_x11_hex(line.data[at + 1]) < 16 && ek_x11_hex(line.data[at + 2]) < 16) {
-          c = (c8)(ek_x11_hex(line.data[at + 1]) << 4 | ek_x11_hex(line.data[at + 2]));
-          at += 2;
-        }
-        path[n++] = c;
-      }
-      u32 index = ek_event_push_string(&p->events, (sp_str_t){ .data = path, .len = n });
-      if (index != UINT32_MAX) {
-        ek_event_push(&p->events, (ek_event_t){ .type = EK_EVENT_FILE_DROPPED,
-                                                .drop = { .x = x->drag_x, .y = x->drag_y, .path = index } });
-        ok = true;
-      }
-    }
-    ek_temp_end(temp);
+    ok = ek_linux_push_uri_list(p, (sp_str_t){ .data = (c8 *)data, .len = (u32)count }, x->drag_x, x->drag_y) > 0;
     x->XFree(data);
   }
   if (x->drag_source) {
@@ -1595,6 +1563,7 @@ static void ek_x11_poll(ek_platform_t *p) {
 
 const ek_linux_wsi_t ek_linux_x11 = {
   .name = "x11",
+  .kind = EK_NATIVE_WINDOW_X11,
   .caps = EK_WINDOW_CAP_POSITION | EK_WINDOW_CAP_UNDECORATED | EK_WINDOW_CAP_TRANSPARENT | EK_WINDOW_CAP_ALWAYS_ON_TOP |
           EK_WINDOW_CAP_HIDDEN | EK_WINDOW_CAP_OPACITY | EK_WINDOW_CAP_ICON,
   .open = ek_x11_open,

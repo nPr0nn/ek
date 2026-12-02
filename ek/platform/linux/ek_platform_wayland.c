@@ -4,7 +4,10 @@
 // Their binary interfaces have only grown since 2012 (libwayland), 2014 (xkbcommon) and 2021 (libdecor 0.1).
 //
 // Decorations: the compositor's (xdg-decoration: KDE, Hyprland, Sway, ...) when it offers them, else libdecor
-// (GNOME, Weston), else none. Scale: fractional-scale-v1 through a viewport, else the compositor's integer scale.
+// (GNOME, Weston; EK_LIBDECOR=0 skips it), else our own title bar. Scale: fractional-scale-v1 through a viewport,
+// else the compositor's integer scale. Clipboard and drops: wl_data_device; input methods: text-input-v3; icons:
+// xdg-toplevel-icon-v1 where offered; cursors: cursor-shape-v1, else the user's theme through libwayland-cursor;
+// touch: the first finger is the mouse.
 
 #include <limits.h>
 #include <locale.h>
@@ -113,9 +116,27 @@ struct libdecor_frame_interface {
   X(void, libdecor_state_free, (struct libdecor_state *state))                                                      \
   X(bool, libdecor_configuration_get_content_size, (struct libdecor_configuration *configuration,                  \
                                                     struct libdecor_frame *frame, int *width, int *height))         \
-  X(bool, libdecor_configuration_get_window_state, (struct libdecor_configuration *configuration, int *state))
+  X(bool, libdecor_configuration_get_window_state, (struct libdecor_configuration *configuration, int *state))      \
+  X(struct xdg_toplevel *, libdecor_frame_get_xdg_toplevel, (struct libdecor_frame *frame))
+
+// libwayland-cursor: cursor themes, for compositors without cursor-shape-v1.
+struct wl_cursor_theme;
+struct wl_cursor_image { u32 width, height, hotspot_x, hotspot_y, delay; };
+struct wl_cursor { unsigned int image_count; struct wl_cursor_image **images; c8 *name; };
+#define EK_WL_CURSOR_FUNCTIONS(X)                                                                                   \
+  X(struct wl_cursor_theme *, wl_cursor_theme_load, (const c8 *name, int size, struct wl_shm *shm))                 \
+  X(void, wl_cursor_theme_destroy, (struct wl_cursor_theme *theme))                                                 \
+  X(struct wl_cursor *, wl_cursor_theme_get_cursor, (struct wl_cursor_theme *theme, const c8 *name))                \
+  X(struct wl_buffer *, wl_cursor_image_get_buffer, (struct wl_cursor_image *image))
 
 #define EK_WL_MAX_SIDE 32767u
+#define EK_WL_TITLE 30u        // our own title bar's height, logical
+#define EK_WL_BORDER 4u        // our own resize borders' width, logical
+#define EK_WL_CORNER 14u       // how near a corner a border resizes both ways, logical
+#define EK_WL_FRAME_BUFFERS 8u // our title bar's buffers in flight
+#define EK_WL_DOUBLE_CLICK_MS 400u
+#define EK_WL_OFFERS 8u                     // data offers (clipboard, drags) whose types we track
+#define EK_WL_READ_TIMEOUT_NS 1000000000ull // the longest a clipboard or drop read waits for the other program
 #define EK_WL_OUTPUTS EK_MONITOR_MAX
 
 // The window's states, from xdg_toplevel or libdecor.
@@ -130,6 +151,7 @@ typedef enum {
   EK_WL_DECOR_NONE,       // undecorated, or nothing could draw them
   EK_WL_DECOR_COMPOSITOR, // xdg-decoration, server side
   EK_WL_DECOR_LIBDECOR,
+  EK_WL_DECOR_OWN,        // ours: a title bar and borders of subsurfaces
 } ek_wl_decor_t;
 
 typedef struct {
@@ -143,17 +165,45 @@ typedef struct {
   bool entered; // the window is on it
 } ek_wl_output_t;
 
+// What a data offer (the clipboard's, or a drag's) can give.
+enum {
+  EK_WL_OFFER_UTF8 = 1u << 0, // text/plain;charset=utf-8
+  EK_WL_OFFER_TEXT = 1u << 1, // text/plain
+  EK_WL_OFFER_X11_UTF8 = 1u << 2, // UTF8_STRING, from X11 programs through XWayland
+  EK_WL_OFFER_URIS = 1u << 3, // text/uri-list: files
+};
+
+typedef struct {
+  struct wl_data_offer *offer;
+  u32 types; // EK_WL_OFFER_*
+} ek_wl_offer_t;
+
+// Our own title bar's parts: subsurfaces around the window.
+enum { EK_WL_PART_NONE, EK_WL_PART_TITLE, EK_WL_PART_LEFT, EK_WL_PART_RIGHT, EK_WL_PART_BOTTOM, EK_WL_PART_COUNT };
+enum { EK_WL_BUTTON_NONE, EK_WL_BUTTON_MINIMIZE, EK_WL_BUTTON_MAXIMIZE, EK_WL_BUTTON_CLOSE };
+
+typedef struct {
+  const ek_wl_calls_t *c;
+  struct wl_buffer *buffer; // NULL: free
+  u32 *pixels;
+  u64 size;
+} ek_wl_shm_t;
+
+typedef struct { u32 left, top, right, bottom; } ek_wl_extents_t;
+
 typedef struct ek_wayland ek_wayland_t;
 struct ek_wayland {
   void *lib;
   void *lib_xkb;
   void *lib_decor; // optional
+  void *lib_cursor; // optional: libwayland-cursor
   ek_wl_calls_t c;
 #define EK_WL_MEMBER(ret, name, params) ret (*name) params;
   EK_WL_FUNCTIONS(EK_WL_MEMBER)
   EK_XKB_FUNCTIONS(EK_WL_MEMBER)
   EK_XKB_COMPOSE_FUNCTIONS(EK_WL_MEMBER)
   EK_LIBDECOR_FUNCTIONS(EK_WL_MEMBER)
+  EK_WL_CURSOR_FUNCTIONS(EK_WL_MEMBER)
 #undef EK_WL_MEMBER
   bool have_compose;
 
@@ -168,6 +218,12 @@ struct ek_wayland {
   struct wp_cursor_shape_manager_v1 *cursor_shape_manager;
   struct zwp_relative_pointer_manager_v1 *relative_manager;
   struct zwp_pointer_constraints_v1 *constraints;
+  struct wl_shm *shm;
+  struct wl_data_device_manager *data_manager;
+  u32 data_manager_version;
+  struct zwp_text_input_manager_v3 *text_input_manager;
+  struct xdg_toplevel_icon_manager_v1 *icon_manager;
+  struct wl_subcompositor *subcompositor;
   struct wl_seat *seat;
   u32 seat_version;
   ek_wl_output_t outputs[EK_WL_OUTPUTS];
@@ -222,7 +278,55 @@ struct ek_wayland {
   f32 wheel_x, wheel_y;     // this pointer frame's, in notches
   bool wheel_120_x, wheel_120_y; // high-resolution wheel steps came this frame: the plain values repeat them
   bool lost; // the connection broke: reported once
+
+  // Cursors from the theme, where the compositor has no cursor shapes.
+  struct wl_cursor_theme *cursor_theme;
+  s32 cursor_theme_scale; // the integer scale the theme was loaded for
+  struct wl_surface *cursor_surface;
+  bool cursor_theme_failed;
+
+  // Touch: the first finger down drives the mouse until it lifts.
+  struct wl_touch *touch;
+  s32 touch_id;
+  bool touching;
+
+  // The clipboard and drops: wl_data_device.
+  u32 input_serial; // the latest key, button or touch: taking the clipboard needs one
+  struct wl_data_device *data_device;
+  ek_wl_offer_t offers[EK_WL_OFFERS];
+  struct wl_data_offer *selection;  // the clipboard's content, someone else's
+  struct wl_data_source *source;    // the clipboard's content when it is ours
+  struct wl_data_offer *drag;       // a drag over the window
+  bool drag_files;                  // it carries files: we accepted it
+  f32 drag_x, drag_y;               // where it is, window pixels
+
+  // Input methods: text-input-v3 (fcitx, IBus and the compositor's on-screen keyboards speak it).
+  struct zwp_text_input_v3 *text_input;
+  bool text_input_on;      // enabled on our surface
+  bool text_input_entered; // the compositor gave it our surface
+  c8 commit_text[1024];    // the input method's text, pending until done
+  u32 commit_len;
+  s32 ime_x, ime_y, ime_w, ime_h; // the text field, logical
+
+  // Our own title bar (EK_WL_DECOR_OWN).
+  struct wl_surface *part_surface[EK_WL_PART_COUNT];
+  struct wl_subsurface *part_sub[EK_WL_PART_COUNT];
+  ek_wl_shm_t frame_buffers[EK_WL_FRAME_BUFFERS];
+  bool frame_dirty;       // draw it again at the next poll
+  u32 frame_part;         // the part under the pointer
+  f32 frame_x, frame_y;   // the pointer on it, logical
+  u32 frame_hover;        // EK_WL_BUTTON_* under the pointer
+  u32 frame_pressed;      // the button pressed, acted on at release over it
+  ek_cursor_t frame_cursor;
+  u32 title_click_ms;     // the last press on the title, for double clicks
+  c8 title[128];          // the title in ASCII (the pixel font's)
 };
+
+static ek_wl_extents_t ek_wl_frame_extents(ek_wayland_t *w, u32 states);
+static void ek_wl_frame_enter(ek_platform_t *p, ek_wayland_t *w, u32 part, f32 x, f32 y);
+static void ek_wl_frame_motion(ek_platform_t *p, ek_wayland_t *w, f32 x, f32 y);
+static void ek_wl_frame_button(ek_platform_t *p, ek_wayland_t *w, u32 serial, u32 time, u32 button, u32 state);
+static u32 ek_wl_frame_part_of(ek_wayland_t *w, struct wl_surface *surface);
 
 static ek_wayland_t *ek_wl(ek_platform_t *p) {
   return p->wayland;
@@ -283,6 +387,13 @@ static void ek_wl_update_size(ek_platform_t *p, ek_wayland_t *w) {
     p->window.scale = scale;
     ek_event_push(&p->events, (ek_event_t){ .type = EK_EVENT_WINDOW_SCALE_CHANGED, .scale.scale = scale });
   }
+  if (w->decor_kind == EK_WL_DECOR_OWN && w->xdg_surface) { // the window is the content and our title bar
+    ek_wl_extents_t ex = ek_wl_frame_extents(w, w->states);
+    xdg_surface_set_window_geometry(&w->c, w->xdg_surface, -(s32)ex.left, -(s32)ex.top,
+                                    (s32)(w->logical_width + ex.left + ex.right),
+                                    (s32)(w->logical_height + ex.top + ex.bottom));
+    w->frame_dirty = true;
+  }
   u32 width = EK_MAX(ek_wl_pixels(w->logical_width, scale), 1u);
   u32 height = EK_MAX(ek_wl_pixels(w->logical_height, scale), 1u);
   if (width != p->window.width || height != p->window.height) {
@@ -300,6 +411,10 @@ static u32 ek_wl_limit(u32 side, u32 min, u32 max) {
 
 // A configure from the compositor: the size it suggests (0: ours) and the window's states.
 static void ek_wl_configure(ek_platform_t *p, ek_wayland_t *w, s32 width, s32 height, u32 states) {
+  // The compositor's sizes are the whole window's; ours are the content's, inside our own title bar.
+  ek_wl_extents_t ex = ek_wl_frame_extents(w, states);
+  if (width > 0) width = EK_MAX(width - (s32)(ex.left + ex.right), 1);
+  if (height > 0) height = EK_MAX(height - (s32)(ex.top + ex.bottom), 1);
   bool sized_by_compositor = (states & (EK_WL_MAXIMIZED | EK_WL_FULLSCREEN)) != 0;
   if (sized_by_compositor && width > 0 && height > 0) {
     w->logical_width = (u32)width;
@@ -329,6 +444,7 @@ static void ek_wl_configure(ek_platform_t *p, ek_wayland_t *w, s32 width, s32 he
     ek_event_push(&p->events, (ek_event_t){ .type = EK_EVENT_WINDOW_STATE_CHANGED });
   }
   w->configured = true;
+  w->frame_dirty = true;
   ek_wl_update_size(p, w);
 }
 
@@ -342,8 +458,10 @@ static void ek_wl_apply_limits(ek_wayland_t *w) {
     w->libdecor_frame_set_min_content_size(w->frame, min_w, min_h);
     w->libdecor_frame_set_max_content_size(w->frame, max_w, max_h);
   } else if (w->toplevel) {
-    xdg_toplevel_set_min_size(&w->c, w->toplevel, min_w, min_h);
-    xdg_toplevel_set_max_size(&w->c, w->toplevel, max_w, max_h);
+    ek_wl_extents_t ex = ek_wl_frame_extents(w, w->states); // limits are the whole window's
+    s32 ew = (s32)(ex.left + ex.right), eh = (s32)(ex.top + ex.bottom);
+    xdg_toplevel_set_min_size(&w->c, w->toplevel, min_w ? min_w + ew : 0, min_h ? min_h + eh : 0);
+    xdg_toplevel_set_max_size(&w->c, w->toplevel, max_w ? max_w + ew : 0, max_h ? max_h + eh : 0);
   }
 }
 
@@ -629,6 +747,8 @@ static void ek_wl_keyboard_enter(void *data, struct wl_keyboard *keyboard, u32 s
   ek_platform_t *p = data;
   ek_wayland_t *w = ek_wl(p);
   if (surface != w->surface) return;
+  w->input_serial = serial;
+  w->frame_dirty = true;
   if (!p->window.focused) {
     p->window.focused = true;
     ek_event_push(&p->events, (ek_event_t){ .type = EK_EVENT_FOCUS_GAINED });
@@ -640,6 +760,7 @@ static void ek_wl_keyboard_leave(void *data, struct wl_keyboard *keyboard, u32 s
   ek_platform_t *p = data;
   ek_wayland_t *w = ek_wl(p);
   ek_wl_release_keys(p, w); // releases while unfocused never reach us
+  w->frame_dirty = true;
   if (w->compose) w->xkb_compose_state_reset(w->compose);
   if (p->window.focused) {
     p->window.focused = false;
@@ -689,9 +810,10 @@ static void ek_wl_key_down(ek_platform_t *p, ek_wayland_t *w, u32 code, bool rep
 }
 
 static void ek_wl_key(void *data, struct wl_keyboard *keyboard, u32 serial, u32 time, u32 code, u32 state) {
-  (void)keyboard, (void)serial, (void)time;
+  (void)keyboard, (void)time;
   ek_platform_t *p = data;
   ek_wayland_t *w = ek_wl(p);
+  w->input_serial = serial;
   if (code >= EK_ARRAY_COUNT(w->key_held)) return;
   if (state == WL_KEYBOARD_KEY_STATE_PRESSED) {
     w->key_held[code] = true;
@@ -766,13 +888,88 @@ static const u32 ek_wl_cursor_shapes[EK_CURSOR_COUNT] = {
   [EK_CURSOR_WAIT] = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_WAIT,
 };
 
+static bool ek_wl_load(void *lib, const c8 *name, void **out);
+
+// Theme names: CSS first, then the legacy X names themes still ship.
+static const c8 *const ek_wl_cursor_names[EK_CURSOR_COUNT][3] = {
+  [EK_CURSOR_ARROW] = { "default", "left_ptr" },
+  [EK_CURSOR_TEXT] = { "text", "xterm" },
+  [EK_CURSOR_CROSSHAIR] = { "crosshair", "cross" },
+  [EK_CURSOR_HAND] = { "pointer", "hand2" },
+  [EK_CURSOR_RESIZE_EW] = { "ew-resize", "sb_h_double_arrow" },
+  [EK_CURSOR_RESIZE_NS] = { "ns-resize", "sb_v_double_arrow" },
+  [EK_CURSOR_RESIZE_NWSE] = { "nwse-resize", "bd_double_arrow", "size_fdiag" },
+  [EK_CURSOR_RESIZE_NESW] = { "nesw-resize", "fd_double_arrow", "size_bdiag" },
+  [EK_CURSOR_RESIZE_ALL] = { "all-scroll", "move", "fleur" },
+  [EK_CURSOR_NOT_ALLOWED] = { "not-allowed", "crossed_circle" },
+  [EK_CURSOR_WAIT] = { "wait", "watch" },
+};
+
+// A cursor from the user's theme (XCURSOR_THEME, XCURSOR_SIZE), drawn on a surface of ours at the window's scale.
+// False when there is no theme: the compositor then shows whatever it likes.
+static bool ek_wl_theme_cursor(ek_platform_t *p, ek_wayland_t *w, ek_cursor_t cursor) {
+  if (w->cursor_theme_failed || !w->shm) return false;
+  s32 scale = (s32)(p->window.scale + 0.99f);
+  if (scale < 1) scale = 1;
+  if (!w->lib_cursor) {
+    w->lib_cursor = ek_platform_library_open("libwayland-cursor.so.0");
+    bool ok = w->lib_cursor != NULL;
+#define EK_WL_LOAD(ret, name, params) ok = ok && ek_wl_load(w->lib_cursor, #name, (void **)&w->name);
+    EK_WL_CURSOR_FUNCTIONS(EK_WL_LOAD)
+#undef EK_WL_LOAD
+    if (!ok) {
+      EK_LOG(EK_LOG_WARN, "wayland", "no cursor shapes from the compositor and no libwayland-cursor: cursors are the compositor's");
+      w->cursor_theme_failed = true;
+      return false;
+    }
+  }
+  if (w->cursor_theme && w->cursor_theme_scale != scale) {
+    w->wl_cursor_theme_destroy(w->cursor_theme);
+    w->cursor_theme = NULL;
+  }
+  if (!w->cursor_theme) {
+    sp_str_t size_text = ek_platform_env(p, "XCURSOR_SIZE");
+    s32 size = 0;
+    for (u32 i = 0; i < size_text.len && size_text.data[i] >= '0' && size_text.data[i] <= '9' && size < 1000; i++) {
+      size = size * 10 + (size_text.data[i] - '0');
+    }
+    if (size <= 0) size = 24;
+    w->cursor_theme = w->wl_cursor_theme_load(getenv("XCURSOR_THEME"), size * scale, w->shm);
+    w->cursor_theme_scale = scale;
+    if (!w->cursor_theme) {
+      EK_LOG(EK_LOG_WARN, "wayland", "could not load a cursor theme: cursors are the compositor's");
+      w->cursor_theme_failed = true;
+      return false;
+    }
+  }
+  struct wl_cursor *wc = NULL;
+  for (u32 i = 0; i < 3 && !wc && ek_wl_cursor_names[cursor][i]; i++) {
+    wc = w->wl_cursor_theme_get_cursor(w->cursor_theme, ek_wl_cursor_names[cursor][i]);
+  }
+  if (!wc) wc = w->wl_cursor_theme_get_cursor(w->cursor_theme, "left_ptr");
+  if (!wc || !wc->image_count) return false;
+  struct wl_cursor_image *image = wc->images[0]; // animated cursors (wait) show their first frame
+  struct wl_buffer *buffer = w->wl_cursor_image_get_buffer(image);
+  if (!buffer) return false;
+  if (!w->cursor_surface) w->cursor_surface = wl_compositor_create_surface(&w->c, w->compositor);
+  if (w->compositor_version >= 3) wl_surface_set_buffer_scale(&w->c, w->cursor_surface, scale);
+  wl_surface_attach(&w->c, w->cursor_surface, buffer, 0, 0);
+  wl_surface_damage(&w->c, w->cursor_surface, 0, 0, INT_MAX, INT_MAX);
+  wl_surface_commit(&w->c, w->cursor_surface);
+  wl_pointer_set_cursor(&w->c, w->pointer, w->pointer_serial, w->cursor_surface, (s32)image->hotspot_x / scale,
+                        (s32)image->hotspot_y / scale);
+  return true;
+}
+
 // The cursor shows only while the pointer is over the window, and is set again at every enter.
-static void ek_wl_apply_cursor(ek_wayland_t *w) {
+static void ek_wl_apply_cursor(ek_platform_t *p, ek_wayland_t *w) {
   if (!w->pointer || !w->pointer_inside) return;
   if (w->cursor_hidden || w->relative) {
     wl_pointer_set_cursor(&w->c, w->pointer, w->pointer_serial, NULL, 0, 0);
   } else if (w->cursor_shape) {
     wp_cursor_shape_device_v1_set_shape(&w->c, w->cursor_shape, w->pointer_serial, ek_wl_cursor_shapes[w->cursor]);
+  } else {
+    ek_wl_theme_cursor(p, w, w->cursor);
   }
 }
 
@@ -781,12 +978,19 @@ static void ek_wl_pointer_enter(void *data, struct wl_pointer *pointer, u32 seri
   (void)pointer;
   ek_platform_t *p = data;
   ek_wayland_t *w = ek_wl(p);
+  u32 part = ek_wl_frame_part_of(w, surface);
+  if (part) {
+    w->pointer_serial = serial;
+    ek_wl_frame_enter(p, w, part, (f32)wl_fixed_to_double(sx), (f32)wl_fixed_to_double(sy));
+    return;
+  }
   if (surface != w->surface) return; // libdecor's frame
   w->pointer_serial = serial;
+  w->input_serial = serial;
   w->pointer_inside = true;
   w->mouse_x = (f32)wl_fixed_to_double(sx) * p->window.scale;
   w->mouse_y = (f32)wl_fixed_to_double(sy) * p->window.scale;
-  ek_wl_apply_cursor(w);
+  ek_wl_apply_cursor(p, w);
   p->window.mouse_inside = true;
   ek_event_push(&p->events, (ek_event_t){ .type = EK_EVENT_MOUSE_ENTERED, .mouse = { .x = w->mouse_x, .y = w->mouse_y } });
 }
@@ -795,6 +999,13 @@ static void ek_wl_pointer_leave(void *data, struct wl_pointer *pointer, u32 seri
   (void)pointer, (void)serial;
   ek_platform_t *p = data;
   ek_wayland_t *w = ek_wl(p);
+  if (w->frame_part && ek_wl_frame_part_of(w, surface) == w->frame_part) {
+    w->frame_part = EK_WL_PART_NONE;
+    if (w->frame_hover) w->frame_dirty = true;
+    w->frame_hover = EK_WL_BUTTON_NONE;
+    w->frame_pressed = EK_WL_BUTTON_NONE;
+    return;
+  }
   if (surface != w->surface || !w->pointer_inside) return;
   w->pointer_inside = false;
   p->window.mouse_inside = false;
@@ -805,6 +1016,10 @@ static void ek_wl_pointer_motion(void *data, struct wl_pointer *pointer, u32 tim
   (void)pointer, (void)time;
   ek_platform_t *p = data;
   ek_wayland_t *w = ek_wl(p);
+  if (w->frame_part) {
+    ek_wl_frame_motion(p, w, (f32)wl_fixed_to_double(sx), (f32)wl_fixed_to_double(sy));
+    return;
+  }
   if (!w->pointer_inside) return;
   f32 mx = (f32)wl_fixed_to_double(sx) * p->window.scale;
   f32 my = (f32)wl_fixed_to_double(sy) * p->window.scale;
@@ -815,10 +1030,15 @@ static void ek_wl_pointer_motion(void *data, struct wl_pointer *pointer, u32 tim
 }
 
 static void ek_wl_pointer_button(void *data, struct wl_pointer *pointer, u32 serial, u32 time, u32 button, u32 state) {
-  (void)pointer, (void)serial, (void)time;
+  (void)pointer;
   ek_platform_t *p = data;
   ek_wayland_t *w = ek_wl(p);
+  if (w->frame_part) {
+    ek_wl_frame_button(p, w, serial, time, button, state);
+    return;
+  }
   if (!w->pointer_inside) return;
+  w->input_serial = serial;
   ek_mouse_button_t b;
   switch (button) {
     case BTN_LEFT:   b = EK_MOUSE_LEFT; break;
@@ -943,7 +1163,724 @@ static void ek_wl_update_relative(ek_platform_t *p, ek_wayland_t *w) {
     w->locked = NULL;
     w->relative_pointer = NULL;
   }
-  ek_wl_apply_cursor(w);
+  ek_wl_apply_cursor(p, w);
+}
+
+// ---------------------------------------------------------------------------
+// Touch: until the engine has touches of its own, the first finger is the mouse's left button (the other fingers
+// are left out), so UIs and games that read the mouse work on touch screens.
+
+static void ek_wl_touch_down(void *data, struct wl_touch *touch, u32 serial, u32 time, struct wl_surface *surface,
+                             s32 id, wl_fixed_t x, wl_fixed_t y) {
+  (void)touch, (void)time;
+  ek_platform_t *p = data;
+  ek_wayland_t *w = ek_wl(p);
+  if (surface != w->surface || w->touching) return;
+  w->touching = true;
+  w->touch_id = id;
+  w->input_serial = serial;
+  f32 mx = (f32)wl_fixed_to_double(x) * p->window.scale, my = (f32)wl_fixed_to_double(y) * p->window.scale;
+  f32 dx = mx - w->mouse_x, dy = my - w->mouse_y;
+  w->mouse_x = mx;
+  w->mouse_y = my;
+  ek_event_push(&p->events, (ek_event_t){ .type = EK_EVENT_MOUSE_MOVED, .mouse = { .x = mx, .y = my, .dx = dx, .dy = dy } });
+  ek_event_push(&p->events, (ek_event_t){ .type = EK_EVENT_MOUSE_DOWN,
+                                          .mouse = { .x = mx, .y = my, .button = EK_MOUSE_LEFT, .mods = ek_wl_mods(w) } });
+}
+
+static void ek_wl_touch_up(void *data, struct wl_touch *touch, u32 serial, u32 time, s32 id) {
+  (void)touch, (void)serial, (void)time;
+  ek_platform_t *p = data;
+  ek_wayland_t *w = ek_wl(p);
+  if (!w->touching || id != w->touch_id) return;
+  w->touching = false;
+  ek_event_push(&p->events, (ek_event_t){ .type = EK_EVENT_MOUSE_UP,
+                                          .mouse = { .x = w->mouse_x, .y = w->mouse_y, .button = EK_MOUSE_LEFT, .mods = ek_wl_mods(w) } });
+}
+
+static void ek_wl_touch_motion(void *data, struct wl_touch *touch, u32 time, s32 id, wl_fixed_t x, wl_fixed_t y) {
+  (void)touch, (void)time;
+  ek_platform_t *p = data;
+  ek_wayland_t *w = ek_wl(p);
+  if (!w->touching || id != w->touch_id) return;
+  f32 mx = (f32)wl_fixed_to_double(x) * p->window.scale, my = (f32)wl_fixed_to_double(y) * p->window.scale;
+  f32 dx = mx - w->mouse_x, dy = my - w->mouse_y;
+  w->mouse_x = mx;
+  w->mouse_y = my;
+  ek_event_push(&p->events, (ek_event_t){ .type = EK_EVENT_MOUSE_MOVED, .mouse = { .x = mx, .y = my, .dx = dx, .dy = dy } });
+}
+
+static void ek_wl_touch_cancel(void *data, struct wl_touch *touch) {
+  ek_wl_touch_up(data, touch, 0, 0, ek_wl(data)->touch_id); // the compositor took the touch (a gesture)
+}
+
+static void ek_wl_touch_frame(void *data, struct wl_touch *touch) {
+  (void)data, (void)touch;
+}
+static void ek_wl_touch_shape(void *data, struct wl_touch *touch, s32 id, wl_fixed_t major, wl_fixed_t minor) {
+  (void)data, (void)touch, (void)id, (void)major, (void)minor;
+}
+static void ek_wl_touch_orientation(void *data, struct wl_touch *touch, s32 id, wl_fixed_t orientation) {
+  (void)data, (void)touch, (void)id, (void)orientation;
+}
+
+static const struct wl_touch_listener ek_wl_touch_listener = {
+  .down = ek_wl_touch_down,
+  .up = ek_wl_touch_up,
+  .motion = ek_wl_touch_motion,
+  .frame = ek_wl_touch_frame,
+  .cancel = ek_wl_touch_cancel,
+  .shape = ek_wl_touch_shape,
+  .orientation = ek_wl_touch_orientation,
+};
+
+// ---------------------------------------------------------------------------
+// Data offers: the clipboard and drags. Every offer announces its types before the event that uses it.
+
+static ek_wl_offer_t *ek_wl_find_offer(ek_wayland_t *w, struct wl_data_offer *offer) {
+  for (u32 i = 0; i < EK_WL_OFFERS; i++) {
+    if (offer && w->offers[i].offer == offer) return &w->offers[i];
+  }
+  return NULL;
+}
+
+static void ek_wl_drop_offer(ek_wayland_t *w, struct wl_data_offer *offer) {
+  if (!offer) return;
+  ek_wl_offer_t *o = ek_wl_find_offer(w, offer);
+  if (o) *o = (ek_wl_offer_t){0};
+  wl_data_offer_destroy(&w->c, offer);
+}
+
+static u32 ek_wl_offer_types(ek_wayland_t *w, struct wl_data_offer *offer) {
+  ek_wl_offer_t *o = ek_wl_find_offer(w, offer);
+  return o ? o->types : 0;
+}
+
+static void ek_wl_offer_type(void *data, struct wl_data_offer *offer, const c8 *mime) {
+  ek_wl_offer_t *o = ek_wl_find_offer(ek_wl(data), offer);
+  if (!o || !mime) return;
+  if (sp_cstr_equal(mime, "text/plain;charset=utf-8")) o->types |= EK_WL_OFFER_UTF8;
+  else if (sp_cstr_equal(mime, "text/plain")) o->types |= EK_WL_OFFER_TEXT;
+  else if (sp_cstr_equal(mime, "UTF8_STRING")) o->types |= EK_WL_OFFER_X11_UTF8;
+  else if (sp_cstr_equal(mime, "text/uri-list")) o->types |= EK_WL_OFFER_URIS;
+}
+static void ek_wl_offer_source_actions(void *data, struct wl_data_offer *offer, u32 actions) {
+  (void)data, (void)offer, (void)actions;
+}
+static void ek_wl_offer_action(void *data, struct wl_data_offer *offer, u32 action) {
+  (void)data, (void)offer, (void)action;
+}
+static const struct wl_data_offer_listener ek_wl_offer_listener = {
+  .offer = ek_wl_offer_type,
+  .source_actions = ek_wl_offer_source_actions,
+  .action = ek_wl_offer_action,
+};
+
+static void ek_wl_data_offer(void *data, struct wl_data_device *device, struct wl_data_offer *offer) {
+  (void)device;
+  ek_platform_t *p = data;
+  ek_wayland_t *w = ek_wl(p);
+  ek_wl_offer_t *slot = ek_wl_find_offer(w, NULL);
+  for (u32 i = 0; i < EK_WL_OFFERS && !slot; i++) {
+    if (!w->offers[i].offer) slot = &w->offers[i];
+  }
+  if (!slot) { // all taken (offers we never heard the end of): reuse one that is neither the clipboard nor a drag
+    for (u32 i = 0; i < EK_WL_OFFERS && !slot; i++) {
+      if (w->offers[i].offer != w->selection && w->offers[i].offer != w->drag) slot = &w->offers[i];
+    }
+    if (slot) wl_data_offer_destroy(&w->c, slot->offer);
+  }
+  if (!slot) {
+    wl_data_offer_destroy(&w->c, offer);
+    return;
+  }
+  *slot = (ek_wl_offer_t){ .offer = offer };
+  wl_data_offer_add_listener(&w->c, offer, &ek_wl_offer_listener, p);
+}
+
+// The other program writes the data into a pipe we read here, up to EK_WL_READ_TIMEOUT_NS: the clipboard (when it is
+// asked for) and dropped files (at the drop).
+static sp_str_t ek_wl_receive(ek_wayland_t *w, struct wl_data_offer *offer, const c8 *mime, ek_arena_t *arena) {
+  int fds[2];
+  if (pipe(fds) != 0) return (sp_str_t){0};
+  fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+  fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+  wl_data_offer_receive(&w->c, offer, mime, fds[1]);
+  close(fds[1]);
+  w->wl_display_flush(w->display);
+  u64 cap = 4096, len = 0;
+  c8 *buf = ek_arena_push_no_zero(arena, cap, 1);
+  u64 deadline = ek_platform_time_ns() + EK_WL_READ_TIMEOUT_NS;
+  bool done = false;
+  while (!done) {
+    u64 now = ek_platform_time_ns();
+    if (now >= deadline) {
+      EK_LOG(EK_LOG_WARN, "wayland", "the program giving {} took too long", sp_fmt_cstr(mime));
+      break;
+    }
+    struct pollfd pfd = { .fd = fds[0], .events = POLLIN };
+    if (poll(&pfd, 1, (int)((deadline - now) / 1000000u + 1u)) <= 0) continue;
+    if (len == cap) {
+      if (cap >= EK_LINUX_CLIPBOARD_MAX) {
+        EK_LOG(EK_LOG_WARN, "wayland", "{} larger than {} bytes: cut", sp_fmt_cstr(mime), sp_fmt_uint(EK_LINUX_CLIPBOARD_MAX));
+        break;
+      }
+      c8 *bigger = ek_arena_push_no_zero(arena, cap * 2, 1);
+      EK_MEM_COPY(bigger, buf, len);
+      buf = bigger;
+      cap *= 2;
+    }
+    ssize_t n = read(fds[0], buf + len, cap - len);
+    if (n > 0) len += (u64)n;
+    else if (n == 0 || (errno != EINTR && errno != EAGAIN)) done = true;
+  }
+  close(fds[0]);
+  return (sp_str_t){ .data = buf, .len = (u32)len };
+}
+
+static void ek_wl_drag_enter(void *data, struct wl_data_device *device, u32 serial, struct wl_surface *surface,
+                             wl_fixed_t x, wl_fixed_t y, struct wl_data_offer *offer) {
+  (void)device;
+  ek_platform_t *p = data;
+  ek_wayland_t *w = ek_wl(p);
+  if (w->drag && w->drag != offer) ek_wl_drop_offer(w, w->drag);
+  w->drag = offer;
+  w->drag_files = offer && surface == w->surface && (ek_wl_offer_types(w, offer) & EK_WL_OFFER_URIS);
+  w->drag_x = (f32)wl_fixed_to_double(x) * p->window.scale;
+  w->drag_y = (f32)wl_fixed_to_double(y) * p->window.scale;
+  if (!offer) return;
+  wl_data_offer_accept(&w->c, offer, serial, w->drag_files ? "text/uri-list" : NULL);
+  if (w->data_manager_version >= 3) {
+    u32 copy = WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY;
+    wl_data_offer_set_actions(&w->c, offer, w->drag_files ? copy : 0, w->drag_files ? copy : 0);
+  }
+}
+
+static void ek_wl_drag_leave(void *data, struct wl_data_device *device) {
+  (void)device;
+  ek_wayland_t *w = ek_wl(data);
+  if (w->drag) ek_wl_drop_offer(w, w->drag);
+  w->drag = NULL;
+  w->drag_files = false;
+}
+
+static void ek_wl_drag_motion(void *data, struct wl_data_device *device, u32 time, wl_fixed_t x, wl_fixed_t y) {
+  (void)device, (void)time;
+  ek_platform_t *p = data;
+  ek_wayland_t *w = ek_wl(p);
+  w->drag_x = (f32)wl_fixed_to_double(x) * p->window.scale;
+  w->drag_y = (f32)wl_fixed_to_double(y) * p->window.scale;
+}
+
+static void ek_wl_drag_drop(void *data, struct wl_data_device *device) {
+  (void)device;
+  ek_platform_t *p = data;
+  ek_wayland_t *w = ek_wl(p);
+  if (!w->drag) return;
+  if (w->drag_files) {
+    ek_temp_t temp = ek_temp_begin(p->arena);
+    sp_str_t list = ek_wl_receive(w, w->drag, "text/uri-list", p->arena);
+    u32 n = ek_linux_push_uri_list(p, list, w->drag_x, w->drag_y);
+    ek_temp_end(temp);
+    if (!n) EK_LOG(EK_LOG_WARN, "wayland", "drop: no files came with it");
+    if (w->data_manager_version >= 3) wl_data_offer_finish(&w->c, w->drag);
+  }
+  ek_wl_drop_offer(w, w->drag);
+  w->drag = NULL;
+  w->drag_files = false;
+}
+
+static void ek_wl_selection(void *data, struct wl_data_device *device, struct wl_data_offer *offer) {
+  (void)device;
+  ek_wayland_t *w = ek_wl(data);
+  if (w->selection && w->selection != offer) ek_wl_drop_offer(w, w->selection);
+  w->selection = offer;
+  EK_LOG(EK_LOG_DEBUG, "wayland", "clipboard: {} (types {})", sp_fmt_cstr(offer ? "another program's" : "empty"),
+         sp_fmt_uint(ek_wl_offer_types(w, offer)));
+}
+
+static const struct wl_data_device_listener ek_wl_data_device_listener = {
+  .data_offer = ek_wl_data_offer,
+  .enter = ek_wl_drag_enter,
+  .leave = ek_wl_drag_leave,
+  .motion = ek_wl_drag_motion,
+  .drop = ek_wl_drag_drop,
+  .selection = ek_wl_selection,
+};
+
+// Our clipboard text, to a program that pastes it. The pipe's reader may be gone: SIGPIPE is held off around the
+// write (and a pending one taken back), so a program closing early never kills ours.
+static void ek_wl_source_send(void *data, struct wl_data_source *source, const c8 *mime, s32 fd) {
+  (void)source, (void)mime;
+  ek_platform_t *p = data;
+  sigset_t pipe_set, old_set;
+  sigemptyset(&pipe_set);
+  sigaddset(&pipe_set, SIGPIPE);
+  pthread_sigmask(SIG_BLOCK, &pipe_set, &old_set);
+  int flags = fcntl(fd, F_GETFL);
+  if (flags >= 0) fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+  u64 at = 0;
+  while (at < p->clipboard_text.len) {
+    ssize_t n = write(fd, p->clipboard_text.data + at, p->clipboard_text.len - at);
+    if (n > 0) at += (u64)n;
+    else if (n < 0 && errno == EINTR) continue;
+    else break;
+  }
+  close(fd);
+  struct timespec zero = {0};
+  while (sigtimedwait(&pipe_set, NULL, &zero) > 0) {}
+  pthread_sigmask(SIG_SETMASK, &old_set, NULL);
+}
+
+static void ek_wl_source_cancelled(void *data, struct wl_data_source *source) {
+  ek_platform_t *p = data;
+  ek_wayland_t *w = ek_wl(p);
+  wl_data_source_destroy(&w->c, source);
+  if (w->source != source) return;
+  w->source = NULL; // another program took the clipboard
+  ek_arena_clear(p->clipboard);
+  p->clipboard_text = (sp_str_t){0};
+}
+
+static void ek_wl_source_target(void *data, struct wl_data_source *source, const c8 *mime) {
+  (void)data, (void)source, (void)mime;
+}
+static void ek_wl_source_dnd_dropped(void *data, struct wl_data_source *source) {
+  (void)data, (void)source;
+}
+static void ek_wl_source_dnd_finished(void *data, struct wl_data_source *source) {
+  (void)data, (void)source;
+}
+static void ek_wl_source_action(void *data, struct wl_data_source *source, u32 action) {
+  (void)data, (void)source, (void)action;
+}
+static const struct wl_data_source_listener ek_wl_source_listener = {
+  .target = ek_wl_source_target,
+  .send = ek_wl_source_send,
+  .cancelled = ek_wl_source_cancelled,
+  .dnd_drop_performed = ek_wl_source_dnd_dropped,
+  .dnd_finished = ek_wl_source_dnd_finished,
+  .action = ek_wl_source_action,
+};
+
+// ---------------------------------------------------------------------------
+// Input methods: text-input-v3. The input method's text comes in commit_string and counts at done; keys it does not
+// take still come as keys (and type through xkbcommon). Preedit text (what a CJK input method is composing) is not
+// shown in the field yet: the input method's own window shows it.
+
+static void ek_wl_text_input_update(ek_platform_t *p, ek_wayland_t *w) {
+  if (!w->text_input || !w->text_input_entered) return;
+  bool want = !w->text_off;
+  if (want) {
+    zwp_text_input_v3_enable(&w->c, w->text_input);
+    zwp_text_input_v3_set_content_type(&w->c, w->text_input, ZWP_TEXT_INPUT_V3_CONTENT_HINT_NONE,
+                                       ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_NORMAL);
+    zwp_text_input_v3_set_cursor_rectangle(&w->c, w->text_input, w->ime_x, w->ime_y, w->ime_w, w->ime_h);
+  } else if (w->text_input_on) {
+    zwp_text_input_v3_disable(&w->c, w->text_input);
+  }
+  if (want || w->text_input_on) zwp_text_input_v3_commit(&w->c, w->text_input);
+  w->text_input_on = want;
+  (void)p;
+}
+
+static void ek_wl_ti_enter(void *data, struct zwp_text_input_v3 *ti, struct wl_surface *surface) {
+  (void)ti;
+  ek_platform_t *p = data;
+  ek_wayland_t *w = ek_wl(p);
+  if (surface != w->surface) return;
+  w->text_input_entered = true;
+  w->text_input_on = false;
+  ek_wl_text_input_update(p, w);
+}
+
+static void ek_wl_ti_leave(void *data, struct zwp_text_input_v3 *ti, struct wl_surface *surface) {
+  (void)surface;
+  ek_wayland_t *w = ek_wl(data);
+  if (w->text_input_on) {
+    zwp_text_input_v3_disable(&w->c, ti);
+    zwp_text_input_v3_commit(&w->c, ti);
+  }
+  w->text_input_entered = false;
+  w->text_input_on = false;
+  w->commit_len = 0;
+}
+
+static void ek_wl_ti_preedit(void *data, struct zwp_text_input_v3 *ti, const c8 *text, s32 begin, s32 end) {
+  (void)data, (void)ti, (void)text, (void)begin, (void)end;
+}
+
+static void ek_wl_ti_commit(void *data, struct zwp_text_input_v3 *ti, const c8 *text) {
+  (void)ti;
+  ek_wayland_t *w = ek_wl(data);
+  w->commit_len = 0;
+  if (!text) return;
+  while (text[w->commit_len] && w->commit_len + 1 < sizeof(w->commit_text)) {
+    w->commit_text[w->commit_len] = text[w->commit_len];
+    w->commit_len++;
+  }
+}
+
+static void ek_wl_ti_delete(void *data, struct zwp_text_input_v3 *ti, u32 before, u32 after) {
+  (void)data, (void)ti, (void)before, (void)after; // we send no surrounding text, so there is none to delete
+}
+
+static void ek_wl_ti_done(void *data, struct zwp_text_input_v3 *ti, u32 serial) {
+  (void)ti, (void)serial;
+  ek_platform_t *p = data;
+  ek_wayland_t *w = ek_wl(p);
+  if (!w->text_off && w->commit_len) {
+    sp_str_t text = { .data = w->commit_text, .len = w->commit_len };
+    sp_str_for_utf8(text, it) ek_wl_push_codepoint(p, it.codepoint);
+  }
+  w->commit_len = 0;
+}
+
+static void ek_wl_ti_action(void *data, struct zwp_text_input_v3 *ti, u32 action, u32 serial) {
+  (void)data, (void)ti, (void)action, (void)serial;
+}
+static void ek_wl_ti_language(void *data, struct zwp_text_input_v3 *ti, const c8 *language) {
+  (void)data, (void)ti, (void)language;
+}
+static void ek_wl_ti_preedit_hint(void *data, struct zwp_text_input_v3 *ti, u32 start, u32 end, u32 hint) {
+  (void)data, (void)ti, (void)start, (void)end, (void)hint;
+}
+
+static const struct zwp_text_input_v3_listener ek_wl_text_input_listener = {
+  .enter = ek_wl_ti_enter,
+  .leave = ek_wl_ti_leave,
+  .preedit_string = ek_wl_ti_preedit,
+  .commit_string = ek_wl_ti_commit,
+  .delete_surrounding_text = ek_wl_ti_delete,
+  .done = ek_wl_ti_done,
+  .action = ek_wl_ti_action,
+  .language = ek_wl_ti_language,
+  .preedit_hint = ek_wl_ti_preedit_hint,
+};
+
+// ---------------------------------------------------------------------------
+// Shared memory buffers: icons (and our own title bar). ARGB8888, premultiplied, rows top first.
+
+static struct wl_buffer *ek_wl_shm_buffer(ek_wayland_t *w, u32 width, u32 height, u32 **pixels, u64 *size) {
+  if (!w->shm || !width || !height) return NULL;
+  u64 bytes = (u64)width * height * 4u;
+  int fd = (int)syscall(SYS_memfd_create, "ek", 1u /* MFD_CLOEXEC */);
+  if (fd < 0) return NULL;
+  void *map = MAP_FAILED;
+  if (ftruncate(fd, (off_t)bytes) == 0) map = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  if (map == MAP_FAILED) {
+    close(fd);
+    return NULL;
+  }
+  struct wl_shm_pool *pool = wl_shm_create_pool(&w->c, w->shm, fd, (s32)bytes);
+  struct wl_buffer *buffer = wl_shm_pool_create_buffer(&w->c, pool, 0, (s32)width, (s32)height, (s32)(width * 4u),
+                                                       WL_SHM_FORMAT_ARGB8888);
+  wl_shm_pool_destroy(&w->c, pool);
+  close(fd);
+  *pixels = map;
+  *size = bytes;
+  return buffer;
+}
+
+static void ek_wl_icon_size(void *data, struct xdg_toplevel_icon_manager_v1 *manager, s32 size) {
+  (void)data, (void)manager, (void)size;
+}
+static void ek_wl_icon_done(void *data, struct xdg_toplevel_icon_manager_v1 *manager) {
+  (void)data, (void)manager;
+}
+static const struct xdg_toplevel_icon_manager_v1_listener ek_wl_icon_manager_listener = {
+  .icon_size = ek_wl_icon_size,
+  .done = ek_wl_icon_done,
+};
+
+static struct xdg_toplevel *ek_wl_toplevel(ek_wayland_t *w) {
+  return w->frame ? w->libdecor_frame_get_xdg_toplevel(w->frame) : w->toplevel;
+}
+
+// ---------------------------------------------------------------------------
+// Our own title bar, where neither the compositor nor libdecor draws one: subsurfaces around the window (a title bar
+// with the title in our pixel font, minimize, maximize and close; borders that resize), drawn into shared memory.
+// The window's geometry takes them in, so the compositor's sizes are the whole window's.
+
+static const u32 ek_wl_frame_colors[2][4] = {
+  // background, text, hovered button, the edge next to the content
+  { 0xFF3C3C3Cu, 0xFF9E9E9Eu, 0xFF505050u, 0xFF262626u }, // unfocused
+  { 0xFF2D2D2Du, 0xFFEAEAEAu, 0xFF4A4A4Au, 0xFF1A1A1Au }, // focused
+};
+#define EK_WL_CLOSE_HOVER 0xFFC42B1Cu
+
+static ek_wl_extents_t ek_wl_frame_extents(ek_wayland_t *w, u32 states) {
+  if (w->decor_kind != EK_WL_DECOR_OWN || (states & EK_WL_FULLSCREEN)) return (ek_wl_extents_t){0};
+  u32 border = (states & EK_WL_MAXIMIZED) || !w->resizable ? 0 : EK_WL_BORDER;
+  return (ek_wl_extents_t){ .left = border, .top = EK_WL_TITLE, .right = border, .bottom = border };
+}
+
+static u32 ek_wl_frame_part_of(ek_wayland_t *w, struct wl_surface *surface) {
+  for (u32 i = 1; i < EK_WL_PART_COUNT; i++) {
+    if (surface && w->part_surface[i] == surface) return i;
+  }
+  return EK_WL_PART_NONE;
+}
+
+// The part's place (relative to the content's top left) and size, logical; zero size: not shown.
+static void ek_wl_part_rect(ek_wayland_t *w, u32 part, s32 *x, s32 *y, u32 *width, u32 *height) {
+  ek_wl_extents_t ex = ek_wl_frame_extents(w, w->states);
+  u32 cw = w->logical_width, ch = w->logical_height;
+  switch (part) {
+    case EK_WL_PART_TITLE: *x = -(s32)ex.left; *y = -(s32)ex.top; *width = ex.top ? cw + ex.left + ex.right : 0; *height = ex.top; break;
+    case EK_WL_PART_LEFT: *x = -(s32)ex.left; *y = 0; *width = ex.left; *height = ex.left ? ch + ex.bottom : 0; break;
+    case EK_WL_PART_RIGHT: *x = (s32)cw; *y = 0; *width = ex.right; *height = ex.right ? ch + ex.bottom : 0; break;
+    default: *x = 0; *y = (s32)ch; *width = ex.bottom ? cw : 0; *height = ex.bottom; break;
+  }
+}
+
+static void ek_wl_buffer_release(void *data, struct wl_buffer *buffer) {
+  ek_wl_shm_t *b = data;
+  munmap(b->pixels, b->size);
+  wl_buffer_destroy(b->c, buffer);
+  *b = (ek_wl_shm_t){0};
+}
+static const struct wl_buffer_listener ek_wl_buffer_listener = { .release = ek_wl_buffer_release };
+
+static void ek_wl_fill(ek_wl_shm_t *b, u32 bw, u32 bh, s32 x, s32 y, s32 width, s32 height, u32 color) {
+  s32 x0 = EK_MAX(x, 0), y0 = EK_MAX(y, 0), x1 = EK_MIN(x + width, (s32)bw), y1 = EK_MIN(y + height, (s32)bh);
+  for (s32 yy = y0; yy < y1; yy++) {
+    for (s32 xx = x0; xx < x1; xx++) b->pixels[(u64)yy * bw + (u64)xx] = color;
+  }
+}
+
+// Button icons, 10 logical pixels across, lines one logical pixel thick.
+static void ek_wl_draw_button(ek_wl_shm_t *b, u32 bw, u32 bh, u32 button, bool maximized, s32 cx, s32 cy, s32 s, u32 color) {
+  s32 n = 10 * s, x0 = cx - n / 2, y0 = cy - n / 2;
+  if (button == EK_WL_BUTTON_MINIMIZE) {
+    ek_wl_fill(b, bw, bh, x0, cy + 3 * s, n, s, color);
+  } else if (button == EK_WL_BUTTON_MAXIMIZE && !maximized) {
+    ek_wl_fill(b, bw, bh, x0, y0, n, s, color);
+    ek_wl_fill(b, bw, bh, x0, y0 + n - s, n, s, color);
+    ek_wl_fill(b, bw, bh, x0, y0, s, n, color);
+    ek_wl_fill(b, bw, bh, x0 + n - s, y0, s, n, color);
+  } else if (button == EK_WL_BUTTON_MAXIMIZE) { // restore: two squares
+    s32 m = 8 * s;
+    ek_wl_fill(b, bw, bh, x0 + 2 * s, y0, m, s, color);
+    ek_wl_fill(b, bw, bh, x0 + n - s, y0, s, m, color);
+    ek_wl_fill(b, bw, bh, x0, y0 + 2 * s, m, s, color);
+    ek_wl_fill(b, bw, bh, x0, y0 + n - s, m, s, color);
+    ek_wl_fill(b, bw, bh, x0, y0 + 2 * s, s, m, color);
+    ek_wl_fill(b, bw, bh, x0 + m - s, y0 + 2 * s, s, m, color);
+  } else if (button == EK_WL_BUTTON_CLOSE) {
+    for (s32 i = 0; i < n; i++) {
+      ek_wl_fill(b, bw, bh, x0 + i, y0 + i, s, s, color);
+      ek_wl_fill(b, bw, bh, x0 + n - s - i, y0 + i, s, s, color);
+    }
+  }
+}
+
+// The buttons, right to left from the content's right edge: close, maximize (resizable windows), minimize.
+static u32 ek_wl_frame_buttons(ek_wayland_t *w, u32 out[3]) {
+  u32 n = 0;
+  out[n++] = EK_WL_BUTTON_CLOSE;
+  if (w->resizable) out[n++] = EK_WL_BUTTON_MAXIMIZE;
+  out[n++] = EK_WL_BUTTON_MINIMIZE;
+  return n;
+}
+
+static void ek_wl_draw_title(ek_platform_t *p, ek_wayland_t *w, ek_wl_shm_t *b, u32 bw, u32 bh, s32 s) {
+  const u32 *colors = ek_wl_frame_colors[p->window.focused ? 1 : 0];
+  ek_wl_extents_t ex = ek_wl_frame_extents(w, w->states);
+  ek_wl_fill(b, bw, bh, 0, 0, (s32)bw, (s32)bh, colors[0]);
+  ek_wl_fill(b, bw, bh, (s32)ex.left * s, (s32)bh - s, (s32)w->logical_width * s, s, colors[3]);
+  u32 buttons[3];
+  u32 count = ek_wl_frame_buttons(w, buttons);
+  s32 right = (s32)(ex.left + w->logical_width) * s, size = (s32)EK_WL_TITLE * s;
+  for (u32 i = 0; i < count; i++) {
+    s32 x = right - (s32)(i + 1) * size;
+    if (w->frame_hover == buttons[i]) {
+      ek_wl_fill(b, bw, bh, x, 0, size, size, buttons[i] == EK_WL_BUTTON_CLOSE ? EK_WL_CLOSE_HOVER : colors[2]);
+    }
+    ek_wl_draw_button(b, bw, bh, buttons[i], p->window.maximized, x + size / 2, size / 2, s, colors[1]);
+  }
+  // The title, in the pixel font at twice its size, centred in the room the buttons leave (cut with "..." when long).
+  s32 g = 2 * s, cell = (s32)EK_PIXEL_FONT_CELL_W * g;
+  s32 room = right - (s32)count * size - (s32)ex.left * s - 16 * s;
+  u32 len = 0;
+  while (w->title[len]) len++;
+  u32 fit = room > 0 ? (u32)(room / cell) : 0;
+  bool cut = len > fit;
+  u32 shown = cut ? (fit > 3 ? fit - 3 : 0) : len;
+  s32 text_w = (s32)(shown + (cut ? 3u : 0u)) * cell;
+  s32 x = (s32)ex.left * s + 8 * s + EK_MAX((room - text_w) / 2, 0);
+  s32 y = (size - (s32)EK_PIXEL_FONT_ASCENT * g) / 2;
+  for (u32 i = 0; i < shown + (cut ? 3u : 0u); i++, x += cell) {
+    u32 c = i < shown ? (u8)w->title[i] : '.';
+    if (c < EK_PIXEL_FONT_FIRST || c >= EK_PIXEL_FONT_FIRST + EK_PIXEL_FONT_COUNT) c = '?';
+    const u8 *rows = ek_pixel_font_rows[c - EK_PIXEL_FONT_FIRST];
+    for (s32 row = 0; row < 8; row++) {
+      for (s32 col = 0; col < 5; col++) {
+        if (rows[row] & (0x10u >> col)) ek_wl_fill(b, bw, bh, x + col * g, y + row * g, g, g, colors[1]);
+      }
+    }
+  }
+}
+
+static void ek_wl_frame_draw(ek_platform_t *p, ek_wayland_t *w) {
+  w->frame_dirty = false;
+  s32 s = (s32)(p->window.scale + 0.99f);
+  if (s < 1) s = 1;
+  for (u32 part = 1; part < EK_WL_PART_COUNT; part++) {
+    struct wl_surface *surface = w->part_surface[part];
+    if (!surface) continue;
+    s32 x, y;
+    u32 width, height;
+    ek_wl_part_rect(w, part, &x, &y, &width, &height);
+    wl_subsurface_set_position(&w->c, w->part_sub[part], x, y);
+    if (!width || !height) {
+      wl_surface_attach(&w->c, surface, NULL, 0, 0);
+      wl_surface_commit(&w->c, surface);
+      continue;
+    }
+    ek_wl_shm_t *b = NULL;
+    for (u32 i = 0; i < EK_WL_FRAME_BUFFERS && !b; i++) {
+      if (!w->frame_buffers[i].buffer) b = &w->frame_buffers[i];
+    }
+    u32 bw = width * (u32)s, bh = height * (u32)s;
+    if (!b || !(b->buffer = ek_wl_shm_buffer(w, bw, bh, &b->pixels, &b->size))) {
+      w->frame_dirty = true; // all in use: next time
+      return;
+    }
+    b->c = &w->c;
+    wl_buffer_add_listener(&w->c, b->buffer, &ek_wl_buffer_listener, b);
+    if (part == EK_WL_PART_TITLE) {
+      ek_wl_draw_title(p, w, b, bw, bh, s);
+    } else { // borders: clear, with a dark line along the content
+      const u32 *colors = ek_wl_frame_colors[p->window.focused ? 1 : 0];
+      EK_MEM_ZERO(b->pixels, b->size);
+      if (part == EK_WL_PART_LEFT) ek_wl_fill(b, bw, bh, (s32)bw - s, 0, s, (s32)bh - (s32)EK_WL_BORDER * s, colors[3]);
+      if (part == EK_WL_PART_RIGHT) ek_wl_fill(b, bw, bh, 0, 0, s, (s32)bh - (s32)EK_WL_BORDER * s, colors[3]);
+      if (part == EK_WL_PART_BOTTOM) ek_wl_fill(b, bw, bh, 0, 0, (s32)bw, s, colors[3]);
+    }
+    if (w->compositor_version >= 3) wl_surface_set_buffer_scale(&w->c, surface, s);
+    wl_surface_attach(&w->c, surface, b->buffer, 0, 0);
+    wl_surface_damage(&w->c, surface, 0, 0, INT_MAX, INT_MAX);
+    wl_surface_commit(&w->c, surface);
+  }
+}
+
+// What the pointer is over on a part: an edge to resize from (xdg's edge), a button, or the title (move).
+typedef struct { u32 edge; u32 button; ek_cursor_t cursor; } ek_wl_zone_t;
+
+static ek_wl_zone_t ek_wl_frame_zone(ek_platform_t *p, ek_wayland_t *w, u32 part, f32 x, f32 y) {
+  (void)p;
+  ek_wl_extents_t ex = ek_wl_frame_extents(w, w->states);
+  f32 cw = (f32)w->logical_width, ch = (f32)w->logical_height, corner = (f32)EK_WL_CORNER;
+  bool resize = w->resizable && !(w->states & (EK_WL_MAXIMIZED | EK_WL_FULLSCREEN));
+  u32 edge = 0;
+  if (part == EK_WL_PART_TITLE) {
+    if (resize && y < (f32)EK_WL_BORDER) {
+      edge = x < (f32)ex.left + corner ? XDG_TOPLEVEL_RESIZE_EDGE_TOP_LEFT
+           : x > (f32)ex.left + cw - corner ? XDG_TOPLEVEL_RESIZE_EDGE_TOP_RIGHT : XDG_TOPLEVEL_RESIZE_EDGE_TOP;
+    } else {
+      u32 buttons[3];
+      u32 count = ek_wl_frame_buttons(w, buttons);
+      f32 from_right = (f32)ex.left + cw - x;
+      if (from_right > 0.0f && from_right < (f32)(count * EK_WL_TITLE)) {
+        return (ek_wl_zone_t){ .button = buttons[(u32)(from_right / (f32)EK_WL_TITLE)], .cursor = EK_CURSOR_ARROW };
+      }
+      return (ek_wl_zone_t){ .cursor = EK_CURSOR_ARROW };
+    }
+  } else if (part == EK_WL_PART_LEFT) {
+    edge = y > ch + (f32)ex.bottom - corner ? XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM_LEFT : XDG_TOPLEVEL_RESIZE_EDGE_LEFT;
+  } else if (part == EK_WL_PART_RIGHT) {
+    edge = y > ch + (f32)ex.bottom - corner ? XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM_RIGHT : XDG_TOPLEVEL_RESIZE_EDGE_RIGHT;
+  } else {
+    edge = x < corner ? XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM_LEFT
+         : x > cw - corner ? XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM_RIGHT : XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM;
+  }
+  ek_cursor_t cursor = EK_CURSOR_ARROW;
+  switch (edge) {
+    case XDG_TOPLEVEL_RESIZE_EDGE_TOP: case XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM: cursor = EK_CURSOR_RESIZE_NS; break;
+    case XDG_TOPLEVEL_RESIZE_EDGE_LEFT: case XDG_TOPLEVEL_RESIZE_EDGE_RIGHT: cursor = EK_CURSOR_RESIZE_EW; break;
+    case XDG_TOPLEVEL_RESIZE_EDGE_TOP_LEFT: case XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM_RIGHT: cursor = EK_CURSOR_RESIZE_NWSE; break;
+    case XDG_TOPLEVEL_RESIZE_EDGE_TOP_RIGHT: case XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM_LEFT: cursor = EK_CURSOR_RESIZE_NESW; break;
+    default: break;
+  }
+  return (ek_wl_zone_t){ .edge = edge, .cursor = cursor };
+}
+
+static void ek_wl_pointer_shape(ek_platform_t *p, ek_wayland_t *w, ek_cursor_t cursor) {
+  if (w->cursor_shape) wp_cursor_shape_device_v1_set_shape(&w->c, w->cursor_shape, w->pointer_serial, ek_wl_cursor_shapes[cursor]);
+  else ek_wl_theme_cursor(p, w, cursor);
+}
+
+static void ek_wl_frame_enter(ek_platform_t *p, ek_wayland_t *w, u32 part, f32 x, f32 y) {
+  w->frame_part = part;
+  w->frame_cursor = EK_CURSOR_COUNT; // set it, whatever it was
+  ek_wl_frame_motion(p, w, x, y);
+}
+
+static void ek_wl_frame_motion(ek_platform_t *p, ek_wayland_t *w, f32 x, f32 y) {
+  w->frame_x = x;
+  w->frame_y = y;
+  ek_wl_zone_t zone = ek_wl_frame_zone(p, w, w->frame_part, x, y);
+  if (zone.button != w->frame_hover) {
+    w->frame_hover = zone.button;
+    w->frame_dirty = true;
+  }
+  if (zone.cursor != w->frame_cursor) {
+    w->frame_cursor = zone.cursor;
+    ek_wl_pointer_shape(p, w, zone.cursor);
+  }
+}
+
+static void ek_wl_frame_button(ek_platform_t *p, ek_wayland_t *w, u32 serial, u32 time, u32 button, u32 state) {
+  if (!w->toplevel || !w->seat) return;
+  bool pressed = state == WL_POINTER_BUTTON_STATE_PRESSED;
+  ek_wl_zone_t zone = ek_wl_frame_zone(p, w, w->frame_part, w->frame_x, w->frame_y);
+  if (button == BTN_RIGHT && pressed && w->frame_part == EK_WL_PART_TITLE && !zone.button) {
+    xdg_toplevel_show_window_menu(&w->c, w->toplevel, w->seat, serial, (s32)w->frame_x, (s32)w->frame_y);
+    return;
+  }
+  if (button != BTN_LEFT) return;
+  if (!pressed) {
+    u32 act = w->frame_pressed == zone.button ? zone.button : EK_WL_BUTTON_NONE;
+    w->frame_pressed = EK_WL_BUTTON_NONE;
+    if (act == EK_WL_BUTTON_CLOSE) ek_event_push(&p->events, (ek_event_t){ .type = EK_EVENT_QUIT_REQUESTED });
+    else if (act == EK_WL_BUTTON_MINIMIZE) xdg_toplevel_set_minimized(&w->c, w->toplevel);
+    else if (act == EK_WL_BUTTON_MAXIMIZE && p->window.maximized) xdg_toplevel_unset_maximized(&w->c, w->toplevel);
+    else if (act == EK_WL_BUTTON_MAXIMIZE) xdg_toplevel_set_maximized(&w->c, w->toplevel);
+    return;
+  }
+  if (zone.edge) {
+    xdg_toplevel_resize(&w->c, w->toplevel, w->seat, serial, zone.edge);
+  } else if (zone.button) {
+    w->frame_pressed = zone.button;
+  } else if (w->resizable && time - w->title_click_ms < EK_WL_DOUBLE_CLICK_MS) {
+    if (p->window.maximized) xdg_toplevel_unset_maximized(&w->c, w->toplevel);
+    else xdg_toplevel_set_maximized(&w->c, w->toplevel);
+    w->title_click_ms = time - EK_WL_DOUBLE_CLICK_MS; // a third click is not another double click
+  } else {
+    w->title_click_ms = time;
+    xdg_toplevel_move(&w->c, w->toplevel, w->seat, serial);
+  }
+}
+
+static void ek_wl_frame_create(ek_wayland_t *w) {
+  for (u32 part = 1; part < EK_WL_PART_COUNT; part++) {
+    w->part_surface[part] = wl_compositor_create_surface(&w->c, w->compositor);
+    w->part_sub[part] = wl_subcompositor_get_subsurface(&w->c, w->subcompositor, w->part_surface[part], w->surface);
+    wl_subsurface_set_desync(&w->c, w->part_sub[part]); // a hover shows at once, not with the next frame
+  }
+  w->decor_kind = EK_WL_DECOR_OWN;
+  w->frame_dirty = true;
+}
+
+static void ek_wl_set_title_text(ek_wayland_t *w, sp_str_t title) {
+  u32 n = 0;
+  sp_str_for_utf8(title, it) {
+    if (n + 1 >= sizeof(w->title)) break;
+    w->title[n++] = it.codepoint >= 32 && it.codepoint < 127 ? (c8)it.codepoint : '?';
+  }
+  w->title[n] = '\0';
+  w->frame_dirty = true;
 }
 
 // ---------------------------------------------------------------------------
@@ -954,6 +1891,16 @@ static void ek_wl_seat_capabilities(void *data, struct wl_seat *seat, u32 caps) 
   ek_wayland_t *w = ek_wl(p);
   bool keyboard = (caps & WL_SEAT_CAPABILITY_KEYBOARD) != 0;
   bool pointer = (caps & WL_SEAT_CAPABILITY_POINTER) != 0;
+  bool touch = (caps & WL_SEAT_CAPABILITY_TOUCH) != 0;
+  if (touch && !w->touch) {
+    w->touch = wl_seat_get_touch(&w->c, seat);
+    wl_touch_add_listener(&w->c, w->touch, &ek_wl_touch_listener, p);
+  } else if (!touch && w->touch) {
+    if (w->touching) ek_wl_touch_up(p, w->touch, 0, 0, w->touch_id);
+    if (w->seat_version >= WL_TOUCH_RELEASE_SINCE_VERSION) wl_touch_release(&w->c, w->touch);
+    else wl_touch_destroy(&w->c, w->touch);
+    w->touch = NULL;
+  }
   if (keyboard && !w->keyboard) {
     w->keyboard = wl_seat_get_keyboard(&w->c, seat);
     wl_keyboard_add_listener(&w->c, w->keyboard, &ek_wl_keyboard_listener, p);
@@ -1015,6 +1962,18 @@ static void ek_wl_global(void *data, struct wl_registry *registry, u32 name, con
     w->relative_manager = ek_wl_bind(w, name, &zwp_relative_pointer_manager_v1_interface, version, 1);
   } else if (sp_cstr_equal(interface, "zwp_pointer_constraints_v1")) {
     w->constraints = ek_wl_bind(w, name, &zwp_pointer_constraints_v1_interface, version, 1);
+  } else if (sp_cstr_equal(interface, "wl_subcompositor")) {
+    w->subcompositor = ek_wl_bind(w, name, &wl_subcompositor_interface, version, 1);
+  } else if (sp_cstr_equal(interface, "wl_shm")) {
+    w->shm = ek_wl_bind(w, name, &wl_shm_interface, version, 1);
+  } else if (sp_cstr_equal(interface, "wl_data_device_manager")) {
+    w->data_manager_version = EK_MIN(version, 3u);
+    w->data_manager = ek_wl_bind(w, name, &wl_data_device_manager_interface, version, 3);
+  } else if (sp_cstr_equal(interface, "zwp_text_input_manager_v3")) {
+    w->text_input_manager = ek_wl_bind(w, name, &zwp_text_input_manager_v3_interface, version, 1);
+  } else if (sp_cstr_equal(interface, "xdg_toplevel_icon_manager_v1")) {
+    w->icon_manager = ek_wl_bind(w, name, &xdg_toplevel_icon_manager_v1_interface, version, 1);
+    xdg_toplevel_icon_manager_v1_add_listener(&w->c, w->icon_manager, &ek_wl_icon_manager_listener, p);
   } else if (sp_cstr_equal(interface, "wl_seat") && !w->seat) { // the first seat only
     w->seat_version = EK_MIN(version, 9u);
     w->seat = ek_wl_bind(w, name, &wl_seat_interface, version, 9);
@@ -1061,6 +2020,7 @@ static bool ek_wl_load(void *lib, const c8 *name, void **out) {
 
 static void ek_wl_set_title(ek_platform_t *p, sp_str_t title) {
   ek_wayland_t *w = ek_wl(p);
+  ek_wl_set_title_text(w, title);
   ek_temp_t temp = ek_temp_begin(p->arena);
   c8 *text = ek_arena_cstr(p->arena, title);
   if (w->frame) {
@@ -1129,10 +2089,20 @@ static bool ek_wl_open(ek_platform_t *p, const ek_window_desc_t *desc) {
   }
 
   EK_LOG(EK_LOG_DEBUG, "wayland", "compositor: decorations {}, fractional scale {}, viewporter {}, cursor shapes {}, "
-         "relative pointer {}, pointer constraints {}", sp_fmt_cstr(w->decoration_manager ? "yes" : "no"),
-         sp_fmt_cstr(w->fractional_manager ? "yes" : "no"), sp_fmt_cstr(w->viewporter ? "yes" : "no"),
-         sp_fmt_cstr(w->cursor_shape_manager ? "yes" : "no"), sp_fmt_cstr(w->relative_manager ? "yes" : "no"),
-         sp_fmt_cstr(w->constraints ? "yes" : "no"));
+         "relative pointer {}, pointer constraints {}, clipboard {}, input methods {}, icons {}",
+         sp_fmt_cstr(w->decoration_manager ? "yes" : "no"), sp_fmt_cstr(w->fractional_manager ? "yes" : "no"),
+         sp_fmt_cstr(w->viewporter ? "yes" : "no"), sp_fmt_cstr(w->cursor_shape_manager ? "yes" : "no"),
+         sp_fmt_cstr(w->relative_manager ? "yes" : "no"), sp_fmt_cstr(w->constraints ? "yes" : "no"),
+         sp_fmt_cstr(w->data_manager ? "yes" : "no"), sp_fmt_cstr(w->text_input_manager ? "yes" : "no"),
+         sp_fmt_cstr(w->icon_manager ? "yes" : "no"));
+  if (w->data_manager && w->seat) {
+    w->data_device = wl_data_device_manager_get_data_device(&w->c, w->data_manager, w->seat);
+    wl_data_device_add_listener(&w->c, w->data_device, &ek_wl_data_device_listener, p);
+  }
+  if (w->text_input_manager && w->seat) {
+    w->text_input = zwp_text_input_manager_v3_get_text_input(&w->c, w->text_input_manager, w->seat);
+    zwp_text_input_v3_add_listener(&w->c, w->text_input, &ek_wl_text_input_listener, p);
+  }
 
   // The keyboard: keymaps come with the keyboard, compose tables from the locale (as X11's input method does).
   w->xkb = w->xkb_context_new(0);
@@ -1169,8 +2139,10 @@ static bool ek_wl_open(ek_platform_t *p, const ek_window_desc_t *desc) {
   c8 *title = ek_arena_cstr(p->arena, desc->title);
 
   // Decorations: the compositor's, else libdecor's, else none.
-  bool decorated = !desc->undecorated;
-  if (decorated && !w->decoration_manager) {
+  bool decorated = !desc->undecorated && !desc->hidden; // a hidden window (headless runs) never shows its title bar
+  ek_wl_set_title_text(w, desc->title);
+  bool use_libdecor = !sp_str_equal_cstr(ek_platform_env(p, "EK_LIBDECOR"), "0");
+  if (decorated && !w->decoration_manager && use_libdecor) {
     w->lib_decor = ek_platform_library_open("libdecor-0.so.0");
     if (w->lib_decor) {
       bool decor_ok = true;
@@ -1178,9 +2150,9 @@ static bool ek_wl_open(ek_platform_t *p, const ek_window_desc_t *desc) {
       EK_LIBDECOR_FUNCTIONS(EK_WL_LOAD)
 #undef EK_WL_LOAD
       if (decor_ok) w->decor = w->libdecor_new(w->display, &ek_wl_decor_interface);
-      if (!w->decor) EK_LOG(EK_LOG_WARN, "wayland", "libdecor did not start: the window has no title bar");
+      if (!w->decor) EK_LOG(EK_LOG_DEBUG, "wayland", "libdecor did not start: our own title bar instead");
     } else {
-      EK_LOG(EK_LOG_WARN, "wayland", "the compositor draws no title bars and libdecor is not installed: the window has none");
+      EK_LOG(EK_LOG_DEBUG, "wayland", "the compositor draws no title bars and libdecor is not installed: our own instead");
     }
   }
   if (w->decor) {
@@ -1202,6 +2174,7 @@ static bool ek_wl_open(ek_platform_t *p, const ek_window_desc_t *desc) {
     xdg_toplevel_add_listener(&w->c, w->toplevel, &ek_wl_toplevel_listener, p);
     xdg_toplevel_set_title(&w->c, w->toplevel, title);
     xdg_toplevel_set_app_id(&w->c, w->toplevel, title); // what compositors match window rules on
+    if (decorated && !w->decoration_manager && !desc->hidden && w->subcompositor && w->shm) ek_wl_frame_create(w);
     ek_wl_apply_limits(w);
     if (w->decoration_manager) {
       w->decoration = zxdg_decoration_manager_v1_get_toplevel_decoration(&w->c, w->decoration_manager, w->toplevel);
@@ -1235,6 +2208,24 @@ static void ek_wl_close(ek_platform_t *p) {
   if (!w) return;
   if (w->display) {
     const ek_wl_calls_t *c = &w->c;
+    if (w->source) wl_data_source_destroy(c, w->source);
+    for (u32 i = 0; i < EK_WL_OFFERS; i++) {
+      if (w->offers[i].offer) wl_data_offer_destroy(c, w->offers[i].offer);
+    }
+    if (w->data_device) wl_data_device_destroy(c, w->data_device);
+    if (w->text_input) zwp_text_input_v3_destroy(c, w->text_input);
+    if (w->touch) wl_touch_destroy(c, w->touch);
+    if (w->cursor_surface) wl_surface_destroy(c, w->cursor_surface);
+    for (u32 i = 1; i < EK_WL_PART_COUNT; i++) {
+      if (w->part_sub[i]) wl_subsurface_destroy(c, w->part_sub[i]);
+      if (w->part_surface[i]) wl_surface_destroy(c, w->part_surface[i]);
+    }
+    for (u32 i = 0; i < EK_WL_FRAME_BUFFERS; i++) {
+      if (!w->frame_buffers[i].buffer) continue;
+      munmap(w->frame_buffers[i].pixels, w->frame_buffers[i].size);
+      wl_buffer_destroy(c, w->frame_buffers[i].buffer);
+    }
+    if (w->cursor_theme) w->wl_cursor_theme_destroy(w->cursor_theme);
     if (w->locked) zwp_locked_pointer_v1_destroy(c, w->locked);
     if (w->relative_pointer) zwp_relative_pointer_v1_destroy(c, w->relative_pointer);
     if (w->cursor_shape) wp_cursor_shape_device_v1_destroy(c, w->cursor_shape);
@@ -1253,6 +2244,11 @@ static void ek_wl_close(ek_platform_t *p) {
     }
     if (w->seat) wl_seat_destroy(c, w->seat);
     if (w->constraints) zwp_pointer_constraints_v1_destroy(c, w->constraints);
+    if (w->icon_manager) xdg_toplevel_icon_manager_v1_destroy(c, w->icon_manager);
+    if (w->text_input_manager) zwp_text_input_manager_v3_destroy(c, w->text_input_manager);
+    if (w->data_manager) wl_data_device_manager_destroy(c, w->data_manager);
+    if (w->shm) wl_shm_destroy(c, w->shm);
+    if (w->subcompositor) wl_subcompositor_destroy(c, w->subcompositor);
     if (w->relative_manager) zwp_relative_pointer_manager_v1_destroy(c, w->relative_manager);
     if (w->cursor_shape_manager) wp_cursor_shape_manager_v1_destroy(c, w->cursor_shape_manager);
     if (w->viewporter) wp_viewporter_destroy(c, w->viewporter);
@@ -1270,6 +2266,7 @@ static void ek_wl_close(ek_platform_t *p) {
   if (w->keymap) w->xkb_keymap_unref(w->keymap);
   if (w->xkb) w->xkb_context_unref(w->xkb);
   if (w->lib_decor) ek_platform_library_close(w->lib_decor);
+  if (w->lib_cursor) ek_platform_library_close(w->lib_cursor);
   if (w->lib_xkb) ek_platform_library_close(w->lib_xkb);
   if (w->lib) ek_platform_library_close(w->lib);
   p->wayland = NULL;
@@ -1287,6 +2284,8 @@ static const c8 *ek_wl_describe(ek_platform_t *p) {
                                                                      : "native; title bar by the compositor";
     case EK_WL_DECOR_LIBDECOR:   return w->viewport && w->fractional ? "native; title bar by libdecor; fractional scaling"
                                                                      : "native; title bar by libdecor";
+    case EK_WL_DECOR_OWN:        return w->viewport && w->fractional ? "native; title bar by ek; fractional scaling"
+                                                                     : "native; title bar by ek";
     case EK_WL_DECOR_NONE:       return w->viewport && w->fractional ? "native; no title bar; fractional scaling"
                                                                      : "native; no title bar";
   }
@@ -1375,13 +2374,13 @@ static void ek_wl_set_cursor(ek_platform_t *p, ek_cursor_t cursor) {
   ek_wayland_t *w = ek_wl(p);
   if (cursor == w->cursor) return;
   w->cursor = cursor;
-  ek_wl_apply_cursor(w);
+  ek_wl_apply_cursor(p, w);
 }
 
 static void ek_wl_show_cursor(ek_platform_t *p, bool visible) {
   ek_wayland_t *w = ek_wl(p);
   w->cursor_hidden = !visible;
-  ek_wl_apply_cursor(w);
+  ek_wl_apply_cursor(p, w);
 }
 
 static void ek_wl_set_relative_mouse(ek_platform_t *p, bool relative) {
@@ -1394,15 +2393,38 @@ static void ek_wl_set_relative_mouse(ek_platform_t *p, bool relative) {
   ek_wl_update_relative(p, w);
 }
 
-// Not done yet on Wayland: the clipboard between programs, drops, icons, opacity, focus requests, input methods
-// (text-input-v3; keys still type through xkbcommon and its compose tables).
 static void ek_wl_clipboard_own(ek_platform_t *p) {
-  (void)p;
+  ek_wayland_t *w = ek_wl(p);
+  if (!w->data_device) {
+    EK_LOG(EK_LOG_WARN, "wayland", "the compositor has no clipboard (wl_data_device_manager): the text stays ours");
+    return;
+  }
+  if (w->source) wl_data_source_destroy(&w->c, w->source);
+  w->source = wl_data_device_manager_create_data_source(&w->c, w->data_manager);
+  wl_data_source_add_listener(&w->c, w->source, &ek_wl_source_listener, p);
+  wl_data_source_offer(&w->c, w->source, "text/plain;charset=utf-8");
+  wl_data_source_offer(&w->c, w->source, "text/plain");
+  wl_data_source_offer(&w->c, w->source, "UTF8_STRING"); // what X11 programs ask for through XWayland
+  wl_data_source_offer(&w->c, w->source, "TEXT");
+  wl_data_source_offer(&w->c, w->source, "STRING");
+  // Compositors take the clipboard only from the focused window, at a recent input event's serial.
+  wl_data_device_set_selection(&w->c, w->data_device, w->source, w->input_serial);
+  w->wl_display_flush(w->display);
 }
 
 static sp_str_t ek_wl_clipboard_get(ek_platform_t *p, ek_arena_t *arena) {
-  (void)arena;
-  return p->clipboard_text; // our own copy; other programs' text needs wl_data_device
+  ek_wayland_t *w = ek_wl(p);
+  if (w->source || !w->selection) { // ours (or nobody's: then what we last had, if anything)
+    c8 *copy = ek_arena_push(arena, p->clipboard_text.len, 1);
+    if (p->clipboard_text.len) EK_MEM_COPY(copy, p->clipboard_text.data, p->clipboard_text.len);
+    return (sp_str_t){ .data = copy, .len = p->clipboard_text.len };
+  }
+  u32 types = ek_wl_offer_types(w, w->selection);
+  const c8 *mime = types & EK_WL_OFFER_UTF8 ? "text/plain;charset=utf-8"
+                 : types & EK_WL_OFFER_X11_UTF8 ? "UTF8_STRING"
+                 : types & EK_WL_OFFER_TEXT ? "text/plain" : NULL;
+  if (!mime) return (sp_str_t){0}; // not text
+  return ek_wl_receive(w, w->selection, mime, arena);
 }
 
 static bool ek_wl_position(ek_platform_t *p, s32 *x, s32 *y) {
@@ -1415,8 +2437,41 @@ static void ek_wl_set_position(ek_platform_t *p, s32 x, s32 y) {
   (void)p, (void)x, (void)y;
 }
 
+// xdg-toplevel-icon-v1: a square buffer (the image centred on it), premultiplied. Compositors without it (most, in
+// 2026) show the icon of the desktop file named like the app id.
 static void ek_wl_set_icon(ek_platform_t *p, const u8 *rgba, u32 width, u32 height) {
-  (void)p, (void)rgba, (void)width, (void)height;
+  ek_wayland_t *w = ek_wl(p);
+  struct xdg_toplevel *toplevel = ek_wl_toplevel(w);
+  if (!w->icon_manager || !toplevel) {
+    EK_LOG(EK_LOG_DEBUG, "wayland", "the compositor has no window icons (xdg-toplevel-icon-v1)");
+    return;
+  }
+  if (!rgba) {
+    xdg_toplevel_icon_manager_v1_set_icon(&w->c, w->icon_manager, toplevel, NULL);
+    return;
+  }
+  u32 side = EK_MAX(width, height);
+  u32 *pixels = NULL;
+  u64 size = 0;
+  struct wl_buffer *buffer = ek_wl_shm_buffer(w, side, side, &pixels, &size);
+  if (!buffer) return;
+  EK_MEM_ZERO(pixels, size);
+  u32 ox = (side - width) / 2, oy = (side - height) / 2;
+  for (u32 y = 0; y < height; y++) {
+    for (u32 x = 0; x < width; x++) {
+      const u8 *px = rgba + ((u64)y * width + x) * 4u;
+      u32 a = px[3];
+      u32 r = (px[0] * a + 127u) / 255u, g = (px[1] * a + 127u) / 255u, b = (px[2] * a + 127u) / 255u;
+      pixels[(u64)(y + oy) * side + x + ox] = a << 24 | r << 16 | g << 8 | b;
+    }
+  }
+  munmap(pixels, size);
+  struct xdg_toplevel_icon_v1 *icon = xdg_toplevel_icon_manager_v1_create_icon(&w->c, w->icon_manager);
+  xdg_toplevel_icon_v1_add_buffer(&w->c, icon, buffer, 1);
+  xdg_toplevel_icon_manager_v1_set_icon(&w->c, w->icon_manager, toplevel, icon);
+  xdg_toplevel_icon_v1_destroy(&w->c, icon);
+  wl_buffer_destroy(&w->c, buffer); // the compositor keeps its copy of the icon
+  w->wl_display_flush(w->display);
 }
 
 static void ek_wl_set_opacity(ek_platform_t *p, f32 opacity) {
@@ -1472,10 +2527,15 @@ static u32 ek_wl_key_codepoint(ek_platform_t *p, ek_key_t key) {
 }
 
 static void ek_wl_text_input(ek_platform_t *p, bool on, s32 x, s32 y, u32 width, u32 height) {
-  (void)x, (void)y, (void)width, (void)height;
   ek_wayland_t *w = ek_wl(p);
   w->text_off = !on;
   if (!on && w->compose) w->xkb_compose_state_reset(w->compose);
+  f32 scale = p->window.scale > 0.0f ? p->window.scale : 1.0f; // the rect is window pixels; text-input's is logical
+  w->ime_x = (s32)((f32)x / scale);
+  w->ime_y = (s32)((f32)y / scale);
+  w->ime_w = (s32)((f32)width / scale + 0.5f);
+  w->ime_h = (s32)((f32)height / scale + 0.5f);
+  ek_wl_text_input_update(p, w);
 }
 
 // ---------------------------------------------------------------------------
@@ -1506,6 +2566,7 @@ static void ek_wl_poll(ek_platform_t *p) {
   if (w->lost) return;
   ek_wl_dispatch(p, w, 0);
   ek_wl_key_repeat(p, w);
+  if (w->frame_dirty && w->decor_kind == EK_WL_DECOR_OWN) ek_wl_frame_draw(p, w);
   w->wl_display_flush(w->display);
 }
 
@@ -1523,7 +2584,8 @@ static bool ek_wl_wait(ek_platform_t *p, u64 timeout_ns) {
 
 const ek_linux_wsi_t ek_linux_wayland = {
   .name = "wayland",
-  .caps = EK_WINDOW_CAP_UNDECORATED | EK_WINDOW_CAP_TRANSPARENT | EK_WINDOW_CAP_HIDDEN,
+  .kind = EK_NATIVE_WINDOW_WAYLAND,
+  .caps = EK_WINDOW_CAP_UNDECORATED | EK_WINDOW_CAP_TRANSPARENT | EK_WINDOW_CAP_HIDDEN | EK_WINDOW_CAP_ICON,
   .open = ek_wl_open,
   .close = ek_wl_close,
   .poll = ek_wl_poll,

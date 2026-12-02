@@ -183,6 +183,7 @@ typedef struct {
   bool transparent;   // the framebuffer's alpha (premultiplied) lets the desktop show through
   bool always_on_top;
   bool hidden;        // never shown (headless runs): it exists, gets no input, draws nowhere
+  u32 native_kinds;   // windows the GPU can draw to, bits 1 << ek_native_window_kind_t (ek_gpu_window_kinds); 0: any
 } ek_window_desc_t;
 
 // What a window system can do with the options in ek_window_desc_t. Asking for
@@ -195,7 +196,7 @@ typedef struct {
 //   always on top yes              no       yes      yes    no   no
 //   hidden        yes              yes      yes      yes    no   no
 //   opacity       with compositor  no       yes      yes    yes  no
-//   icon          yes              no       yes      no     yes  no
+//   icon          yes              offered  yes      no     yes  no
 //
 // Window managers can still refuse what the system supports (a tiling window
 // manager places windows itself); that can't be detected.

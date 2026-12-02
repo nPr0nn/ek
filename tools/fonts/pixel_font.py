@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Turns tools/fonts/pixel5x7.txt (ASCII art) into ek/text/ek_pixel_font.h.
+"""Turns tools/fonts/pixel5x7.txt (ASCII art) into ek/base/ek_pixel_font.h.
 
 Each glyph becomes 8 bytes, one per row, bit 4 the leftmost pixel. Run from the
 repository's root after editing the art: python3 tools/fonts/pixel_font.py
@@ -39,8 +39,8 @@ def main():
         label = {"'": "quote", '\\': 'backslash'}.get(chr(c), chr(c))
         out.append(f'  {{ {rows} }}, // {label}')
     out += ['};', '', '#endif', '']
-    open('ek/text/ek_pixel_font.h', 'w').write('\n'.join(out))
-    print(f'wrote ek/text/ek_pixel_font.h: {len(glyphs)} glyphs')
+    open('ek/base/ek_pixel_font.h', 'w').write('\n'.join(out))
+    print(f'wrote ek/base/ek_pixel_font.h: {len(glyphs)} glyphs')
 
 if __name__ == '__main__':
     sys.exit(main())

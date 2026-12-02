@@ -114,7 +114,7 @@ You need:
 
 | Platform | Window | Graphics | State |
 | -------- | ------ | -------- | ----- |
-| Linux | X11, Wayland | Vulkan 1.3 | the main platform; native Wayland with `EK_WINDOWING=wayland` (keyboard, mouse, scaling, title bars; no clipboard or drops yet), XWayland otherwise |
+| Linux | Wayland, X11 | Vulkan 1.3 | the main platform; native Wayland on Wayland desktops (`EK_WINDOWING=x11` for XWayland) |
 | Windows 10+ | Win32 | Vulkan 1.3 | cross-built on Linux and tested under Wine; a native build is untested |
 | Web | canvas | WebGPU | threads on web workers, with a single-threaded fallback |
 

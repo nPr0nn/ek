@@ -89,6 +89,8 @@ struct xdg_positioner;
 struct xdg_surface;
 struct xdg_toplevel;
 struct xdg_popup;
+struct xdg_toplevel_icon_manager_v1;
+struct xdg_toplevel_icon_v1;
 
 static const struct wl_interface wl_display_interface;
 static const struct wl_interface wl_registry_interface;
@@ -144,6 +146,8 @@ static const struct wl_interface xdg_positioner_interface;
 static const struct wl_interface xdg_surface_interface;
 static const struct wl_interface xdg_toplevel_interface;
 static const struct wl_interface xdg_popup_interface;
+static const struct wl_interface xdg_toplevel_icon_manager_v1_interface;
+static const struct wl_interface xdg_toplevel_icon_v1_interface;
 
 static const struct wl_interface *ek_wl_types[] = {
   NULL,
@@ -321,6 +325,11 @@ static const struct wl_interface *ek_wl_types[] = {
   &wl_seat_interface,
   NULL,
   &xdg_positioner_interface,
+  NULL,
+  &xdg_toplevel_icon_v1_interface,
+  &xdg_toplevel_interface,
+  &xdg_toplevel_icon_v1_interface,
+  &wl_buffer_interface,
   NULL,
 };
 
@@ -3175,6 +3184,82 @@ static inline void xdg_popup_reposition(const ek_wl_calls_t *c, struct xdg_popup
   c->proxy_marshal_flags((struct wl_proxy *)obj, 2, NULL, c->proxy_get_version((struct wl_proxy *)obj), 0, positioner, token);
 }
 
+// xdg_toplevel_icon_manager_v1 (version 1, xdg-toplevel-icon-v1.xml)
+static const struct wl_message xdg_toplevel_icon_manager_v1_requests[] = {
+  { "destroy", "", ek_wl_types + 0 },
+  { "create_icon", "n", ek_wl_types + 176 },
+  { "set_icon", "o?o", ek_wl_types + 177 },
+};
+static const struct wl_message xdg_toplevel_icon_manager_v1_events[] = {
+  { "icon_size", "i", ek_wl_types + 0 },
+  { "done", "", ek_wl_types + 0 },
+};
+static const struct wl_interface xdg_toplevel_icon_manager_v1_interface = { "xdg_toplevel_icon_manager_v1", 1, 3, xdg_toplevel_icon_manager_v1_requests, 2, xdg_toplevel_icon_manager_v1_events };
+#define XDG_TOPLEVEL_ICON_MANAGER_V1_DESTROY_SINCE_VERSION 1
+#define XDG_TOPLEVEL_ICON_MANAGER_V1_CREATE_ICON_SINCE_VERSION 1
+#define XDG_TOPLEVEL_ICON_MANAGER_V1_SET_ICON_SINCE_VERSION 1
+#define XDG_TOPLEVEL_ICON_MANAGER_V1_ICON_SIZE_SINCE_VERSION 1
+#define XDG_TOPLEVEL_ICON_MANAGER_V1_DONE_SINCE_VERSION 1
+struct xdg_toplevel_icon_manager_v1_listener {
+  void (*icon_size)(void *data, struct xdg_toplevel_icon_manager_v1 *xdg_toplevel_icon_manager_v1, s32 size);
+  void (*done)(void *data, struct xdg_toplevel_icon_manager_v1 *xdg_toplevel_icon_manager_v1);
+};
+static inline int xdg_toplevel_icon_manager_v1_add_listener(const ek_wl_calls_t *c, struct xdg_toplevel_icon_manager_v1 *obj, const struct xdg_toplevel_icon_manager_v1_listener *listener, void *data) {
+  return c->proxy_add_listener((struct wl_proxy *)obj, (void (**)(void))listener, data);
+}
+static inline void xdg_toplevel_icon_manager_v1_set_user_data(const ek_wl_calls_t *c, struct xdg_toplevel_icon_manager_v1 *obj, void *data) {
+  c->proxy_set_user_data((struct wl_proxy *)obj, data);
+}
+static inline void *xdg_toplevel_icon_manager_v1_get_user_data(const ek_wl_calls_t *c, struct xdg_toplevel_icon_manager_v1 *obj) {
+  return c->proxy_get_user_data((struct wl_proxy *)obj);
+}
+static inline u32 xdg_toplevel_icon_manager_v1_get_version(const ek_wl_calls_t *c, struct xdg_toplevel_icon_manager_v1 *obj) {
+  return c->proxy_get_version((struct wl_proxy *)obj);
+}
+static inline void xdg_toplevel_icon_manager_v1_destroy(const ek_wl_calls_t *c, struct xdg_toplevel_icon_manager_v1 *obj) {
+  c->proxy_marshal_flags((struct wl_proxy *)obj, 0, NULL, c->proxy_get_version((struct wl_proxy *)obj), EK_WL_MARSHAL_FLAG_DESTROY);
+}
+static inline struct xdg_toplevel_icon_v1 *xdg_toplevel_icon_manager_v1_create_icon(const ek_wl_calls_t *c, struct xdg_toplevel_icon_manager_v1 *obj) {
+  return (struct xdg_toplevel_icon_v1 *)c->proxy_marshal_flags((struct wl_proxy *)obj, 1, &xdg_toplevel_icon_v1_interface, c->proxy_get_version((struct wl_proxy *)obj), 0, NULL);
+}
+static inline void xdg_toplevel_icon_manager_v1_set_icon(const ek_wl_calls_t *c, struct xdg_toplevel_icon_manager_v1 *obj, struct xdg_toplevel *toplevel, struct xdg_toplevel_icon_v1 *icon) {
+  c->proxy_marshal_flags((struct wl_proxy *)obj, 2, NULL, c->proxy_get_version((struct wl_proxy *)obj), 0, toplevel, icon);
+}
+
+// xdg_toplevel_icon_v1 (version 1, xdg-toplevel-icon-v1.xml)
+static const struct wl_message xdg_toplevel_icon_v1_requests[] = {
+  { "destroy", "", ek_wl_types + 0 },
+  { "set_name", "s", ek_wl_types + 0 },
+  { "add_buffer", "oi", ek_wl_types + 179 },
+};
+static const struct wl_interface xdg_toplevel_icon_v1_interface = { "xdg_toplevel_icon_v1", 1, 3, xdg_toplevel_icon_v1_requests, 0, NULL };
+enum xdg_toplevel_icon_v1_error {
+  XDG_TOPLEVEL_ICON_V1_ERROR_INVALID_BUFFER = 1,
+  XDG_TOPLEVEL_ICON_V1_ERROR_IMMUTABLE = 2,
+  XDG_TOPLEVEL_ICON_V1_ERROR_NO_BUFFER = 3,
+};
+#define XDG_TOPLEVEL_ICON_V1_DESTROY_SINCE_VERSION 1
+#define XDG_TOPLEVEL_ICON_V1_SET_NAME_SINCE_VERSION 1
+#define XDG_TOPLEVEL_ICON_V1_ADD_BUFFER_SINCE_VERSION 1
+static inline void xdg_toplevel_icon_v1_set_user_data(const ek_wl_calls_t *c, struct xdg_toplevel_icon_v1 *obj, void *data) {
+  c->proxy_set_user_data((struct wl_proxy *)obj, data);
+}
+static inline void *xdg_toplevel_icon_v1_get_user_data(const ek_wl_calls_t *c, struct xdg_toplevel_icon_v1 *obj) {
+  return c->proxy_get_user_data((struct wl_proxy *)obj);
+}
+static inline u32 xdg_toplevel_icon_v1_get_version(const ek_wl_calls_t *c, struct xdg_toplevel_icon_v1 *obj) {
+  return c->proxy_get_version((struct wl_proxy *)obj);
+}
+static inline void xdg_toplevel_icon_v1_destroy(const ek_wl_calls_t *c, struct xdg_toplevel_icon_v1 *obj) {
+  c->proxy_marshal_flags((struct wl_proxy *)obj, 0, NULL, c->proxy_get_version((struct wl_proxy *)obj), EK_WL_MARSHAL_FLAG_DESTROY);
+}
+static inline void xdg_toplevel_icon_v1_set_name(const ek_wl_calls_t *c, struct xdg_toplevel_icon_v1 *obj, const c8 *icon_name) {
+  c->proxy_marshal_flags((struct wl_proxy *)obj, 1, NULL, c->proxy_get_version((struct wl_proxy *)obj), 0, icon_name);
+}
+static inline void xdg_toplevel_icon_v1_add_buffer(const ek_wl_calls_t *c, struct xdg_toplevel_icon_v1 *obj, struct wl_buffer *buffer, s32 scale) {
+  c->proxy_marshal_flags((struct wl_proxy *)obj, 2, NULL, c->proxy_get_version((struct wl_proxy *)obj), 0, buffer, scale);
+}
+
 // Copyright notices of the protocol files
 //
 // wayland.xml:
@@ -3428,6 +3513,30 @@ static inline void xdg_popup_reposition(const ek_wl_calls_t *c, struct xdg_popup
 // Copyright © 2010-2013 Intel Corporation
 // Copyright © 2015-2017 Samsung Electronics Co., Ltd
 // Copyright © 2015-2017 Red Hat Inc.
+//
+// Permission is hereby granted, free of charge, to any person obtaining a
+// copy of this software and associated documentation files (the "Software"),
+// to deal in the Software without restriction, including without limitation
+// the rights to use, copy, modify, merge, publish, distribute, sublicense,
+// and/or sell copies of the Software, and to permit persons to whom the
+// Software is furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice (including the next
+// paragraph) shall be included in all copies or substantial portions of the
+// Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+// THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+// FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+// DEALINGS IN THE SOFTWARE.
+//
+//
+// xdg-toplevel-icon-v1.xml:
+// Copyright © 2023-2024 Matthias Klumpp
+// Copyright ©      2024 David Edmundson
 //
 // Permission is hereby granted, free of charge, to any person obtaining a
 // copy of this software and associated documentation files (the "Software"),

@@ -292,6 +292,10 @@ typedef struct {
 
 // scratch is only used during the call.
 ek_gpu_t *ek_gpu_init(ek_arena_t *arena, ek_arena_t *scratch, const ek_gpu_desc_t *desc);
+// The kinds of window this backend can draw to on this machine, bits 1 << ek_native_window_kind_t, before any window
+// opens (so the platform picks a window system the GPU can use: a Vulkan layer may hide VK_KHR_wayland_surface).
+// 0: unknown (no driver): any.
+u32 ek_gpu_window_kinds(ek_arena_t *scratch);
 void      ek_gpu_shutdown(ek_gpu_t *gpu); // waits for the GPU to finish first
 
 ek_gpu_shader_h   ek_gpu_shader_create(ek_gpu_t *gpu, const ek_gpu_shader_desc_t *desc);

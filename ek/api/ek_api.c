@@ -512,6 +512,11 @@ bool ek_window_open_pro(ek_t *e, const ek_window_config_t *config) {
     .always_on_top = config->always_on_top,
     .hidden = e->automation.headless,
   };
+  if (!window.hidden) { // a window system the GPU can draw to (headless runs draw to no window)
+    ek_temp_t scratch = ek_scratch_begin(e->arena);
+    window.native_kinds = ek_gpu_window_kinds(scratch.arena);
+    ek_temp_end(scratch);
+  }
   sp_str_t vsync = ek_platform_env(e->platform, "EK_VSYNC");
   ek_gpu_present_t present = sp_str_equal_cstr(vsync, "0") ? EK_GPU_PRESENT_IMMEDIATE : (ek_gpu_present_t)config->present;
   if (ek_platform_window_open(e->platform, &window)) {

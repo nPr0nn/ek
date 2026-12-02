@@ -12,7 +12,7 @@ static const c8 *const ek_font_builtin_paths[EK_FONT_BUILTIN_COUNT] = {
   "data/fonts/NotoSans-Regular.ttf",
   "data/fonts/NotoSans-Bold.ttf",
   "data/fonts/NotoSansMono-Regular.ttf",
-  NULL, // the pixel font is in code (text/ek_pixel_font.h)
+  NULL, // the pixel font is in code (base/ek_pixel_font.h)
 };
 
 // EK_FONT_PIXEL's handle: never a live text-service handle (generation 0xFFF, index max).

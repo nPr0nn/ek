@@ -26,6 +26,7 @@
 #include "base/ek_deflate.h"
 #include "base/ek_sort.h"
 #include "base/ek_path.h"
+#include "base/ek_pixel_font.h"
 #include "platform/ek_platform.h"
 #include "platform/ek_platform_pads.h"
 #include "platform/ek_platform_io.h"
@@ -191,7 +192,6 @@
   // L4 API
   #include "ek.h"
   #include "api/ek_automation.c"
-  #include "text/ek_pixel_font.h"
   #include "api/ek_api.c"
   #include "api/ek_text_api.c"
   #include "api/ek_shapes_api.c"

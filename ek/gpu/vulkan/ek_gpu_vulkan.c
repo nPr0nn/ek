@@ -1155,6 +1155,29 @@ static bool ek_vk_create_frames(ek_gpu_t *gpu) {
   return ek_vk_create_bindings(gpu);
 }
 
+u32 ek_gpu_window_kinds(ek_arena_t *scratch) {
+  if (volkInitialize() != VK_SUCCESS) return 0;
+  u32 count = 0;
+  if (vkEnumerateInstanceExtensionProperties(NULL, &count, NULL) != VK_SUCCESS || !count) return 0;
+  ek_temp_t temp = ek_temp_begin(scratch);
+  VkExtensionProperties *exts = EK_PUSH_ARRAY(scratch, VkExtensionProperties, count);
+  u32 kinds = 0;
+  if (vkEnumerateInstanceExtensionProperties(NULL, &count, exts) == VK_SUCCESS) {
+    const ek_native_window_kind_t all[] = { EK_NATIVE_WINDOW_X11, EK_NATIVE_WINDOW_WAYLAND, EK_NATIVE_WINDOW_WIN32 };
+    for (u32 i = 0; i < EK_ARRAY_COUNT(all); i++) {
+      const c8 *name = ek_vk_surface_extension(all[i]);
+      if (name && ek_vk_has_extension(exts, count, name)) kinds |= 1u << all[i];
+    }
+#if defined(EK_WSI_WAYLAND)
+    if (!(kinds & (1u << EK_NATIVE_WINDOW_WAYLAND))) {
+      EK_LOG(EK_LOG_DEBUG, "gpu", "no VK_KHR_wayland_surface: a Vulkan layer may hide it (RenderDoc's does)");
+    }
+#endif
+  }
+  ek_temp_end(temp);
+  return kinds;
+}
+
 ek_gpu_t *ek_gpu_init(ek_arena_t *arena, ek_arena_t *scratch, const ek_gpu_desc_t *desc) {
   if (!desc->headless && !ek_vk_surface_extension(desc->window.kind)) {
     EK_LOG(EK_LOG_ERROR, "gpu", "the Vulkan backend can't draw to this kind of window ({})",

@@ -58,6 +58,7 @@ struct ek_platform {
 // Each fills p->window and pushes events; the code here only dispatches.
 struct ek_linux_wsi {
   const c8 *name;
+  ek_native_window_kind_t kind; // what its windows are to the GPU
   u32 caps; // EK_WINDOW_CAP_*: what open can do with the desc's options
   bool (*open)(ek_platform_t *p, const ek_window_desc_t *desc);
   void (*close)(ek_platform_t *p);
@@ -132,6 +133,44 @@ static const ek_key_t ek_linux_keys[256] = {
 
 ek_key_t ek_linux_key_from_evdev(u32 code) {
   return code < EK_ARRAY_COUNT(ek_linux_keys) ? ek_linux_keys[code] : EK_KEY_UNKNOWN;
+}
+
+static u32 ek_linux_hex(c8 c) {
+  return c >= '0' && c <= '9' ? (u32)(c - '0') : c >= 'a' && c <= 'f' ? (u32)(c - 'a' + 10) : c >= 'A' && c <= 'F' ? (u32)(c - 'A' + 10) : 16u;
+}
+
+// Dropped files, as both window systems get them: text/uri-list, a file:// URI a line, percent-encoded. Pushes an
+// EK_EVENT_FILE_DROPPED per file at (x, y), window pixels; returns how many.
+u32 ek_linux_push_uri_list(ek_platform_t *p, sp_str_t list, f32 x, f32 y) {
+  u32 count = 0;
+  ek_temp_t temp = ek_temp_begin(p->arena);
+  c8 *path = ek_arena_push(p->arena, (u64)list.len + 1, 1);
+  u32 line_start = 0;
+  for (u32 i = 0; i <= list.len; i++) {
+    if (i < list.len && list.data[i] != '\n' && list.data[i] != '\r') continue;
+    sp_str_t line = { .data = list.data + line_start, .len = i - line_start };
+    line_start = i + 1;
+    if (!line.len || line.data[0] == '#' || !sp_str_starts_with(line, sp_str_lit("file://"))) continue;
+    // file://host/path: skip to the path (localhost or empty host).
+    u32 at = 7;
+    while (at < line.len && line.data[at] != '/') at++;
+    u32 n = 0;
+    for (; at < line.len; at++) {
+      c8 c = line.data[at];
+      if (c == '%' && at + 2 < line.len && ek_linux_hex(line.data[at + 1]) < 16 && ek_linux_hex(line.data[at + 2]) < 16) {
+        c = (c8)(ek_linux_hex(line.data[at + 1]) << 4 | ek_linux_hex(line.data[at + 2]));
+        at += 2;
+      }
+      path[n++] = c;
+    }
+    u32 index = ek_event_push_string(&p->events, (sp_str_t){ .data = path, .len = n });
+    if (index != UINT32_MAX) {
+      ek_event_push(&p->events, (ek_event_t){ .type = EK_EVENT_FILE_DROPPED, .drop = { .x = x, .y = y, .path = index } });
+      count++;
+    }
+  }
+  ek_temp_end(temp);
+  return count;
 }
 
 ek_events_t ek_platform_events(ek_platform_t *p) {
@@ -744,11 +783,11 @@ extern const ek_linux_wsi_t ek_linux_wayland; // ek_platform_wayland.c
 #endif
 
 static const ek_linux_wsi_t *const ek_linux_wsis[] = {
-#if defined(EK_WSI_X11)
-  &ek_linux_x11,
-#endif
 #if defined(EK_WSI_WAYLAND)
-  &ek_linux_wayland, // after X11 until it does all X11 does (clipboard, drops, input methods); then first
+  &ek_linux_wayland, // first: it opens only where WAYLAND_DISPLAY is set
+#endif
+#if defined(EK_WSI_X11)
+  &ek_linux_x11,     // X servers, and XWayland where Wayland can't be used
 #endif
 };
 
@@ -758,6 +797,11 @@ bool ek_platform_window_open(ek_platform_t *p, const ek_window_desc_t *desc) {
   for (u32 i = 0; i < EK_ARRAY_COUNT(ek_linux_wsis); i++) {
     const ek_linux_wsi_t *wsi = ek_linux_wsis[i];
     if (forced.len && !sp_str_equal_cstr(forced, wsi->name)) continue;
+    if (desc->native_kinds && !(desc->native_kinds & (1u << wsi->kind))) {
+      EK_LOG(EK_LOG_INFO, "platform", "window system {} skipped: the GPU can't draw to its windows here",
+             sp_fmt_cstr(wsi->name));
+      continue;
+    }
     p->wsi = wsi;
     p->window = (ek_window_state_t){ .scale = 1.0f };
     if (wsi->open(p, desc)) {

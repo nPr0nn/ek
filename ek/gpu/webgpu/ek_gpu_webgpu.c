@@ -542,6 +542,11 @@ void ek_gpu_set_present(ek_gpu_t *gpu, ek_gpu_present_t present) {
 }
 
 // The browser paces frames by the display itself and says nothing of when one is shown.
+u32 ek_gpu_window_kinds(ek_arena_t *scratch) {
+  (void)scratch;
+  return 1u << EK_NATIVE_WINDOW_WEB;
+}
+
 u64 ek_gpu_frame_pace(ek_gpu_t *gpu) {
   (void)gpu;
   return 0;
