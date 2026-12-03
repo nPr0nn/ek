@@ -94,23 +94,37 @@ typedef struct {
   f32 center[3], radius;
 } ek_render_mesh_t;
 
-// Must match the material records mesh.slang reads (4 float4s).
+// Must match the material records mesh.slang reads (6 float4s).
 typedef struct {
   f32 base[4];     // linear, straight alpha
   f32 emissive[4]; // linear, times strength; w: alpha cutoff
   f32 params[4];   // metallic, roughness, flags (u32 bits), normal scale
-  f32 params2[4];  // occlusion strength, 0, 0, 0
+  f32 params2[4];  // occlusion strength, transmission, ior, thickness
+  u32 tex[4];      // bindless: base, metal_rough, normal, occlusion (tex | smp << 16)
+  u32 tex2[4];     // bindless: emissive, transmission, 0, 0
 } ek_render_material_record_t;
 
-// A material's textures, by group 1 slot.
+// A material's own textures (indices into slot->textures[]).
+enum {
+  EK_R3D_TEX_BASE = 0,
+  EK_R3D_TEX_METAL_ROUGH,
+  EK_R3D_TEX_NORMAL,
+  EK_R3D_TEX_OCCLUSION,
+  EK_R3D_TEX_EMISSIVE,
+  EK_R3D_TEX_TRANSMISSION,
+  EK_R3D_MATERIAL_TEXTURES,
+};
+
+// Group 1 slots in 8-slot mode (WebGPU and EK_BINDLESS=0).
 enum {
   EK_R3D_SLOT_BASE = 0,
-  EK_R3D_SLOT_METAL_ROUGH,
-  EK_R3D_SLOT_NORMAL,
-  EK_R3D_SLOT_OCCLUSION,
-  EK_R3D_SLOT_EMISSIVE,
-  EK_R3D_MATERIAL_SLOTS,
-  EK_R3D_SLOT_ENVIRONMENT = EK_R3D_MATERIAL_SLOTS, // the scene's radiance map (white without one)
+  EK_R3D_SLOT_METAL_ROUGH = 1,
+  EK_R3D_SLOT_NORMAL = 2,
+  EK_R3D_SLOT_OCCLUSION = 3,
+  EK_R3D_SLOT_EMISSIVE = 4,
+  EK_R3D_SLOT_ENVIRONMENT = 5,  // the scene's radiance map (white without one)
+  EK_R3D_SLOT_TRANSMISSION = 6, // transmission map (white without one)
+  EK_R3D_SLOT_BACKDROP = 7,     // opaque scene copy for see-through glass (and source for copy_fs)
 };
 
 enum {
@@ -119,11 +133,12 @@ enum {
   EK_R3D_MATERIAL_UNLIT = 8u,
   EK_R3D_MATERIAL_DOUBLE_SIDED = 16u,
   EK_R3D_MATERIAL_NORMAL_MAP = 32u,
+  EK_R3D_MATERIAL_TRANSMISSIVE = 64u,
 };
 
 typedef struct {
   u32 handle;
-  ek_gpu_texture_h textures[EK_R3D_MATERIAL_SLOTS]; // 0: none (white; the normal map: flat)
+  ek_gpu_texture_h textures[EK_R3D_MATERIAL_TEXTURES]; // 0: none (white; the normal map: flat)
   u32 flags;
   ek_render_material_record_t record;
 } ek_render_material_slot_t;
@@ -176,6 +191,7 @@ typedef struct {
   _Alignas(64) u64 n, n_shadow, meshes; // keys made (camera, shadows), meshes counted
   u64 or_main, and_main, or_shadow, and_shadow;
   u64 starts, starts_shadow;            // run starts found
+  u8 trans_scenes;                      // bitmask: scenes with at least one visible transmissive mesh
 } ek_render3d_share_t;
 
 // The frame's sorting work (ek_render3d_sort_work).
@@ -200,10 +216,11 @@ typedef struct {
 // lights. From frame memory (a storage buffer) those reads cost Intel's GPU
 // about a third of sample 18's frame at 1440p; the constant cache serves them
 // to every pixel at once. Float4 indices:
+#define EK_R3D_UNIFORM_LIGHTS 64u // first 64 lights sit in the scene uniform's constant cache; rest in frame memory
 #define EK_R3D_DATA_ENV    0u
 #define EK_R3D_DATA_VIEWS  16u                                                     // EK_R3D_ENV_FLOAT4S
 #define EK_R3D_DATA_LIGHTS (EK_R3D_DATA_VIEWS + EK_R3D_MAX_VIEWS * EK_R3D_VIEW_FLOAT4S)
-#define EK_R3D_DATA_COUNT  (EK_R3D_DATA_LIGHTS + EK_RENDER_MAX_LIGHTS * 4u)
+#define EK_R3D_DATA_COUNT  (EK_R3D_DATA_LIGHTS + EK_R3D_UNIFORM_LIGHTS * 4u)
 #define EK_R3D_SCENE_BYTES (sizeof(ek_render_scene_uniform_t) + EK_R3D_DATA_COUNT * 16u) // header and table
 _Static_assert(EK_R3D_SCENE_BYTES <= EK_GPU_UNIFORM_RANGE, "the scene uniform and its table fit the binding");
 _Static_assert(sizeof(ek_render_scene_uniform_t) % 16u == 0, "the table starts on a float4");
@@ -225,7 +242,7 @@ typedef struct {
   ek_mat4_t view_proj;
   ek_frustum_t frustum;
   ek_vec3_t camera;
-  ek_render_light_record_t lights[EK_RENDER_MAX_LIGHTS];
+  ek_render_light_record_t *lights; // EK_RENDER_MAX_LIGHTS, owned by ek_render3d_t
   u32 light_count;
   s32 sun;          // the light with cascades; -1: none
   ek_vec3_t sun_dir;
@@ -239,7 +256,7 @@ typedef struct {
   bool failed;       // no targets: not drawn
   // Set by ek_render3d_prepare.
   u32 rank;
-  bool shadows, any;
+  bool shadows, any, has_transmission;
   ek_gpu_transient_t uniform, lines_uniform;
   u32 runs_first, runs_count, shadow_first, shadow_count;
   u32 lines, lines_top; // lines go first, then the ones on top
@@ -262,7 +279,7 @@ _Static_assert(EK_R3D_DATA_VIEWS == EK_R3D_DATA_ENV + EK_R3D_ENV_FLOAT4S && EK_R
                "the scene's table: mesh.slang's Scene.data has 440 float4s, the environment's record first");
 
 typedef struct {
-  ek_gpu_texture_h color, depth, resolved, shadow;
+  ek_gpu_texture_h color, depth, resolved, shadow, backdrop;
   u32 width, height, samples, shadow_width, shadow_height;
 } ek_render_scene_targets_t;
 
@@ -280,16 +297,19 @@ typedef struct ek_render3d {
   ek_render_material_slot_t *materials; // by handle index + 1; 0: the default
   u32 material_high;                    // table entries in use (the default included)
   bool ok;                              // pipelines made: 3D works
+  bool bindless;                        // mesh_bindless.spv: materials carry texture words, draws batch across materials
 
   ek_gpu_pipeline_h mesh_pipelines[2][2][2]; // [samples 1, 4][opaque, blended][cull back, none]
   ek_gpu_pipeline_h shadow_pipeline;
   ek_gpu_pipeline_h line_pipelines[2][2];    // [samples][depth-tested, on top]
+  ek_gpu_pipeline_h copy_pipeline;           // resolved opaque HDR -> backdrop (for see-through glass)
   ek_gpu_sampler_h shadow_sampler;
   ek_gpu_texture_h flat_normal; // 1x1 (128, 128, 255): the normal map of materials without one
   ek_gpu_pipeline_h sky_pipelines[2]; // [samples 1, 4]: the environment behind the scene
   ek_pool_t environment_pool;
   ek_render_environment_t environments[EK_RENDER_MAX_ENVIRONMENTS];
   ek_gpu_sampler_h environment_sampler; // linear, repeating (longitude wraps), between mips
+  ek_render_light_record_t *light_pool; // EK_RENDER_MAX_SCENES * EK_RENDER_MAX_LIGHTS
 
   ek_render_scene_t scenes[EK_RENDER_MAX_SCENES];
   u32 scene_count;
@@ -369,12 +389,14 @@ static bool ek_render3d_targets(ek_render_t *r, ek_render_scene_targets_t *t, u3
 static ek_render3d_t *ek_render3d_init(ek_render_t *r, ek_arena_t *arena, ek_platform_t *platform) {
   ek_render3d_t *d = EK_PUSH(arena, ek_render3d_t);
   d->current = -1;
+  d->bindless = r->bindless;
   ek_gpu_t *gpu = r->gpu;
   ek_pool_init(&d->mesh_pool, arena, EK_RENDER_MAX_MESHES);
   d->meshes = EK_PUSH_ARRAY(arena, ek_render_mesh_t, EK_RENDER_MAX_MESHES);
   ek_pool_init(&d->material_pool, arena, EK_RENDER_MAX_MATERIALS);
   ek_pool_init(&d->environment_pool, arena, EK_RENDER_MAX_ENVIRONMENTS);
   d->materials = EK_PUSH_ARRAY(arena, ek_render_material_slot_t, EK_RENDER_MAX_MATERIALS + 1u);
+  d->light_pool = EK_PUSH_ARRAY(arena, ek_render_light_record_t, EK_RENDER_MAX_SCENES * EK_RENDER_MAX_LIGHTS);
   ek_render3d_material_record(r, &(ek_render_material_t){0}, &d->materials[0]);
   d->material_high = 1;
   d->frame = ek_arena_create(EK_R3D_FRAME_ARENA);
@@ -392,7 +414,8 @@ static ek_render3d_t *ek_render3d_init(ek_render_t *r, ek_arena_t *arena, ek_pla
 
   ek_temp_t scratch = ek_scratch_begin(arena);
   c8 path_buf[64];
-  sp_str_r path = sp_fmt_buf(path_buf, sizeof(path_buf), "data/shaders/mesh{}", sp_fmt_str(ek_gpu_shader_extension(gpu)));
+  sp_str_r path = sp_fmt_buf(path_buf, sizeof(path_buf), "data/shaders/mesh{}{}",
+                             sp_fmt_cstr(d->bindless ? "_bindless" : ""), sp_fmt_str(ek_gpu_shader_extension(gpu)));
   sp_mem_slice_t code = {0};
   ek_err_t err = path.err ? EK_ERR_NOT_FOUND : ek_platform_read_data(platform, scratch.arena, path.value, &code);
   ek_gpu_shader_h shader = {0};
@@ -413,7 +436,7 @@ static ek_render3d_t *ek_render3d_init(ek_render_t *r, ek_arena_t *arena, ek_pla
           .color_formats = { hdr }, .color_count = 1,
           .blend = b ? EK_GPU_BLEND_PREMULTIPLIED : EK_GPU_BLEND_NONE,
           .depth_format = depth, .depth_compare = EK_GPU_COMPARE_GREATER, .depth_write = b == 0,
-          .cull = c ? EK_GPU_CULL_NONE : EK_GPU_CULL_BACK, .samples = s ? 4u : 1u,
+          .cull = c ? EK_GPU_CULL_NONE : EK_GPU_CULL_BACK, .samples = s ? 4u : 1u, .bindless = d->bindless,
         });
         ok = d->mesh_pipelines[s][b][c].v != 0;
       }
@@ -422,7 +445,7 @@ static ek_render3d_t *ek_render3d_init(ek_render_t *r, ek_arena_t *arena, ek_pla
       d->line_pipelines[s][top] = ek_render3d_pipeline(gpu, shader, "line_vs", "line_fs", (ek_gpu_pipeline_desc_t){
         .color_formats = { hdr }, .color_count = 1, .blend = EK_GPU_BLEND_PREMULTIPLIED,
         .depth_format = depth, .depth_compare = top ? EK_GPU_COMPARE_NONE : EK_GPU_COMPARE_GREATER_EQUAL,
-        .samples = s ? 4u : 1u,
+        .samples = s ? 4u : 1u, .bindless = d->bindless,
       });
       ok = d->line_pipelines[s][top].v != 0;
     }
@@ -432,9 +455,15 @@ static ek_render3d_t *ek_render3d_init(ek_render_t *r, ek_arena_t *arena, ek_pla
     // still the clear's, so only the pixels nothing covers run its shader; it writes no depth.
     d->sky_pipelines[s] = ek_render3d_pipeline(gpu, shader, "sky_vs", "sky_fs", (ek_gpu_pipeline_desc_t){
       .color_formats = { hdr }, .color_count = 1, .depth_format = depth, .depth_compare = EK_GPU_COMPARE_GREATER_EQUAL,
-      .samples = s ? 4u : 1u,
+      .samples = s ? 4u : 1u, .bindless = d->bindless,
     });
     ok = d->sky_pipelines[s].v != 0;
+  }
+  if (ok) {
+    d->copy_pipeline = ek_render3d_pipeline(gpu, shader, "copy_vs", "copy_fs", (ek_gpu_pipeline_desc_t){
+      .color_formats = { hdr }, .color_count = 1, .samples = 1u, .bindless = d->bindless,
+    });
+    ok = d->copy_pipeline.v != 0;
   }
   if (ok) {
     // Reverse-Z: the bias pushes stored depths away from the light (smaller).
@@ -465,6 +494,7 @@ static void ek_render3d_shutdown(ek_render_t *r, ek_render3d_t *d) {
     }
   }
   ek_gpu_pipeline_destroy(gpu, d->shadow_pipeline);
+  ek_gpu_pipeline_destroy(gpu, d->copy_pipeline);
   ek_gpu_sampler_destroy(gpu, d->shadow_sampler);
   for (u32 s = 0; s < 2; s++) ek_gpu_pipeline_destroy(gpu, d->sky_pipelines[s]);
   for (u32 i = 0; i < EK_RENDER_MAX_ENVIRONMENTS; i++) ek_gpu_texture_destroy(gpu, d->environments[i].texture);
@@ -474,6 +504,7 @@ static void ek_render3d_shutdown(ek_render_t *r, ek_render3d_t *d) {
     ek_render_scene_targets_t *t = &d->targets[i];
     if (t->resolved.v != t->color.v) ek_render_free_texture(r, t->resolved);
     ek_render_free_texture(r, t->color);
+    ek_render_free_texture(r, t->backdrop);
     ek_gpu_texture_destroy(gpu, t->depth);
     ek_gpu_texture_destroy(gpu, t->shadow);
   }
@@ -687,10 +718,12 @@ static bool ek_render3d_color_zero(ek_color_t c) {
 
 static void ek_render3d_material_record(ek_render_t *r, const ek_render_material_t *m, ek_render_material_slot_t *slot) {
   ek_color_t base = ek_render3d_color_zero(m->base_color) ? EK_WHITE : m->base_color;
+  f32 transmission = ek_clampf(m->transmission, 0.0f, 1.0f);
   u32 flags = (m->alpha == EK_RENDER_ALPHA_MASK ? EK_R3D_MATERIAL_MASK : 0u) |
               (m->alpha == EK_RENDER_ALPHA_BLEND ? EK_R3D_MATERIAL_BLEND : 0u) |
               (m->unlit ? EK_R3D_MATERIAL_UNLIT : 0u) | (m->double_sided ? EK_R3D_MATERIAL_DOUBLE_SIDED : 0u) |
-              (m->normal_texture.v ? EK_R3D_MATERIAL_NORMAL_MAP : 0u);
+              (m->normal_texture.v ? EK_R3D_MATERIAL_NORMAL_MAP : 0u) |
+              (transmission > 0.0f ? EK_R3D_MATERIAL_TRANSMISSIVE : 0u);
   ek_render_material_record_t rec = {0};
   ek_render3d_linear(r, base, 1.0f, rec.base);
   rec.base[3] = (f32)base.a / 255.0f;
@@ -701,11 +734,15 @@ static void ek_render3d_material_record(ek_render_t *r, const ek_render_material
   EK_MEM_COPY(&rec.params[2], &flags, sizeof(flags));
   rec.params[3] = m->normal_scale != 0.0f ? m->normal_scale : 1.0f;
   rec.params2[0] = m->occlusion_strength > 0.0f ? ek_clampf(m->occlusion_strength, 0.0f, 1.0f) : 1.0f;
-  slot->textures[EK_R3D_SLOT_BASE] = m->base_texture;
-  slot->textures[EK_R3D_SLOT_METAL_ROUGH] = m->metal_rough_texture;
-  slot->textures[EK_R3D_SLOT_NORMAL] = m->normal_texture;
-  slot->textures[EK_R3D_SLOT_OCCLUSION] = m->occlusion_texture;
-  slot->textures[EK_R3D_SLOT_EMISSIVE] = m->emissive_texture;
+  rec.params2[1] = transmission;
+  rec.params2[2] = m->ior > 0.0f ? m->ior : 1.5f;
+  rec.params2[3] = m->thickness > 0.0f ? m->thickness : 0.5f;
+  slot->textures[EK_R3D_TEX_BASE] = m->base_texture;
+  slot->textures[EK_R3D_TEX_METAL_ROUGH] = m->metal_rough_texture;
+  slot->textures[EK_R3D_TEX_NORMAL] = m->normal_texture;
+  slot->textures[EK_R3D_TEX_OCCLUSION] = m->occlusion_texture;
+  slot->textures[EK_R3D_TEX_EMISSIVE] = m->emissive_texture;
+  slot->textures[EK_R3D_TEX_TRANSMISSION] = m->transmission_texture;
   slot->flags = flags;
   slot->record = rec;
 }
@@ -763,7 +800,7 @@ void ek_render_scene_begin(ek_render_t *r, const ek_render_scene_desc_t *desc) {
   u32 h = scale < 1.0f ? EK_MAX((u32)((f32)vh * scale + 0.5f), 1u) : vh;
   u32 index = d->scene_count;
   ek_render_scene_t *s = &d->scenes[index];
-  *s = (ek_render_scene_t){ .desc = *desc, .view = r->main.s.view, .sun = -1 };
+  *s = (ek_render_scene_t){ .desc = *desc, .view = r->main.s.view, .lights = d->light_pool + (u64)index * EK_RENDER_MAX_LIGHTS, .sun = -1 };
   s->samples = desc->samples == 1 ? 1u : 4u;
   s->width = w;
   s->height = h;
@@ -1020,7 +1057,8 @@ static bool ek_render3d_targets(ek_render_t *r, ek_render_scene_targets_t *t, u3
   if (t->width == w && t->height == h && t->samples == samples && t->color.v) return true;
   if (t->resolved.v != t->color.v) ek_render_free_texture(r, t->resolved);
   ek_render_free_texture(r, t->color);
-  t->resolved = t->color = (ek_gpu_texture_h){0};
+  ek_render_free_texture(r, t->backdrop);
+  t->resolved = t->color = t->backdrop = (ek_gpu_texture_h){0};
   if (samples > 1) {
     t->color = ek_gpu_texture_create(gpu, &(ek_gpu_texture_desc_t){
       .width = w, .height = h, .format = EK_GPU_FORMAT_RGBA16_FLOAT, .usage = EK_GPU_TEXTURE_RENDER_TARGET, .samples = samples });
@@ -1153,6 +1191,7 @@ static void ek_render3d_keys(ek_render3d_t *d, ek_render3d_share_t *sh, ek_range
   ek_render3d_work_t *w = &d->work;
   u64 *out = w->tmp + range.min, *out_s = w->shadow_tmp + range.min * w->cap;
   u64 n = 0, ns = 0, meshes = 0, or_m = 0, and_m = ~(u64)0, or_s = 0, and_s = ~(u64)0;
+  u8 trans_scenes = 0;
   u32 mb = w->material_bits, hb = w->mesh_bits, vb = w->view_bits;
   u64 mat_mask = ((u64)1 << mb) - 1u, mesh_mask = ((u64)1 << hb) - 1u;
   for (u64 g = range.min; g < range.max; g++) {
@@ -1162,16 +1201,21 @@ static void ek_render3d_keys(ek_render3d_t *d, ek_render3d_share_t *sh, ek_range
     if (s->rank == UINT32_MAX || !d->meshes[p->inst.mesh].handle) continue; // no target, or the mesh destroyed since
     meshes++;
     u32 mflags = d->materials[p->inst.material].flags;
-    u64 mesh = p->inst.mesh & mesh_mask, material = p->inst.material & mat_mask;
+    bool transparent = (mflags & (EK_R3D_MATERIAL_BLEND | EK_R3D_MATERIAL_TRANSMISSIVE)) != 0;
+    u64 mesh = p->inst.mesh & mesh_mask;
+    // Bindless: draws batch across materials, so sort by cull state (1 bit) instead of material index.
+    u64 group = d->bindless ? ((mflags & EK_R3D_MATERIAL_DOUBLE_SIDED) ? 1u : 0u) : (p->inst.material & mat_mask);
     if (p->kind & EK_R3D_VISIBLE) {
-      u64 fields = (mflags & EK_R3D_MATERIAL_BLEND) ? (u64)1 << (16u + mb + hb) | (u64)(u16)~p->depth << (mb + hb) | material << hb | mesh
-                                                     : material << (hb + 16u) | mesh << 16 | p->depth;
+      if (mflags & EK_R3D_MATERIAL_TRANSMISSIVE) trans_scenes |= (u8)(1u << p->scene);
+      u64 fields = transparent ? (u64)1 << (16u + mb + hb) | (u64)(u16)~p->depth << (mb + hb) | group << hb | mesh
+                               : group << (hb + 16u) | mesh << 16 | p->depth;
       u64 key = ((u64)p->scene << (17u + mb + hb) | fields) << EK_R3D_PAYLOAD_BITS | g;
       out[n++] = key;
       or_m |= key;
       and_m &= key;
     }
-    if (s->shadows && !(p->inst.flags & EK_RENDER_MESH_NO_SHADOW) && !(mflags & (EK_R3D_MATERIAL_UNLIT | EK_R3D_MATERIAL_BLEND))) {
+    if (s->shadows && !(p->inst.flags & EK_RENDER_MESH_NO_SHADOW) &&
+        !(mflags & (EK_R3D_MATERIAL_UNLIT | EK_R3D_MATERIAL_BLEND | EK_R3D_MATERIAL_TRANSMISSIVE))) {
       ek_vec3_t c = { p->sphere[0], p->sphere[1], p->sphere[2] };
       for (u32 v = 0; v < s->view_count; v++) {
         const ek_render_shadow_view_t *sv = &s->views[v];
@@ -1188,7 +1232,7 @@ static void ek_render3d_keys(ek_render3d_t *d, ek_render3d_share_t *sh, ek_range
     }
   }
   *sh = (ek_render3d_share_t){ .n = n, .n_shadow = ns, .meshes = meshes, .or_main = or_m, .and_main = and_m,
-                               .or_shadow = or_s, .and_shadow = and_s };
+                               .or_shadow = or_s, .and_shadow = and_s, .trans_scenes = trans_scenes };
 }
 
 // The bits that order keys: where they differ, above the payload.
@@ -1202,19 +1246,29 @@ static u32 ek_render3d_key_view(const ek_render3d_work_t *w, u64 key) {
   return (u32)(key >> (EK_R3D_PAYLOAD_BITS + w->mesh_bits)) & ((1u << w->view_bits) - 1u);
 }
 
+static u32 ek_render3d_pipeline_key(u32 mflags) {
+  u32 blended = (mflags & (EK_R3D_MATERIAL_BLEND | EK_R3D_MATERIAL_TRANSMISSIVE)) ? 1u : 0u;
+  u32 cull = (mflags & EK_R3D_MATERIAL_DOUBLE_SIDED) ? 1u : 0u;
+  return blended * 2u + cull;
+}
+
 // Does sorted key b start a new run after a?
-static bool ek_render3d_breaks(const ek_render3d_work_t *w, u64 ka, u64 kb, bool shadow) {
+static bool ek_render3d_breaks(const ek_render3d_t *d, u64 ka, u64 kb, bool shadow) {
+  const ek_render3d_work_t *w = &d->work;
   const ek_render_packet_t *a = ek_render3d_keyed(w, ka), *b = ek_render3d_keyed(w, kb);
   if (a->scene != b->scene || a->inst.mesh != b->inst.mesh) return true;
   if (shadow) return ek_render3d_key_view(w, ka) != ek_render3d_key_view(w, kb);
+  if (d->bindless) {
+    return ek_render3d_pipeline_key(d->materials[a->inst.material].flags) != ek_render3d_pipeline_key(d->materials[b->inst.material].flags);
+  }
   return a->inst.material != b->inst.material || a->inst.flags >> EK_R3D_TEXTURE_SHIFT != b->inst.flags >> EK_R3D_TEXTURE_SHIFT;
 }
 
 // Run starts among sorted keys [range), written at out + range.min.
-static u64 ek_render3d_starts(const ek_render3d_work_t *w, const u64 *keys, ek_range_t range, bool shadow, u64 *out) {
+static u64 ek_render3d_starts(const ek_render3d_t *d, const u64 *keys, ek_range_t range, bool shadow, u64 *out) {
   u64 c = 0;
   for (u64 k = range.min; k < range.max; k++) {
-    if (k == 0 || ek_render3d_breaks(w, keys[k - 1u], keys[k], shadow)) out[range.min + c++] = k;
+    if (k == 0 || ek_render3d_breaks(d, keys[k - 1u], keys[k], shadow)) out[range.min + c++] = k;
   }
   return c;
 }
@@ -1250,7 +1304,7 @@ static void ek_render3d_make_runs(ek_render_t *r, ek_render3d_t *d, u32 lanes, b
       u32 view = shadow ? ek_render3d_key_view(w, keys[at]) : 0u;
       u32 texture = shadow ? 0u : p->inst.flags >> EK_R3D_TEXTURE_SHIFT;
       const ek_render_material_slot_t *ms = &d->materials[material];
-      u32 blended = (ms->flags & EK_R3D_MATERIAL_BLEND) ? 1u : 0u, cull = (ms->flags & EK_R3D_MATERIAL_DOUBLE_SIDED) ? 1u : 0u;
+      u32 pipeline = shadow ? 0u : ek_render3d_pipeline_key(ms->flags);
       while (at < end) {
         u32 count_run = (u32)EK_MIN(end - at, (u64)EK_R3D_RUN_MAX);
         ek_render_scene_t *s = &d->scenes[scene];
@@ -1262,7 +1316,7 @@ static void ek_render3d_make_runs(ek_render_t *r, ek_render3d_t *d, u32 lanes, b
           s->runs_count++;
         }
         d->runs[d->run_count++] = (ek_render_run_t){
-          .view = view, .mesh = mesh, .material = material, .texture = texture, .pipeline = shadow ? 0u : blended * 2u + cull,
+          .view = view, .mesh = mesh, .material = material, .texture = texture, .pipeline = pipeline,
           .count = count_run, .first = at, .slot = slots,
         };
         slots += ek_render3d_run_slots(count_run);
@@ -1291,7 +1345,7 @@ static void ek_render3d_make_runs(ek_render_t *r, ek_render3d_t *d, u32 lanes, b
 }
 
 // Copies sorted keys [range)'s instances into their runs.
-static void ek_render3d_gather(ek_render3d_t *d, ek_render3d_runs_t runs, const u64 *keys, ek_range_t range) {
+static void ek_render3d_gather(ek_render_t *r, ek_render3d_t *d, ek_render3d_runs_t runs, const u64 *keys, ek_range_t range) {
   if (range.min >= range.max || runs.first == runs.end) return;
   const ek_render3d_work_t *w = &d->work;
   // The run holding range.min: the last whose first is at or before it.
@@ -1315,6 +1369,17 @@ static void ek_render3d_gather(ek_render3d_t *d, ek_render3d_runs_t runs, const 
     ek_render_instance_t *o = &out[k - run->first];
     *o = ek_render3d_keyed(w, keys[k])->inst;
     o->mesh = vertex_first;
+    if (d->bindless) {
+      u32 ov = o->flags >> EK_R3D_TEXTURE_SHIFT;
+      if (ov) {
+        u32 h = r->attrs[ov - 1u].handle;
+        o->flags = h ? (0x80000000u | ek_render_texture_word(r, h, false)) : 0u;
+      } else {
+        o->flags = 0u;
+      }
+    } else {
+      o->flags = 0u;
+    }
   }
 }
 
@@ -1326,6 +1391,7 @@ static void ek_render3d_sort_work(ek_render_t *r, ek_render3d_t *d, u32 lane, u3
   if (wide) ek_lane_sync();
   // Each lane moves its keys next to the lanes' before it.
   u64 n = 0, ns = 0, at = 0, at_s = 0, or_m = 0, and_m = ~(u64)0, or_s = 0, and_s = ~(u64)0;
+  u8 trans_scenes = 0;
   for (u32 l = 0; l < lanes; l++) {
     const ek_render3d_share_t *sh = &w->share[l];
     if (l == lane) at = n, at_s = ns;
@@ -1333,6 +1399,7 @@ static void ek_render3d_sort_work(ek_render_t *r, ek_render3d_t *d, u32 lane, u3
     ns += sh->n_shadow;
     if (sh->n) or_m |= sh->or_main, and_m &= sh->and_main;
     if (sh->n_shadow) or_s |= sh->or_shadow, and_s &= sh->and_shadow;
+    trans_scenes |= sh->trans_scenes;
   }
   ek_range_t mine = ek_render3d_range(w->total, lane, lanes);
   EK_MEM_COPY(w->keys + at, w->tmp + mine.min, w->share[lane].n * sizeof(u64));
@@ -1343,6 +1410,7 @@ static void ek_render3d_sort_work(ek_render_t *r, ek_render3d_t *d, u32 lane, u3
     u64 meshes = 0;
     for (u32 l = 0; l < lanes; l++) meshes += w->share[l].meshes;
     r->stats.meshes = meshes;
+    for (u32 s = 0; s < d->scene_count; s++) d->scenes[s].has_transmission = (trans_scenes & (1u << s)) != 0;
   }
   if (wide) ek_lane_sync();
   u32 lo, hi, lo_s, hi_s;
@@ -1357,8 +1425,8 @@ static void ek_render3d_sort_work(ek_render_t *r, ek_render3d_t *d, u32 lane, u3
   }
   if (wide) ek_lane_sync(); // (the wide sort ends with one; tmp is free again everywhere)
   // Run starts, into the tmp arrays (free after the sort).
-  w->share[lane].starts = ek_render3d_starts(w, w->keys, ek_render3d_range(n, lane, lanes), false, w->tmp);
-  w->share[lane].starts_shadow = ek_render3d_starts(w, w->shadow_keys, ek_render3d_range(ns, lane, lanes), true, w->shadow_tmp);
+  w->share[lane].starts = ek_render3d_starts(d, w->keys, ek_render3d_range(n, lane, lanes), false, w->tmp);
+  w->share[lane].starts_shadow = ek_render3d_starts(d, w->shadow_keys, ek_render3d_range(ns, lane, lanes), true, w->shadow_tmp);
   if (wide) ek_lane_sync();
   if (lane == 0) {
     d->runs = EK_PUSH_ARRAY_NO_ZERO(d->frame, ek_render_run_t, n + ns + 1u);
@@ -1367,8 +1435,8 @@ static void ek_render3d_sort_work(ek_render_t *r, ek_render3d_t *d, u32 lane, u3
     ek_render3d_make_runs(r, d, lanes, true);
   }
   if (wide) ek_lane_sync();
-  ek_render3d_gather(d, w->main_runs, w->keys, ek_render3d_range(n, lane, lanes));
-  ek_render3d_gather(d, w->shadow_runs, w->shadow_keys, ek_render3d_range(ns, lane, lanes));
+  ek_render3d_gather(r, d, w->main_runs, w->keys, ek_render3d_range(n, lane, lanes));
+  ek_render3d_gather(r, d, w->shadow_runs, w->shadow_keys, ek_render3d_range(ns, lane, lanes));
 }
 
 // Every lane, after the frame's narrow start (ek_render_frame): the wide part
@@ -1385,6 +1453,15 @@ static void ek_render3d_prepare_wide(ek_render_t *r, ek_render3d_t *d) {
   }
 }
 
+static u32 ek_render3d_raw_word(ek_gpu_t *gpu, ek_gpu_texture_h tex, ek_gpu_sampler_h smp) {
+  return ek_gpu_texture_index(gpu, tex) | ek_gpu_sampler_index(gpu, smp) << 16;
+}
+
+static u32 ek_render3d_mat_word(ek_render_t *r, ek_render3d_t *d, ek_gpu_texture_h tex, bool is_normal) {
+  if (!tex.v || r->attrs[ek_handle_index(tex.v)].handle != tex.v) tex = is_normal ? d->flat_normal : r->white;
+  return ek_render_texture_word(r, tex.v, false);
+}
+
 // Lane 0, in ek_render_frame once the targets are known and before any pass.
 static void ek_render3d_prepare(ek_render_t *r, ek_render3d_t *d) {
   if (!d || !d->ok || !d->scene_count || !r->cmd) return;
@@ -1392,11 +1469,24 @@ static void ek_render3d_prepare(ek_render_t *r, ek_render3d_t *d) {
   ek_arena_clear(d->frame);
   d->run_count = 0;
 
-  // Materials, every scene's lights.
+  // Materials (with fresh bindless texture words on Vulkan).
   u64 mat_bytes = (u64)d->material_high * sizeof(ek_render_material_record_t);
   ek_gpu_transient_t mats = ek_gpu_transient_alloc(r->cmd, mat_bytes);
   if (!mats.data) return;
-  for (u32 i = 0; i < d->material_high; i++) ((ek_render_material_record_t *)mats.data)[i] = d->materials[i].record;
+  ek_render_material_record_t *mat_out = mats.data;
+  for (u32 i = 0; i < d->material_high; i++) {
+    ek_render_material_record_t rec = d->materials[i].record;
+    if (d->bindless) {
+      const ek_gpu_texture_h *t = d->materials[i].textures;
+      rec.tex[0] = ek_render3d_mat_word(r, d, t[EK_R3D_TEX_BASE], false);
+      rec.tex[1] = ek_render3d_mat_word(r, d, t[EK_R3D_TEX_METAL_ROUGH], false);
+      rec.tex[2] = ek_render3d_mat_word(r, d, t[EK_R3D_TEX_NORMAL], true);
+      rec.tex[3] = ek_render3d_mat_word(r, d, t[EK_R3D_TEX_OCCLUSION], false);
+      rec.tex2[0] = ek_render3d_mat_word(r, d, t[EK_R3D_TEX_EMISSIVE], false);
+      rec.tex2[1] = ek_render3d_mat_word(r, d, t[EK_R3D_TEX_TRANSMISSION], false);
+    }
+    mat_out[i] = rec;
+  }
   d->materials_first = (u32)(mats.offset / 16u);
 
   // The packets in program order: each lane's are in order already; merge.
@@ -1507,7 +1597,19 @@ static void ek_render3d_prepare(ek_render_t *r, ek_render3d_t *d) {
       s->rank = UINT32_MAX;
       continue;
     }
-    EK_MEM_COPY(table[EK_R3D_DATA_LIGHTS], s->lights, (u64)s->light_count * sizeof(ek_render_light_record_t));
+    u32 uniform_lights = EK_MIN(s->light_count, EK_R3D_UNIFORM_LIGHTS);
+    EK_MEM_COPY(table[EK_R3D_DATA_LIGHTS], s->lights, (u64)uniform_lights * sizeof(ek_render_light_record_t));
+    u32 extra_first = 0;
+    if (s->light_count > EK_R3D_UNIFORM_LIGHTS) {
+      u32 extra_count = s->light_count - EK_R3D_UNIFORM_LIGHTS;
+      ek_gpu_transient_t extra = ek_gpu_transient_alloc(r->cmd, (u64)extra_count * sizeof(ek_render_light_record_t));
+      if (extra.data) {
+        EK_MEM_COPY(extra.data, s->lights + EK_R3D_UNIFORM_LIGHTS, (u64)extra_count * sizeof(ek_render_light_record_t));
+        extra_first = (u32)(extra.offset / 16u);
+      } else {
+        s->light_count = EK_R3D_UNIFORM_LIGHTS;
+      }
+    }
     // Lines in program order: depth-tested first, then those on top.
     f32 *lt = lines.data, *top = (f32 *)lines.data + (u64)s->lines * 8u;
     for (u64 g = 0; g < line_total && line_count; g++) {
@@ -1531,6 +1633,11 @@ static void ek_render3d_prepare(ek_render_t *r, ek_render3d_t *d) {
     ek_mat4_t inv_view = ek_mat4_invert_affine(s->desc.view);
     ek_vec3_t forward = ek_vec3_normalize(ek_mat4_transform_dir(inv_view, (ek_vec3_t){ 0, 0, -1 }));
     f32 last = s->cascades ? s->splits[s->cascades - 1u] : 0.0f;
+    u32 env_word = d->bindless ? (env ? ek_render3d_raw_word(r->gpu, env->texture, d->environment_sampler)
+                                      : ek_render_texture_word(r, r->white.v, false))
+                               : 0u;
+    u32 shadow_word = d->bindless && s->shadows ? ek_render3d_raw_word(r->gpu, tg->shadow, d->shadow_sampler) : 0u;
+    u32 backdrop_word = d->bindless ? ek_render_texture_word(r, r->white.v, true) : 0u;
     ek_render_scene_uniform_t u = {
       .view_proj = s->view_proj,
       .camera = { s->camera.x, s->camera.y, s->camera.z, s->desc.exposure > 0.0f ? s->desc.exposure : 1.0f },
@@ -1539,9 +1646,12 @@ static void ek_render3d_prepare(ek_render_t *r, ek_render3d_t *d) {
       .ground = { ground[0], ground[1], ground[2], 0.0f },
       .viewport = { (f32)s->width, (f32)s->height, 1.0f / (f32)s->width, 1.0f / (f32)s->height },
       .atlas = { s->shadows ? 1.0f / (f32)tg->shadow_width : 0.0f, s->shadows ? 1.0f / (f32)tg->shadow_height : 0.0f, last, 0.0f },
-      .info = { s->light_count, EK_R3D_DATA_LIGHTS, d->materials_first, s->shadows ? EK_R3D_SCENE_SHADOWS : 0u },
+      .info = { s->light_count, extra_first, d->materials_first, s->shadows ? EK_R3D_SCENE_SHADOWS : 0u },
       .info2 = { (u32)(lines.offset / 16u), EK_R3D_DATA_VIEWS, s->cascades, env ? EK_R3D_DATA_ENV + 1u : 0u },
     };
+    EK_MEM_COPY(&u.sky[3], &env_word, sizeof(env_word));
+    EK_MEM_COPY(&u.ground[3], &shadow_word, sizeof(shadow_word));
+    EK_MEM_COPY(&u.atlas[3], &backdrop_word, sizeof(backdrop_word));
     for (u32 c = 0; c < s->cascades; c++) u.splits[c] = s->splits[c];
     for (u32 c = s->cascades; c < EK_R3D_MAX_CASCADES; c++) u.splits[c] = last;
     EK_MEM_COPY(s->uniform.data, &u, sizeof(u));
@@ -1568,7 +1678,7 @@ static void ek_render3d_prepare(ek_render_t *r, ek_render3d_t *d) {
   for (u32 i = 0; i < d->scene_count; i++) cap = EK_MAX(cap, (u64)d->scenes[i].view_count);
   w->total = total;
   w->cap = cap;
-  w->material_bits = EK_MIN(materials_or ? 64u - EK_CLZ64(materials_or) : 0u, 10u);
+  w->material_bits = d->bindless ? 1u : EK_MIN(materials_or ? 64u - EK_CLZ64(materials_or) : 0u, 10u);
   w->mesh_bits = EK_MIN(meshes_or ? 64u - EK_CLZ64(meshes_or) : 0u, 12u);
   w->view_bits = cap > 1 ? 64u - EK_CLZ64(cap - 1u) : 0u;
   w->keys = EK_PUSH_ARRAY_NO_ZERO(d->frame, u64, total + 1u);
@@ -1587,10 +1697,13 @@ static void ek_render3d_prepare(ek_render_t *r, ek_render3d_t *d) {
   r->stats.prepare3d_ns = ek_platform_time_ns() - t0;
 }
 
-// Binds group 1 for a material (its textures, the base one replaced when a
-// draw asks; missing ones white, or flat for normals) with the shadow map.
+// Binds group 1 for a material (8-slot mode; in bindless mode binds the arrays once).
 static void ek_render3d_bind(ek_render_t *r, ek_render3d_t *d, ek_gpu_cmd_t *cmd, u32 material, u32 texture, ek_gpu_texture_h shadow,
-                             ek_gpu_texture_h environment) {
+                             ek_gpu_texture_h environment, ek_gpu_texture_h backdrop) {
+  if (d->bindless) {
+    ek_gpu_bind_bindless(cmd);
+    return;
+  }
   ek_gpu_texture_bindings_t b = { .depth = shadow, .depth_sampler = d->shadow_sampler };
   for (u32 s = 0; s < EK_GPU_TEXTURE_SLOTS; s++) {
     if (s == EK_R3D_SLOT_ENVIRONMENT && environment.v) {
@@ -1598,7 +1711,15 @@ static void ek_render3d_bind(ek_render_t *r, ek_render3d_t *d, ek_gpu_cmd_t *cmd
       b.samplers[s] = d->environment_sampler;
       continue;
     }
-    ek_gpu_texture_h tex = s < EK_R3D_MATERIAL_SLOTS ? d->materials[material].textures[s] : (ek_gpu_texture_h){0};
+    if (s == EK_R3D_SLOT_BACKDROP) {
+      ek_gpu_texture_h bg = backdrop.v ? backdrop : r->white;
+      b.textures[s] = bg;
+      b.samplers[s] = r->samplers[EK_GPU_FILTER_LINEAR][EK_GPU_WRAP_CLAMP];
+      continue;
+    }
+    ek_gpu_texture_h tex = {0};
+    if (s <= EK_R3D_SLOT_EMISSIVE) tex = d->materials[material].textures[s];
+    else if (s == EK_R3D_SLOT_TRANSMISSION) tex = d->materials[material].textures[EK_R3D_TEX_TRANSMISSION];
     if (s == EK_R3D_SLOT_BASE && texture) tex = (ek_gpu_texture_h){ r->attrs[texture - 1u].handle };
     if (!tex.v || r->attrs[ek_handle_index(tex.v)].handle != tex.v) tex = s == EK_R3D_SLOT_NORMAL ? d->flat_normal : r->white;
     b.textures[s] = tex;
@@ -1608,18 +1729,20 @@ static void ek_render3d_bind(ek_render_t *r, ek_render3d_t *d, ek_gpu_cmd_t *cmd
 }
 
 static void ek_render3d_draw_runs(ek_render_t *r, ek_render3d_t *d, ek_gpu_cmd_t *cmd, ek_gpu_transient_t uniform, u32 first,
-                                  u32 count, ek_gpu_texture_h shadow, ek_gpu_texture_h environment, u32 samples, bool shadow_pass) {
+                                  u32 count, ek_gpu_texture_h shadow, ek_gpu_texture_h environment, ek_gpu_texture_h backdrop,
+                                  u32 samples, bool shadow_pass) {
   u32 mesh = UINT32_MAX, material = UINT32_MAX, texture = UINT32_MAX, pipeline = UINT32_MAX;
+  if (!shadow_pass && d->bindless && count) ek_gpu_bind_bindless(cmd);
   for (u32 i = first; i < first + count; i++) {
     const ek_render_run_t *run = &d->runs[i];
     if (!shadow_pass && run->pipeline != pipeline) {
       pipeline = run->pipeline;
       ek_gpu_set_pipeline(cmd, d->mesh_pipelines[samples > 1][pipeline >> 1][pipeline & 1u]);
     }
-    if (!shadow_pass && (run->material != material || run->texture != texture)) {
+    if (!shadow_pass && !d->bindless && (run->material != material || run->texture != texture)) {
       material = run->material;
       texture = run->texture;
-      ek_render3d_bind(r, d, cmd, material, texture, shadow, environment);
+      ek_render3d_bind(r, d, cmd, material, texture, shadow, environment, backdrop);
     }
     const ek_render_mesh_t *m = &d->meshes[run->mesh];
     if (run->mesh != mesh) {
@@ -1654,37 +1777,79 @@ static void ek_render3d_record(ek_render_t *r, ek_render3d_t *d, ek_gpu_cmd_t *c
           const ek_render_shadow_view_t *sv = &s->views[v];
           ek_gpu_set_viewport(cmd, (s32)sv->x, (s32)sv->y, sv->size, sv->size);
           ek_gpu_set_scissor(cmd, (s32)sv->x, (s32)sv->y, sv->size, sv->size);
-          ek_render3d_draw_runs(r, d, cmd, sv->uniform, at, stop - at, shadow, (ek_gpu_texture_h){0}, 1, true);
+          ek_render3d_draw_runs(r, d, cmd, sv->uniform, at, stop - at, shadow, (ek_gpu_texture_h){0}, (ek_gpu_texture_h){0}, 1, true);
           at = stop;
         }
       }
       ek_gpu_pass_end(cmd);
     }
+    bool trans = s->has_transmission;
+    if (trans && !tg->backdrop.v) {
+      tg->backdrop = ek_render_make_texture_format(r, tg->width, tg->height, true, EK_GPU_FORMAT_RGBA16_FLOAT);
+      if (!tg->backdrop.v) trans = false;
+    }
+    if (trans && d->bindless) {
+      u32 bw = ek_render_texture_word(r, tg->backdrop.v, true);
+      ek_render_scene_uniform_t *su = s->uniform.data;
+      EK_MEM_COPY(&su->atlas[3], &bw, sizeof(bw));
+    }
     ek_gpu_pass_begin(cmd, &(ek_gpu_pass_desc_t){
       .colors[0] = { .texture = tg->color, .load = EK_GPU_LOAD_CLEAR,
-                     .store = s->samples > 1 ? EK_GPU_STORE_DONT_CARE : EK_GPU_STORE_STORE,
+                     .store = trans || s->samples <= 1 ? EK_GPU_STORE_STORE : EK_GPU_STORE_DONT_CARE,
                      .resolve = s->samples > 1 ? tg->resolved : (ek_gpu_texture_h){0} },
       .color_count = 1,
-      .depth = { .texture = tg->depth, .load = EK_GPU_LOAD_CLEAR, .store = EK_GPU_STORE_DONT_CARE, .clear = 0.0f },
+      .depth = { .texture = tg->depth, .load = EK_GPU_LOAD_CLEAR,
+                 .store = trans ? EK_GPU_STORE_STORE : EK_GPU_STORE_DONT_CARE, .clear = 0.0f },
     });
     const ek_render_environment_t *env = ek_render3d_environment(d, s);
     ek_gpu_texture_h env_texture = env ? env->texture : (ek_gpu_texture_h){0};
+    ek_gpu_texture_h backdrop = {0};
     // Opaque runs, then the sky behind them (a full-screen triangle at the far plane, shaded only where
-    // nothing is), then the blended runs over both. Runs sort opaque first (the blended bit leads the key).
+    // nothing is), then the blended/transmissive runs over both. Runs sort opaque first.
     u32 opaque = 0;
     while (opaque < s->runs_count && !(d->runs[s->runs_first + opaque].pipeline >> 1)) opaque++;
-    ek_render3d_draw_runs(r, d, cmd, s->uniform, s->runs_first, opaque, shadow, env_texture, s->samples, false);
+    ek_render3d_draw_runs(r, d, cmd, s->uniform, s->runs_first, opaque, shadow, env_texture, backdrop, s->samples, false);
     if (env && s->desc.sky) {
-      ek_render3d_bind(r, d, cmd, 0, 0, shadow, env_texture);
+      ek_render3d_bind(r, d, cmd, 0, 0, shadow, env_texture, backdrop);
       ek_gpu_set_pipeline(cmd, d->sky_pipelines[s->samples > 1]);
       ek_gpu_bind(cmd, s->uniform, (ek_gpu_transient_t){0});
       ek_gpu_draw(cmd, 3, 1, 0, 0);
       r->stats.draws3d++;
     }
-    ek_render3d_draw_runs(r, d, cmd, s->uniform, s->runs_first + opaque, s->runs_count - opaque, shadow, env_texture,
+    if (trans) {
+      // Snapshot the resolved opaque + sky image into tg->backdrop so see-through glass can refract it.
+      ek_gpu_pass_end(cmd);
+      ek_gpu_transient_t copy_u = ek_gpu_transient_alloc(cmd, sizeof(ek_render_scene_uniform_t));
+      if (copy_u.data) {
+        ek_render_scene_uniform_t cu = {0};
+        if (d->bindless) {
+          u32 rw = ek_render_texture_word(r, tg->resolved.v, true);
+          EK_MEM_COPY(&cu.atlas[3], &rw, sizeof(rw));
+        }
+        EK_MEM_COPY(copy_u.data, &cu, sizeof(cu));
+        ek_gpu_pass_begin(cmd, &(ek_gpu_pass_desc_t){
+          .colors[0] = { .texture = tg->backdrop, .load = EK_GPU_LOAD_DONT_CARE, .store = EK_GPU_STORE_STORE },
+          .color_count = 1,
+        });
+        ek_render3d_bind(r, d, cmd, 0, 0, shadow, env_texture, tg->resolved);
+        ek_gpu_set_pipeline(cmd, d->copy_pipeline);
+        ek_gpu_bind(cmd, copy_u, (ek_gpu_transient_t){0});
+        ek_gpu_draw(cmd, 3, 1, 0, 0);
+        ek_gpu_pass_end(cmd);
+        backdrop = tg->backdrop;
+      }
+      ek_gpu_pass_begin(cmd, &(ek_gpu_pass_desc_t){
+        .colors[0] = { .texture = tg->color, .load = EK_GPU_LOAD_LOAD,
+                       .store = s->samples > 1 ? EK_GPU_STORE_DONT_CARE : EK_GPU_STORE_STORE,
+                       .resolve = s->samples > 1 ? tg->resolved : (ek_gpu_texture_h){0} },
+        .color_count = 1,
+        .depth = { .texture = tg->depth, .load = EK_GPU_LOAD_LOAD, .store = EK_GPU_STORE_DONT_CARE },
+      });
+    }
+    ek_render3d_draw_runs(r, d, cmd, s->uniform, s->runs_first + opaque, s->runs_count - opaque, shadow, env_texture, backdrop,
                           s->samples, false);
     if (s->lines || s->lines_top) {
-      ek_render3d_bind(r, d, cmd, 0, 0, shadow, env_texture);
+      ek_render3d_bind(r, d, cmd, 0, 0, shadow, env_texture, backdrop);
       ek_render_scene_uniform_t *lu = s->lines_uniform.data;
       if (s->lines) {
         ek_gpu_set_pipeline(cmd, d->line_pipelines[s->samples > 1][0]);

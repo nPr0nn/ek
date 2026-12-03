@@ -171,6 +171,19 @@ done
 check "18 3d on 1, 4 and all lanes, same pixels (every step)" "[[ $same18 == 1 ]]"
 check "18 each step changes the picture" "! cmp -s $TMP/s18_1_a.png $TMP/s18_1_b.png && ! cmp -s $TMP/s18_1_b.png $TMP/s18_1_c.png && ! cmp -s $TMP/s18_1_c.png $TMP/s18_1_d.png && ! cmp -s $TMP/s18_1_d.png $TMP/s18_1_e.png && ! cmp -s $TMP/s18_1_e.png $TMP/s18_1_f.png"
 
+# 18 again with bindless off (8 slots, as on WebGPU), plus 16 materials (key 8) and 96 lights (key 9): same pixels.
+sed "s#SHOT#$TMP/s18_slots#" tests/automation/18_3d.ekin > "$TMP/18_slots.ekin"
+EK_BINDLESS=0 EK_LANES=$ALL EK_HEADLESS=1 EK_REPLAY="$TMP/18_slots.ekin" "$OUT/18_3d" > "$TMP/18_slots.log" 2>&1
+same18_slots=1
+for shot in a b c d e f; do cmp -s "$TMP/s18_1_$shot.png" "$TMP/s18_slots_$shot.png" || same18_slots=0; done
+check "18 3d bindless and 8 slots, same pixels (every step)" "[[ $same18_slots == 1 ]] && ! grep -qiE 'error|validation|sanitizer' $TMP/18_slots.log"
+for mode in bindless slots; do
+  bval=$([[ $mode == bindless ]] && echo 1 || echo 0)
+  printf '%s\n' '0 resize 1280 720' '0 scale 1' '0 key H' '5 key 8' "10 screenshot \"$TMP/s18_${mode}_mats.png\"" '12 key 9' '13 key 9' '14 key 9' "18 screenshot \"$TMP/s18_${mode}_lights.png\"" '20 quit' > "$TMP/18_ext_${mode}.ekin"
+  EK_BINDLESS=$bval EK_LANES=$ALL EK_HEADLESS=1 EK_REPLAY="$TMP/18_ext_${mode}.ekin" "$OUT/18_3d" > "$TMP/18_ext_${mode}.log" 2>&1
+done
+check "18 3d 16 materials and 96 lights, bindless and 8 slots, same pixels" "[[ -s $TMP/s18_bindless_lights.png ]] && ! grep -qiE 'error|validation|sanitizer' $TMP/18_ext_bindless.log && ! grep -qiE 'error|validation|sanitizer' $TMP/18_ext_slots.log && cmp -s $TMP/s18_bindless_mats.png $TMP/s18_slots_mats.png && cmp -s $TMP/s18_bindless_lights.png $TMP/s18_slots_lights.png && ! cmp -s $TMP/s18_bindless_mats.png $TMP/s18_bindless_lights.png"
+
 # 17: the same UI as a game menu with its own skin, driven by a gamepad only (focus moves skipping a disabled
 # button, south presses, the shoulders switch tabs, the d-pad moves a slider, east goes back).
 for i in 1 2; do
@@ -307,6 +320,9 @@ done
 check "28 model loads and runs clean" "[[ -s $TMP/s28_1_b.png ]] && ! grep -qiE 'error|validation|sanitizer|warn|load' $TMP/28_1.log"
 check "28 model on 1 and all lanes, same pixels" "cmp -s $TMP/s28_1_a.png $TMP/s28_2_a.png && cmp -s $TMP/s28_1_b.png $TMP/s28_2_b.png"
 check "28 a drag, the shadows and the sky change the picture" "! cmp -s $TMP/s28_1_a.png $TMP/s28_1_b.png"
+sed "s#SHOT#$TMP/s28_slots#" tests/automation/28_model.ekin > "$TMP/28_slots.ekin"
+EK_BINDLESS=0 EK_LANES=$ALL EK_HEADLESS=1 EK_REPLAY="$TMP/28_slots.ekin" "$OUT/28_model" > "$TMP/28_slots.log" 2>&1
+check "28 model bindless and 8 slots, same pixels" "[[ -s $TMP/s28_slots_b.png ]] && ! grep -qiE 'error|validation|sanitizer|warn' $TMP/28_slots.log && cmp -s $TMP/s28_1_a.png $TMP/s28_slots_a.png && cmp -s $TMP/s28_1_b.png $TMP/s28_slots_b.png"
 
 # Native Wayland, on a headless Weston when it is installed (nothing shows): the default on a Wayland session; the
 # window opens and presents, a replay gives the headless run's pixels, a scaled output doubles the window's pixels

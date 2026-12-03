@@ -1189,6 +1189,10 @@ typedef struct {
   f32 emissive_strength;
   ek_alpha_mode_t alpha;
   f32 alpha_cutoff;        // EK_ALPHA_MASK: 0 counts as 0.5
+  f32 transmission;        // 0 (opaque) .. 1 (see-through glass refracting the scene behind)
+  f32 ior;                 // index of refraction (glass: 1.5, water: 1.33); 0 counts as 1.5
+  f32 thickness;           // refraction thickness in world units; 0 counts as 0.5
+  ek_texture_t transmission_texture; // linear; red multiplies transmission (glTF KHR_materials_transmission)
   bool double_sided;       // both faces drawn and lit
   bool unlit;              // the colour as it is: no lights, no shadows
 } ek_material_config_t;

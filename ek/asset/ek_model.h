@@ -24,7 +24,7 @@
 // here are linear, as glTF has them.
 
 #define EK_MODEL_MAGIC 0x314D4B45u // "EKM1"
-#define EK_MODEL_VERSION 1u
+#define EK_MODEL_VERSION 2u
 
 typedef struct {
   u32 magic, version;
@@ -81,6 +81,7 @@ enum {
   EK_MODEL_TEX_NORMAL,
   EK_MODEL_TEX_OCCLUSION,
   EK_MODEL_TEX_EMISSIVE,
+  EK_MODEL_TEX_TRANSMISSION,
   EK_MODEL_TEX_COUNT,
 };
 
@@ -91,9 +92,11 @@ typedef struct {
   f32 metallic, roughness;
   f32 normal_scale, occlusion_strength;
   f32 alpha_cutoff;
+  f32 transmission, ior, thickness;
   u8 alpha;          // EK_MODEL_ALPHA_*
   u8 double_sided, unlit;
   u8 pad;
+  u32 pad2;
   ek_model_texture_t textures[EK_MODEL_TEX_COUNT];
 } ek_model_material_t;
 
@@ -109,7 +112,7 @@ typedef struct {
 } ek_model_image_t;
 
 _Static_assert(sizeof(ek_model_header_t) == 128, "the model header is 128 bytes");
-_Static_assert(sizeof(ek_model_primitive_t) == 48 && sizeof(ek_model_node_t) == 80 && sizeof(ek_model_material_t) == 96 &&
+_Static_assert(sizeof(ek_model_primitive_t) == 48 && sizeof(ek_model_node_t) == 80 && sizeof(ek_model_material_t) == 120 &&
                sizeof(ek_model_image_t) == 24, "model records have no hidden padding");
 
 // A loaded file seen in place: pointers into its bytes.

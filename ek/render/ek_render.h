@@ -323,7 +323,7 @@ typedef struct { u32 v; } ek_render_environment_h; // 0: none (the scene's hemis
 #define EK_RENDER_MAX_MESHES 4096u
 #define EK_RENDER_MAX_MATERIALS 1024u
 #define EK_RENDER_MAX_ENVIRONMENTS 16u
-#define EK_RENDER_MAX_LIGHTS 64u     // per scene
+#define EK_RENDER_MAX_LIGHTS 1024u   // per scene (first 64 in uniform constant cache, rest in frame memory)
 #define EK_RENDER_MAX_SCENES 8u      // per frame
 #define EK_RENDER_MESH_BYTES EK_MB(64) // every mesh's vertices (32 bytes each) and indices (4)
 
@@ -362,6 +362,10 @@ typedef struct {
   f32 emissive_strength;
   ek_render_alpha_t alpha;
   f32 alpha_cutoff;               // MASK: 0 counts as 0.5
+  f32 transmission;               // 0..1: see-through glass refracting the scene behind
+  f32 ior;                        // index of refraction; 0 counts as 1.5
+  f32 thickness;                  // refraction thickness in world units; 0 counts as 0.5
+  ek_gpu_texture_h transmission_texture; // linear; red multiplies transmission
   bool double_sided;              // no back-face culling, the back lit as a front
   bool unlit;                     // base colour as it is: no lighting, no shadows
 } ek_render_material_t;

@@ -137,6 +137,10 @@ ek_model_t ek_model_load(ek_t *e, const char *path) {
                : src->alpha == EK_MODEL_ALPHA_BLEND ? EK_RENDER_ALPHA_BLEND
                                                    : EK_RENDER_ALPHA_OPAQUE,
       .alpha_cutoff = src->alpha_cutoff,
+      .transmission = src->transmission,
+      .ior = src->ior,
+      .thickness = src->thickness,
+      .transmission_texture = ek_model_texture(e, m, &v, file, src->textures[EK_MODEL_TEX_TRANSMISSION], true),
       .double_sided = src->double_sided != 0,
       .unlit = src->unlit != 0,
     };

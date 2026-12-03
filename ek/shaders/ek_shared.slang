@@ -39,6 +39,7 @@
 #define EK_BINDLESS_SAMPLERS 64
 #define EK_BINDLESS_TEXTURE_ARRAY [[vk::binding(0, 1)]] Texture2D
 #define EK_BINDLESS_SAMPLER_ARRAY [[vk::binding(1, 1)]] SamplerState
+#define EK_BINDLESS_COMPARE_SAMPLER_ARRAY [[vk::binding(2, 1)]] SamplerComparisonState
 
 // Clip space is y-up with depth 0..1 on every backend (the Vulkan backend
 // flips its viewport). Screen space is pixels from the top left, y down.

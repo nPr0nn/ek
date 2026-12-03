@@ -1,15 +1,16 @@
 // The 3D renderer's shader (ek/render/ek_render_mesh.c): meshes with glTF's
-// metallic-roughness PBR and a directional shadow map, the shadow pass and
-// debug lines, into a scene's HDR image (sprite.slang's KIND_SCENE tonemaps it
-// into the 2D pass).
+// metallic-roughness PBR, see-through transmission, up to 1024 lights (first 64
+// in the scene uniform's constant cache, the rest in frame memory), shadow atlas,
+// sky, backdrop copy and debug lines, into a scene's HDR image (sprite.slang's
+// KIND_SCENE tonemaps it into the 2D pass).
 //
 // Vertices are pulled from global buffer 1 (every mesh's, 32 bytes each,
 // from the instance's vertex_base: draws pass no base vertex);
 // instances (80 bytes) come per draw through the storage binding; materials,
-// lights and lines are records of float4s in the frame's transient memory,
-// found from offsets in the scene uniform. Colours arrive as sRGB bytes with
-// straight alpha and are made linear here; the HDR target holds linear,
-// premultiplied colour, alpha 0 where nothing was drawn.
+// overflow lights and lines are records of float4s in the frame's transient
+// memory, found from offsets in the scene uniform. Built twice on Vulkan:
+// 8 slots (WebGPU and EK_BINDLESS=0) and -DEK_BINDLESS (descriptor indexing,
+// batching draws across materials).
 #include "ek_shared.slang"
 
 // Must match ek_render_scene_uniform_t.
@@ -17,20 +18,22 @@ struct Scene {
   float4x4 view_proj; // the camera's (a shadow view's in the shadow pass)
   float4 camera;      // xyz: position; w: exposure
   float4 forward;     // xyz: the camera's forward; w: the view depth where the sun's shadows start fading out
-  float4 sky;         // rgb: ambient from above (linear)
-  float4 ground;      // rgb: ambient from below
+  float4 sky;         // rgb: ambient from above (linear); w: bindless env texture|sampler word (bits)
+  float4 ground;      // rgb: ambient from below; w: bindless shadow texture|sampler word (bits)
   float4 viewport;    // width, height, 1 / width, 1 / height
   float4 splits;      // the cascades' far ends (view depth)
-  float4 atlas;       // xy: the shadow atlas's texel in uv; z: where the sun's shadows end (view depth)
-  uint4 info;         // x: lights, y: their first float4 in frame memory, z: materials' first, w: flags
+  float4 atlas;       // xy: shadow atlas texel in uv; z: where sun shadows end; w: bindless backdrop word (bits)
+  uint4 info;         // x: lights, y: overflow lights' first float4 (frame memory, >= 64), z: materials' first, w: flags
   uint4 info2;        // x: lines' first float4 (frame memory); y: shadow views' first float4 (data); z: the sun's
                       // cascades; w: the environment record's first float4 (data) + 1 (0: none, the sky/ground pair lights)
   // What every lit pixel reads (ek_render_mesh.c's EK_R3D_DATA_*): the
-  // environment's record, the shadow views, the lights. Only the main pass's
-  // uniform has it: the shadow and line passes' are the header alone.
+  // environment's record, the shadow views, the first 64 lights. Only the main
+  // pass's uniform has it: the shadow, copy and line passes' are the header alone.
   float4 data[440];
 };
 static const uint SCENE_SHADOWS = 1u;
+static const uint DATA_LIGHTS = 184u;    // EK_R3D_DATA_LIGHTS (16 + 28 * 6)
+static const uint UNIFORM_LIGHTS = 64u;  // EK_R3D_UNIFORM_LIGHTS
 
 // Must match ek_render_instance_t.
 struct Instance {
@@ -38,16 +41,18 @@ struct Instance {
   float4 uv_rect;    // uv * zw + xy
   uint material;     // index into the frame's material table
   uint tint;         // sRGB RGBA bytes, straight alpha
-  uint flags;
-  uint vertex_base; // the mesh's first vertex in the mesh buffer
+  uint flags;        // bindless: 0x80000000 | (tex | smp << 16) when overriding base texture; else 0
+  uint vertex_base;  // the mesh's first vertex in the mesh buffer
 };
 
-// Material records: 4 float4s (ek_render_material_record_t).
+// Material records: 6 float4s (ek_render_material_record_t).
+static const uint MATERIAL_FLOAT4S = 6u;
 static const uint MATERIAL_MASK = 2u; // (1: unused)
 static const uint MATERIAL_BLEND = 4u;
 static const uint MATERIAL_UNLIT = 8u;
 static const uint MATERIAL_DOUBLE_SIDED = 16u;
 static const uint MATERIAL_NORMAL_MAP = 32u;
+static const uint MATERIAL_TRANSMISSIVE = 64u;
 
 // Light records: 4 float4s (ek_render_light_record_t).
 static const uint LIGHT_DIRECTIONAL = 0u;
@@ -58,6 +63,22 @@ EK_UNIFORM(Scene) scene;
 EK_STORAGE(Instance) instances;
 EK_FRAME_STORAGE(float4) frame;
 EK_GLOBAL_STORAGE_1(uint4) vertices; // two per vertex
+
+#ifdef EK_BINDLESS
+EK_BINDLESS_TEXTURE_ARRAY textures[EK_BINDLESS_TEXTURES];
+EK_BINDLESS_SAMPLER_ARRAY samplers[EK_BINDLESS_SAMPLERS];
+EK_BINDLESS_COMPARE_SAMPLER_ARRAY cmp_samplers[EK_BINDLESS_SAMPLERS];
+
+float4 sample_tex(uint word, float2 uv) {
+  return textures[NonUniformResourceIndex(word & 0xFFFFu)].Sample(
+    samplers[NonUniformResourceIndex(word >> 16)], uv);
+}
+
+float4 sample_level(uint word, float2 uv, float level) {
+  return textures[NonUniformResourceIndex(word & 0xFFFFu)].SampleLevel(
+    samplers[NonUniformResourceIndex(word >> 16)], uv, level);
+}
+#else
 // A material's textures (white when it has none; the normal map: flat).
 EK_TEXTURE(0) tex0; // base colour: sRGB, premultiplied
 EK_SAMPLER(0) smp0;
@@ -71,8 +92,13 @@ EK_TEXTURE(4) tex4; // emissive: sRGB
 EK_SAMPLER(4) smp4;
 EK_TEXTURE(5) env_map; // the scene's radiance: lat-long, level k prefiltered for roughness k / (levels - 1)
 EK_SAMPLER(5) env_smp;
+EK_TEXTURE(6) tex6; // transmission: red
+EK_SAMPLER(6) smp6;
+EK_TEXTURE(7) backdrop_map; // opaque scene copy for see-through glass (and source for copy_fs)
+EK_SAMPLER(7) backdrop_smp;
 EK_DEPTH_TEXTURE shadow_map;
 EK_COMPARE_SAMPLER shadow_cmp;
+#endif
 
 static const float PI = 3.14159265358979;
 
@@ -140,6 +166,7 @@ struct MeshOut {
   float4 color : TEXCOORD3; // linear, straight alpha: vertex colour times tint
   nointerpolation uint material : TEXCOORD4;
   float4 tangent : TEXCOORD5; // world; w: the bitangent's sign
+  nointerpolation uint tex_override : TEXCOORD6;
 };
 
 [shader("vertex")]
@@ -157,6 +184,7 @@ MeshOut mesh_vs(uint vertex_id : SV_VertexID, uint instance_id : SV_InstanceID) 
   o.uv = v.uv * inst.uv_rect.zw + inst.uv_rect.xy;
   o.color = unpack_color(v.color) * unpack_color(inst.tint);
   o.material = inst.material;
+  o.tex_override = inst.flags;
   return o;
 }
 
@@ -192,16 +220,25 @@ float shadow_view(uint view, float3 world, float3 n) {
   float2 lo = rect.xy + texel * 1.5, hi = rect.xy + rect.zw - texel * 1.5;
   float2 at = clamp(rect.xy + uv * rect.zw, lo, hi);
   float sum = 0.0;
+#ifdef EK_BINDLESS
+  uint sw = asuint(scene.ground.w);
+  uint stex = sw & 0xFFFFu, ssmp = sw >> 16;
+#endif
   for (int y = -1; y <= 1; y++) {
     for (int x = -1; x <= 1; x++) {
+#ifdef EK_BINDLESS
+      sum += textures[NonUniformResourceIndex(stex)].SampleCmpLevelZero(
+        cmp_samplers[NonUniformResourceIndex(ssmp)], at + float2(x, y) * texel, p.z);
+#else
       sum += shadow_map.SampleCmpLevelZero(shadow_cmp, at + float2(x, y) * texel, p.z);
+#endif
     }
   }
   return sum / 9.0;
 }
 
 // GGX distribution, height-correlated Smith visibility, Schlick Fresnel.
-float3 brdf(float3 n, float3 v, float3 l, float3 albedo, float metallic, float roughness, float3 f0) {
+float3 brdf(float3 n, float3 v, float3 l, float3 albedo, float metallic, float roughness, float3 f0, float diffuse_scale) {
   float3 h = normalize(v + l);
   float nl = saturate(dot(n, l)), nv = max(dot(n, v), 1e-4), nh = saturate(dot(n, h)), vh = saturate(dot(v, h));
   float a = roughness * roughness, a2 = a * a;
@@ -209,7 +246,7 @@ float3 brdf(float3 n, float3 v, float3 l, float3 albedo, float metallic, float r
   float D = a2 / (PI * d * d);
   float vis = 0.5 / (nl * sqrt(nv * nv * (1.0 - a2) + a2) + nv * sqrt(nl * nl * (1.0 - a2) + a2) + 1e-5);
   float3 F = f0 + (1.0 - f0) * pow(1.0 - vh, 5.0);
-  float3 diffuse = (1.0 - F) * (1.0 - metallic) * albedo / PI;
+  float3 diffuse = (1.0 - F) * (1.0 - metallic) * diffuse_scale * albedo / PI;
   return (diffuse + D * vis * F) * nl;
 }
 
@@ -250,7 +287,38 @@ float3 env_radiance(float3 d, float level, float inv_h) {
   float2 uv = env_uv(d);
   float half_texel = 0.5 * exp2(ceil(level)) * inv_h;
   uv.y = clamp(uv.y, half_texel, 1.0 - half_texel);
+#ifdef EK_BINDLESS
+  return sample_level(asuint(scene.sky.w), uv, level).rgb;
+#else
   return env_map.SampleLevel(env_smp, uv, level).rgb;
+#endif
+}
+
+float3 sample_backdrop(float2 uv) {
+  uv = clamp(uv, float2(0.001, 0.001), float2(0.999, 0.999));
+#ifdef EK_BINDLESS
+  return sample_level(asuint(scene.atlas.w), uv, 0.0).rgb;
+#else
+  return backdrop_map.SampleLevel(backdrop_smp, uv, 0.0).rgb;
+#endif
+}
+
+// Frosted glass: clear glass reads one refracted sample, rough glass blurs over a small disk.
+float3 sample_transmission(float2 uv, float roughness) {
+  float3 c = sample_backdrop(uv);
+  if (roughness <= 0.04) return c;
+  float r = roughness * roughness * 0.018;
+  float2 aspect = float2(scene.viewport.y * scene.viewport.z, 1.0);
+  float2 o = r * aspect;
+  c += sample_backdrop(uv + float2( o.x,  0.0));
+  c += sample_backdrop(uv + float2(-o.x,  0.0));
+  c += sample_backdrop(uv + float2( 0.0,  o.y));
+  c += sample_backdrop(uv + float2( 0.0, -o.y));
+  c += sample_backdrop(uv + float2( o.x,  o.y) * 0.7071);
+  c += sample_backdrop(uv + float2(-o.x,  o.y) * 0.7071);
+  c += sample_backdrop(uv + float2( o.x, -o.y) * 0.7071);
+  c += sample_backdrop(uv + float2(-o.x, -o.y) * 0.7071);
+  return c / 9.0;
 }
 
 // A sky's sun: level 0 leaves it out (a few texels across, it would be a
@@ -270,6 +338,18 @@ float3 env_sun(uint eb, float x, float edge) {
 
 [shader("fragment")]
 float4 mesh_fs(MeshOut i, bool front : SV_IsFrontFace) : SV_Target {
+  uint mb = scene.info.z + i.material * MATERIAL_FLOAT4S;
+  float4 m0 = frame[mb], m1 = frame[mb + 1u], m2 = frame[mb + 2u], m3 = frame[mb + 3u];
+#ifdef EK_BINDLESS
+  float4 m4 = frame[mb + 4u], m5 = frame[mb + 5u];
+  uint base_w = (i.tex_override & 0x80000000u) != 0u ? (i.tex_override & 0x7FFFFFFFu) : asuint(m4.x);
+  float4 t = sample_tex(base_w, i.uv);
+  float4 mr = sample_tex(asuint(m4.y), i.uv);
+  float3 nt = sample_tex(asuint(m4.z), i.uv).xyz;
+  float ao = sample_tex(asuint(m4.w), i.uv).r;
+  float4 et = sample_tex(asuint(m5.x), i.uv);
+  float tr_tex = sample_tex(asuint(m5.y), i.uv).r;
+#else
   // Sampled first and always (WGSL wants derivatives in uniform control
   // flow): materials without a texture bind white (a flat normal map).
   float4 t = tex0.Sample(smp0, i.uv); // premultiplied
@@ -277,11 +357,12 @@ float4 mesh_fs(MeshOut i, bool front : SV_IsFrontFace) : SV_Target {
   float3 nt = tex2.Sample(smp2, i.uv).xyz;
   float ao = tex3.Sample(smp3, i.uv).r;
   float4 et = tex4.Sample(smp4, i.uv);
-  uint mb = scene.info.z + i.material * 4u;
-  float4 m0 = frame[mb], m1 = frame[mb + 1u], m2 = frame[mb + 2u], m3 = frame[mb + 3u];
+  float tr_tex = tex6.Sample(smp6, i.uv).r;
+#endif
   uint flags = asuint(m2.z);
   float4 base = m0 * i.color * float4(t.a > 0.0 ? t.rgb / t.a : float3(0.0), t.a);
   if ((flags & MATERIAL_MASK) != 0u && base.a < m1.w) discard;
+  float transmission = (flags & MATERIAL_TRANSMISSIVE) != 0u ? saturate(m3.y * tr_tex) : 0.0;
   float alpha = (flags & MATERIAL_BLEND) != 0u ? base.a : 1.0;
   if ((flags & MATERIAL_UNLIT) != 0u) return float4(base.rgb * alpha, alpha);
 
@@ -298,13 +379,23 @@ float4 mesh_fs(MeshOut i, bool front : SV_IsFrontFace) : SV_Target {
   float3 v = normalize(scene.camera.xyz - i.world);
   float metallic = saturate(m2.x * mr.b), roughness = clamp(m2.y * mr.g, 0.02, 1.0);
   float occlusion = lerp(1.0, ao, m3.x);
-  float3 f0 = lerp(float3(0.04), base.rgb, metallic);
+  float ior = m3.z > 0.0 ? m3.z : 1.5;
+  float f0_diel = (ior - 1.0) / (ior + 1.0);
+  f0_diel = f0_diel * f0_diel;
+  float3 f0 = lerp(float3(f0_diel), base.rgb, metallic);
+  float diffuse_scale = 1.0 - transmission;
 
   float3 color = float3(0.0);
   uint count = scene.info.x;
   for (uint l = 0u; l < count; l++) {
-    uint lb = scene.info.y + l * 4u;
-    float4 l0 = scene.data[lb], l1 = scene.data[lb + 1u], l2 = scene.data[lb + 2u], l3 = scene.data[lb + 3u];
+    float4 l0, l1, l2, l3;
+    if (l < UNIFORM_LIGHTS) {
+      uint lb = DATA_LIGHTS + l * 4u;
+      l0 = scene.data[lb]; l1 = scene.data[lb + 1u]; l2 = scene.data[lb + 2u]; l3 = scene.data[lb + 3u];
+    } else {
+      uint lb = scene.info.y + (l - UNIFORM_LIGHTS) * 4u;
+      l0 = frame[lb]; l1 = frame[lb + 1u]; l2 = frame[lb + 2u]; l3 = frame[lb + 3u];
+    }
     uint kind = asuint(l1.w);
     uint views = (scene.info.w & SCENE_SHADOWS) != 0u ? asuint(l3.z) : 0u; // its first shadow view + 1
     float3 dir;
@@ -348,7 +439,7 @@ float4 mesh_fs(MeshOut i, bool front : SV_IsFrontFace) : SV_Target {
     if (view != 0u) strength *= lerp(shadow_view(view - 1u, i.world, gn), 1.0, fade);
     // Intensity 1 shows a white surface facing the light at full colour: pi
     // cancels Lambert's 1 / pi.
-    color += brdf(n, v, dir, base.rgb, metallic, roughness, f0) * l2.rgb * (strength * PI);
+    color += brdf(n, v, dir, base.rgb, metallic, roughness, f0, diffuse_scale) * l2.rgb * (strength * PI);
   }
   float nv = max(dot(n, v), 1e-4);
   float3 r = reflect(-v, n);
@@ -367,8 +458,29 @@ float4 mesh_fs(MeshOut i, bool front : SV_IsFrontFace) : SV_Target {
     diffuse_light = hemisphere(n);
     specular_light = hemisphere(r);
   }
-  color += diffuse_light * base.rgb * (1.0 - metallic) * occlusion;
-  color += specular_light * env_brdf(f0, roughness, nv) * occlusion;
+  float3 spec_env = env_brdf(f0, roughness, nv);
+  color += diffuse_light * base.rgb * (1.0 - metallic) * diffuse_scale * occlusion;
+  color += specular_light * spec_env * occlusion;
+  if (transmission > 0.0) {
+    float2 screen_uv = i.position.xy * scene.viewport.zw;
+    float3 refr = refract(-v, n, 1.0 / ior);
+    float2 refr_uv = screen_uv;
+    if (dot(refr, refr) > 1e-6) {
+      float thickness = m3.w > 0.0 ? m3.w : 0.5;
+      float4 clip = mul(scene.view_proj, float4(i.world + refr * thickness, 1.0));
+      if (clip.w > 1e-4) {
+        float2 p_uv = float2(clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5);
+        float2 delta = p_uv - screen_uv;
+        float max_off = 0.12;
+        float len = length(delta);
+        if (len > max_off) delta *= max_off / len;
+        refr_uv = screen_uv + delta;
+      }
+    }
+    float3 bg = sample_transmission(refr_uv, roughness);
+    color += bg * base.rgb * (1.0 - spec_env) * (1.0 - metallic) * transmission;
+    alpha = lerp(alpha, 1.0, transmission);
+  }
   color += m1.rgb * et.rgb; // emissive (white: the texture's opaque, premultiplied)
   return float4(color * alpha, alpha);
 }
@@ -402,6 +514,33 @@ float4 sky_fs(SkyOut i) : SV_Target {
   float edge = min(fwidth(x), 1.0); // a pixel: an antialiased rim
   float3 c = env_radiance(d, p.z, p.w) + env_sun(eb, x, edge) * saturate(1.0 - p.z);
   return float4(c * p.x, 1.0);
+}
+
+// ---------------------------------------------------------------------------
+// Backdrop copy: full-screen triangle copying the resolved opaque HDR scene
+// into the backdrop texture before transmissive glass draws.
+
+struct CopyOut {
+  float4 position : SV_Position;
+  float2 uv : TEXCOORD0;
+};
+
+[shader("vertex")]
+CopyOut copy_vs(uint vertex_id : SV_VertexID) {
+  float2 uv = float2(float((vertex_id << 1u) & 2u), float(vertex_id & 2u));
+  CopyOut o;
+  o.position = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+  o.uv = uv;
+  return o;
+}
+
+[shader("fragment")]
+float4 copy_fs(CopyOut i) : SV_Target {
+#ifdef EK_BINDLESS
+  return sample_level(asuint(scene.atlas.w), i.uv, 0.0);
+#else
+  return backdrop_map.SampleLevel(backdrop_smp, i.uv, 0.0);
+#endif
 }
 
 // ---------------------------------------------------------------------------

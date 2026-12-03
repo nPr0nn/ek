@@ -359,6 +359,10 @@ static ek_render_material_t ek_3d_material(const ek_material_config_t *c) {
     .emissive_texture = (ek_gpu_texture_h){ c->emissive_texture.v },
     .alpha = (ek_render_alpha_t)c->alpha,
     .alpha_cutoff = c->alpha_cutoff,
+    .transmission = c->transmission,
+    .ior = c->ior,
+    .thickness = c->thickness,
+    .transmission_texture = (ek_gpu_texture_h){ c->transmission_texture.v },
     .double_sided = c->double_sided,
     .unlit = c->unlit,
   };

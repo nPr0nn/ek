@@ -73,7 +73,7 @@ static ek_model_texture_t cook_texture(cook_t *c, const cgltf_texture_view *view
 
 static void cook_material(cook_t *c, const cgltf_material *src, ek_model_material_t *m) {
   *m = (ek_model_material_t){ .base = { 1, 1, 1, 1 }, .metallic = 1.0f, .roughness = 1.0f, .emissive_strength = 1.0f,
-                              .normal_scale = 1.0f, .occlusion_strength = 1.0f, .alpha_cutoff = 0.5f };
+                              .normal_scale = 1.0f, .occlusion_strength = 1.0f, .alpha_cutoff = 0.5f, .ior = 1.5f };
   for (u32 t = 0; t < EK_MODEL_TEX_COUNT; t++) m->textures[t] = (ek_model_texture_t){ .image = -1 };
   if (src->has_pbr_metallic_roughness) {
     const cgltf_pbr_metallic_roughness *p = &src->pbr_metallic_roughness;
@@ -90,6 +90,12 @@ static void cook_material(cook_t *c, const cgltf_material *src, ek_model_materia
   m->textures[EK_MODEL_TEX_OCCLUSION] = cook_texture(c, &src->occlusion_texture, EK_MODEL_IMAGE_DATA);
   if (src->occlusion_texture.texture) m->occlusion_strength = src->occlusion_texture.scale;
   m->textures[EK_MODEL_TEX_EMISSIVE] = cook_texture(c, &src->emissive_texture, EK_MODEL_IMAGE_COLOR);
+  if (src->has_transmission) {
+    m->transmission = src->transmission.transmission_factor;
+    m->textures[EK_MODEL_TEX_TRANSMISSION] = cook_texture(c, &src->transmission.transmission_texture, EK_MODEL_IMAGE_DATA);
+  }
+  if (src->has_ior) m->ior = src->ior.ior;
+  if (src->has_volume) m->thickness = src->volume.thickness_factor;
   m->alpha = src->alpha_mode == cgltf_alpha_mode_mask ? EK_MODEL_ALPHA_MASK
              : src->alpha_mode == cgltf_alpha_mode_blend ? EK_MODEL_ALPHA_BLEND
                                                          : EK_MODEL_ALPHA_OPAQUE;
