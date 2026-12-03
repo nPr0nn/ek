@@ -6,4 +6,5 @@
 #define EK_WEB_STDLIB_H
 #include <stddef.h>
 int abs(int x);
+void qsort(void *base, size_t count, size_t size, int (*compare)(const void *, const void *));
 #endif

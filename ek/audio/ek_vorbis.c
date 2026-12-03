@@ -3,27 +3,10 @@
 // from that block: the malloc, free and alloca it would otherwise call are
 // stubs here, never reached.
 
-#include <stdlib.h>
-#include <string.h>
-#include <math.h>
-#undef alloca // <stdlib.h> may define it
-#define malloc(sz)  ((void)(sz), (void *)0)
-#define free(p)     ((void)(p))
-#define alloca(sz)  ((void)(sz), (void *)0)
 #define STB_VORBIS_NO_STDIO
 #define STB_VORBIS_NO_PUSHDATA_API
+#define STB_VORBIS_HEADER_ONLY
 #include "stb/stb_vorbis.h"
-// stb_vorbis leaves one-letter macros behind (its channel tables): out of the unity build.
-#undef L
-#undef C
-#undef R
-#undef PLAYBACK_MONO
-#undef PLAYBACK_LEFT
-#undef PLAYBACK_RIGHT
-#undef malloc
-#undef free
-#undef alloca
-#undef CHECK // stb_vorbis's own; tests have one
 
 void *ek_vorbis_open(sp_mem_slice_t file, void *mem, u32 mem_size) {
   if (!file.len || file.len > 0x7FFFFFFFu || !mem) return NULL;

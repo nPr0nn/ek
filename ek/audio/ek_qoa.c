@@ -1,10 +1,7 @@
 // The qoa.h adapter (ek_audio.h): the only file that includes it. We use its
 // frame API, which never allocates; QOA_MALLOC is a stub that is never reached.
 
-#define QOA_IMPLEMENTATION
 #define QOA_NO_STDIO
-#define QOA_MALLOC(sz) ((void)(sz), (void *)0)
-#define QOA_FREE(p)    ((void)(p))
 #include "qo/qoa.h"
 
 _Static_assert(QOA_FRAME_LEN == EK_QOA_FRAME, "QOA frame length");

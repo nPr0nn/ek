@@ -1,7 +1,4 @@
-// sp.h's declarations came in through ek_base.h; this pulls in its implementation.
-#define SP_IMPLEMENTATION
-#include "sp/sp.h"
-
+// sp.h's implementation lives in ek/ek_vendors.c.
 const c8 *ek_err_name(ek_err_t err) {
   switch (err) {
     case EK_OK:                return "ok";

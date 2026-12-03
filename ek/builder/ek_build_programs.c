@@ -25,9 +25,9 @@ sp_str_t ek_build_program_path(ek_build_t *b, const ek_build_program_t *p) {
 static const c8 *ek_build_mode_flags(const ek_build_t *b) {
   bool windows = ek_build_host() == EK_BUILD_WINDOWS; // no UBSan runtime to count on there
   switch (b->mode) {
-    case EK_BUILD_VERIFICATION: return windows ? "-g -O1" : "-g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all";
+    case EK_BUILD_VERIFICATION: return windows ? "-gline-tables-only -O1" : "-gline-tables-only -O1 -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all";
     case EK_BUILD_DEFAULT: return "-g -O0";
-    case EK_BUILD_TSAN: return "-g -O1 -fno-omit-frame-pointer -fsanitize=thread";
+    case EK_BUILD_TSAN: return "-gline-tables-only -O1 -fno-omit-frame-pointer -fsanitize=thread";
     default: return "-O2";
   }
 }
@@ -103,19 +103,20 @@ static void ek_build_compile_commands(ek_build_t *b) {
   sp_da_for(b->jobs_list, i) {
     ek_build_job_t *s = &b->jobs_list[i];
     if (!s->color) continue; // not a compile
-    sp_fmt_io(&out.base, "{}  { \"directory\": ", EK_CSTR(between));
+    sp_io_write_str(&out.base, sp_cstr_as_str(between), SP_NULLPTR);
+    sp_io_write_str(&out.base, EK_S("  { \"directory\": "), SP_NULLPTR);
     ek_build_json(&out.base, b->root);
-    sp_fmt_io(&out.base, ", \"file\": ");
+    sp_io_write_str(&out.base, EK_S(", \"file\": "), SP_NULLPTR);
     ek_build_json(&out.base, s->inputs[0]);
-    sp_fmt_io(&out.base, ", \"arguments\": [");
+    sp_io_write_str(&out.base, EK_S(", \"arguments\": ["), SP_NULLPTR);
     sp_da_for(s->args, k) {
-      if (k) sp_fmt_io(&out.base, ", ");
+      if (k) sp_io_write_str(&out.base, EK_S(", "), SP_NULLPTR);
       ek_build_json(&out.base, s->args[k]);
     }
-    sp_fmt_io(&out.base, "] }");
+    sp_io_write_str(&out.base, EK_S("] }"), SP_NULLPTR);
     between = ",\n";
   }
-  sp_fmt_io(&out.base, "\n]\n");
+  sp_io_write_str(&out.base, EK_S("\n]\n"), SP_NULLPTR);
   ek_build_write_if_changed(b, EK_S("compile_commands.json"), sp_io_dyn_mem_writer_as_str(&out));
 }
 

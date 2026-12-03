@@ -16,7 +16,8 @@ typedef struct {
   u32 planned; // the build it is for
   ek_build_strs_t compile;   // flags for this target and mode
   ek_build_strs_t compile_st; // the web's single-threaded build
-  sp_str_t object, object_st; // the engine's; empty until a game needs it
+  sp_str_t object, object_st;   // the engine's; empty until a game needs it
+  sp_str_t vendors, vendors_st; // ek_vendors.c: third-party implementations, compiled once
   sp_str_t wine_lib;
   sp_str_t import_dir; // ARM64 import libraries made from Wine's x64 ones (cross builds); empty: Wine's or the SDK's
   bool ready;
@@ -170,9 +171,9 @@ static bool ek_build_plan_linux(ek_build_t *b, ek_build_engine_t *e) {
   ek_build_push_dirs(b, e, &e->compile);
   const c8 *const modes[EK_BUILD_MODES] = {
     [EK_BUILD_DEFAULT] = "-g -O0 -DEK_DEV",
-    [EK_BUILD_VERIFICATION] = "-g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all -DEK_DEV",
+    [EK_BUILD_VERIFICATION] = "-gline-tables-only -O1 -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all -DEK_DEV",
     [EK_BUILD_RELEASE] = "-O2",
-    [EK_BUILD_TSAN] = "-g -O1 -fno-omit-frame-pointer -fsanitize=thread -DEK_DEV",
+    [EK_BUILD_TSAN] = "-gline-tables-only -O1 -fno-omit-frame-pointer -fsanitize=thread -DEK_DEV",
   };
   ek_build_push_words(b, &e->compile, sp_cstr_as_str(modes[b->mode]));
   return true;
@@ -216,7 +217,7 @@ static bool ek_build_plan_windows(ek_build_t *b, ek_build_engine_t *e) {
       sp_da_push(e->compile, dirs[i]);
     }
   }
-  const c8 *const modes[EK_BUILD_MODES] = { "-g -gcodeview -O0 -DEK_DEV", "-g -gcodeview -O1 -fno-omit-frame-pointer -DEK_DEV",
+  const c8 *const modes[EK_BUILD_MODES] = { "-g -gcodeview -O0 -DEK_DEV", "-gline-tables-only -gcodeview -O1 -fno-omit-frame-pointer -DEK_DEV",
                                             "-O2 -g -gcodeview", "" };
   ek_build_push_words(b, &e->compile, sp_cstr_as_str(modes[b->mode]));
   e->import_dir = (sp_str_t){0};
@@ -292,7 +293,7 @@ static bool ek_build_plan_web(ek_build_t *b, ek_build_engine_t *e) {
   ek_build_push_dirs(b, e, &e->compile);
   sp_da_push(e->compile, EK_S("-isystem"));
   sp_da_push(e->compile, EK_F(b, "{}/platform/web/libc", EK_STR(e->dir)));
-  const c8 *const modes[EK_BUILD_MODES] = { "-g -O0 -DEK_DEV", "-g -O1 -DEK_DEV", "-O2", "" };
+  const c8 *const modes[EK_BUILD_MODES] = { "-g -O0 -DEK_DEV", "-gline-tables-only -O1 -DEK_DEV", "-O2", "" };
   ek_build_push_words(b, &e->compile, sp_cstr_as_str(modes[b->mode]));
   ek_build_push_all(&e->compile_st, e->compile);
   sp_da_push(e->compile, EK_S("-matomics"));
@@ -318,7 +319,7 @@ static bool ek_build_engine_tools(ek_build_t *b) {
 static bool ek_build_plan_engine(ek_build_t *b, ek_build_engine_t *e) {
   if (e->planned == b->builds) return e->ready;
   e->planned = b->builds;
-  e->object = e->object_st = (sp_str_t){0};
+  e->object = e->object_st = e->vendors = e->vendors_st = (sp_str_t){0};
   e->compile = ek_build_words(b, EK_BUILD_WARNINGS);
   e->compile_st = ek_build_words(b, EK_BUILD_WARNINGS);
   e->ready = b->target == EK_BUILD_LINUX ? ek_build_plan_linux(b, e) : b->target == EK_BUILD_WINDOWS ? ek_build_plan_windows(b, e)
@@ -348,18 +349,28 @@ static bool ek_build_is_unity(ek_build_t *b, sp_str_t source) {
   return false;
 }
 
-// The game's objects (and the engine's). suffix: "-st" for the web's single-threaded build.
+// The game's objects (and the engine's, and the vendored libraries'). suffix: "-st" for the web's single-threaded build.
 static ek_build_strs_t ek_build_game_objects(ek_build_t *b, ek_build_engine_t *e, const ek_build_game_t *g, bool st) {
   const c8 *ext = b->target == EK_BUILD_WINDOWS ? ".obj" : ".o";
   ek_build_strs_t base = st ? e->compile_st : e->compile, flags = ek_build_list(b), objects = ek_build_list(b);
-  if (!ek_build_is_unity(b, sp_cstr_as_str(g->source))) {
+  bool unity = ek_build_is_unity(b, sp_cstr_as_str(g->source));
+  sp_str_t *vendors = st ? &e->vendors_st : &e->vendors;
+  if (!vendors->len) {
+    *vendors = ek_build_add_compile(b, EK_F(b, "{}/ek_vendors.c", EK_STR(e->dir)), st ? EK_S("ek_vendors-st") : EK_S("ek_vendors"), base, ext);
+  }
+  sp_da_push(objects, *vendors);
+  if (!unity) {
     sp_str_t *object = st ? &e->object_st : &e->object;
     if (!object->len) {
-      *object = ek_build_add_compile(b, EK_F(b, "{}/ek_engine.c", EK_STR(e->dir)), st ? EK_S("ek_engine-st") : EK_S("ek_engine"), base, ext);
+      ek_build_strs_t engine_flags = ek_build_list(b);
+      ek_build_push_all(&engine_flags, base);
+      sp_da_push(engine_flags, EK_S("-DEK_VENDORS_SEPARATE"));
+      *object = ek_build_add_compile(b, EK_F(b, "{}/ek_engine.c", EK_STR(e->dir)), st ? EK_S("ek_engine-st") : EK_S("ek_engine"), engine_flags, ext);
     }
     sp_da_push(objects, *object);
   }
   ek_build_push_all(&flags, base);
+  if (unity) sp_da_push(flags, EK_S("-DEK_VENDORS_SEPARATE"));
   ek_build_push_all(&flags, ek_build_words(b, g->flags));
   sp_str_t name = EK_F(b, "{}{}", EK_CSTR(g->name), EK_CSTR(st ? "-st" : ""));
   sp_da_push(objects, ek_build_add_compile(b, sp_cstr_as_str(g->source), name, flags, ext));

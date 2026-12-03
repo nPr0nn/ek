@@ -13,7 +13,6 @@
 #if defined(EK_WSI_WIN32)
   #define VK_USE_PLATFORM_WIN32_KHR // windows.h is in already, through sp.h
 #endif
-#define VOLK_IMPLEMENTATION
 #include "volk/volk.h"
 
 #define EK_VK_FRAMES_IN_FLIGHT 2u

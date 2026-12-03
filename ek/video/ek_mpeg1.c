@@ -10,7 +10,7 @@ static _Thread_local ek_arena_t *ek_plm_arena;
 
 #define EK_PLM_HEADER 16u
 
-static void *ek_plm_malloc(u64 size) {
+void *ek_plm_malloc(u64 size) {
   EK_ASSERT(ek_plm_arena && "pl_mpeg called outside ek_mpeg1_*");
   u8 *block = ek_arena_push(ek_plm_arena, size + EK_PLM_HEADER, 16);
   if (!block) return NULL;
@@ -18,7 +18,7 @@ static void *ek_plm_malloc(u64 size) {
   return block + EK_PLM_HEADER;
 }
 
-static void *ek_plm_realloc(void *p, u64 size) {
+void *ek_plm_realloc(void *p, u64 size) {
   if (!p) return ek_plm_malloc(size);
   u64 old = 0;
   EK_MEM_COPY(&old, (u8 *)p - EK_PLM_HEADER, sizeof(old));
@@ -29,10 +29,6 @@ static void *ek_plm_realloc(void *p, u64 size) {
 }
 
 #define PLM_NO_STDIO
-#define PLM_MALLOC(sz)        ek_plm_malloc((u64)(sz))
-#define PLM_REALLOC(p, newsz) ek_plm_realloc((p), (u64)(newsz))
-#define PLM_FREE(p)           ((void)(p))
-#define PL_MPEG_IMPLEMENTATION
 #include "pl_mpeg/pl_mpeg.h"
 
 struct ek_mpeg1 {

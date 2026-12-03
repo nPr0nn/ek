@@ -3,20 +3,9 @@
 // call are stubs. No SIMD: the same samples on every platform, which replays
 // rely on (its SSE paths round differently from the plain ones wasm gets).
 
-#define DR_MP3_IMPLEMENTATION
 #define DR_MP3_NO_STDIO
 #define DR_MP3_NO_WCHAR
 #define DR_MP3_NO_SIMD
-#define DRMP3_API static
-#define DRMP3_PRIVATE static
-#define DRMP3_ASSERT(x)      EK_ASSERT(x)
-#define DRMP3_MALLOC(sz)     ((void)(sz), (void *)0)
-#define DRMP3_REALLOC(p, sz) ((void)(p), (void)(sz), (void *)0)
-#define DRMP3_FREE(p)        ((void)(p))
-#define DRMP3_COPY_MEMORY(dst, src, sz) EK_MEM_COPY((dst), (src), (sz))
-#define DRMP3_MOVE_MEMORY(dst, src, sz) EK_MEM_MOVE((dst), (src), (sz))
-#define DRMP3_CMP_MEMORY(a, b, sz)      __builtin_memcmp((a), (b), (__SIZE_TYPE__)(sz))
-#define DRMP3_ZERO_MEMORY(p, sz)        EK_MEM_ZERO((p), (sz))
 #include "dr/dr_mp3.h"
 
 _Static_assert(sizeof(drmp3) + 16u <= EK_AUDIO_DECODER_MEMORY, "a streamed MP3 voice's decoder fits its block");
@@ -24,12 +13,37 @@ _Static_assert(sizeof(drmp3) <= EK_MP3_MEMORY, "EK_MP3_MEMORY holds a decoder");
 _Static_assert(sizeof(drmp3_seek_point) <= sizeof(ek_mp3_seek_t), "ek_mp3_seek_t holds a seek point");
 _Static_assert(_Alignof(drmp3_seek_point) <= _Alignof(ek_mp3_seek_t), "and is aligned for one");
 
+// An MPEG audio frame header (4 bytes): valid, and its frame's length with padding (0: free format). The arithmetic
+// of dr_mp3's (public domain) private header helpers.
+static bool ek_mp3_header_valid(const u8 *h) {
+  return h[0] == 0xFF && ((h[1] & 0xF0) == 0xF0 || (h[1] & 0xFE) == 0xE2) && ((h[1] >> 1) & 3) != 0 && (h[2] >> 4) != 15 &&
+         ((h[2] >> 2) & 3) != 3;
+}
+
+static s32 ek_mp3_header_frame_bytes(const u8 *h) {
+  static const u8 halfrate[2][3][15] = {
+    { { 0, 4, 8, 12, 16, 20, 24, 28, 32, 40, 48, 56, 64, 72, 80 }, { 0, 4, 8, 12, 16, 20, 24, 28, 32, 40, 48, 56, 64, 72, 80 },
+      { 0, 16, 24, 28, 32, 40, 48, 56, 64, 72, 80, 88, 96, 112, 128 } },
+    { { 0, 16, 20, 24, 28, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160 }, { 0, 16, 24, 28, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192 },
+      { 0, 16, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224 } },
+  };
+  static const u32 hz[3] = { 44100, 48000, 32000 };
+  bool mpeg1 = (h[1] & 0x8) != 0, layer1 = (h[1] & 6) == 6;
+  u32 kbps = 2u * halfrate[mpeg1 ? 1 : 0][((h[1] >> 1) & 3) - 1][h[2] >> 4];
+  u32 rate = hz[(h[2] >> 2) & 3] >> (mpeg1 ? 0 : 1) >> ((h[1] & 0x10) ? 0 : 1);
+  u32 samples = layer1 ? 384u : (1152u >> ((h[1] & 14) == 2 ? 1 : 0));
+  s32 bytes = (s32)(samples * kbps * 125u / rate);
+  if (layer1) bytes &= ~3;
+  s32 padding = (h[2] & 0x2) ? (layer1 ? 4 : 1) : 0;
+  return bytes + padding;
+}
+
 bool ek_mp3_is(sp_mem_slice_t f) {
   if (f.len >= 10 && EK_MEM_EQ(f.data, "ID3", 3)) return true;
   // No tag: a frame header, and another where that frame ends.
   for (u32 at = 0, k = 0; k < 2u; k++) {
-    if (f.len < (u64)at + 4u || !drmp3_hdr_valid(f.data + at)) return k > 0 && f.len == at; // one frame, alone
-    int bytes = drmp3_hdr_frame_bytes(f.data + at, 0) + drmp3_hdr_padding(f.data + at);
+    if (f.len < (u64)at + 4u || !ek_mp3_header_valid(f.data + at)) return k > 0 && f.len == at; // one frame, alone
+    s32 bytes = ek_mp3_header_frame_bytes(f.data + at);
     if (bytes <= 4) return false;
     at += (u32)bytes;
   }

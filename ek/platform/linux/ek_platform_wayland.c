@@ -2138,8 +2138,16 @@ static bool ek_wl_open(ek_platform_t *p, const ek_window_desc_t *desc) {
   ek_temp_t temp = ek_temp_begin(p->arena);
   c8 *title = ek_arena_cstr(p->arena, desc->title);
 
+  if (desc->hidden) {
+    // Hidden (headless): never give the surface a toplevel role, so tiling compositors don't map or resize it.
+    ek_temp_end(temp);
+    ek_wl_update_size(p, w);
+    w->wl_display_flush(w->display);
+    return true;
+  }
+
   // Decorations: the compositor's, else libdecor's, else none.
-  bool decorated = !desc->undecorated && !desc->hidden; // a hidden window (headless runs) never shows its title bar
+  bool decorated = !desc->undecorated;
   ek_wl_set_title_text(w, desc->title);
   bool use_libdecor = !sp_str_equal_cstr(ek_platform_env(p, "EK_LIBDECOR"), "0");
   if (decorated && !w->decoration_manager && use_libdecor) {
@@ -2343,23 +2351,22 @@ static void ek_wl_set_mode(ek_platform_t *p, ek_window_mode_t mode) {
   if (w->frame) {
     if (full) w->libdecor_frame_set_fullscreen(w->frame, NULL);
     else w->libdecor_frame_unset_fullscreen(w->frame);
-  } else if (full) {
-    xdg_toplevel_set_fullscreen(&w->c, w->toplevel, NULL);
-  } else {
-    xdg_toplevel_unset_fullscreen(&w->c, w->toplevel);
+  } else if (w->toplevel) {
+    if (full) xdg_toplevel_set_fullscreen(&w->c, w->toplevel, NULL);
+    else xdg_toplevel_unset_fullscreen(&w->c, w->toplevel);
   }
 }
 
 static void ek_wl_maximize(ek_platform_t *p) {
   ek_wayland_t *w = ek_wl(p);
   if (w->frame) w->libdecor_frame_set_maximized(w->frame);
-  else xdg_toplevel_set_maximized(&w->c, w->toplevel);
+  else if (w->toplevel) xdg_toplevel_set_maximized(&w->c, w->toplevel);
 }
 
 static void ek_wl_minimize(ek_platform_t *p) {
   ek_wayland_t *w = ek_wl(p);
   if (w->frame) w->libdecor_frame_set_minimized(w->frame);
-  else xdg_toplevel_set_minimized(&w->c, w->toplevel);
+  else if (w->toplevel) xdg_toplevel_set_minimized(&w->c, w->toplevel);
 }
 
 // Wayland has no request to bring a minimized window back: only the user (or the taskbar) can.
@@ -2367,7 +2374,7 @@ static void ek_wl_restore(ek_platform_t *p) {
   ek_wayland_t *w = ek_wl(p);
   if (!p->window.maximized) return;
   if (w->frame) w->libdecor_frame_unset_maximized(w->frame);
-  else xdg_toplevel_unset_maximized(&w->c, w->toplevel);
+  else if (w->toplevel) xdg_toplevel_unset_maximized(&w->c, w->toplevel);
 }
 
 static void ek_wl_set_cursor(ek_platform_t *p, ek_cursor_t cursor) {

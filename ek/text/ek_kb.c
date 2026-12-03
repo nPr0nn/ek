@@ -10,10 +10,6 @@
 // and the caller places a larger shaper.
 
 #define KB_TEXT_SHAPE_NO_CRT
-#define KB_TEXT_SHAPE_STATIC
-#define KBTS_MEMSET(d, v, n) EK_MEM_SET((d), (v), (n))
-#define KBTS_MEMCPY(d, s, n) EK_MEM_COPY((d), (s), (n))
-#define KB_TEXT_SHAPE_IMPLEMENTATION
 #include "kb/kb_text_shape.h"
 
 static void ek_kb_arena_allocator(void *data, kbts_allocator_op *op) {

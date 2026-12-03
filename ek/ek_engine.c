@@ -222,3 +222,9 @@
 #endif
 
 #endif // EK_CORE_ONLY
+
+// The vendored libraries' implementations: an object of their own when the builder builds the engine
+// (-DEK_VENDORS_SEPARATE), here in a one-file build.
+#if !defined(EK_VENDORS_SEPARATE)
+  #include "ek_vendors.c"
+#endif

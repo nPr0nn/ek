@@ -7,34 +7,31 @@
 // fontinfo's: each call works on a copy of the fontinfo whose userdata is the
 // arena for that call, so lanes can read one font at once.
 
-static void *ek_tt_malloc(u64 size, void *arena) {
+void *ek_tt_malloc(u64 size, void *arena) {
   EK_ASSERT(arena && "stb_truetype allocated outside an ek_tt call");
   return ek_arena_push(arena, size, 16);
 }
 
-static u64 ek_tt_strlen(const c8 *s) {
+u64 ek_tt_strlen(const c8 *s) {
   u64 n = 0;
   while (s[n]) n++;
   return n;
 }
 
-#define STBTT_ifloor(x)    ((int)ek_floorf((f32)(x)))
-#define STBTT_iceil(x)     ((int)ek_ceilf((f32)(x)))
-#define STBTT_sqrt(x)      ek_sqrtf((f32)(x))
-#define STBTT_pow(x, y)    ek_powf((f32)(x), (f32)(y))
-#define STBTT_fmod(x, y)   ek_fmodf((f32)(x), (f32)(y))
-#define STBTT_cos(x)       ek_cosf((f32)(x))
-#define STBTT_acos(x)      ek_acosf((f32)(x))
-#define STBTT_fabs(x)      ek_absf((f32)(x))
-#define STBTT_malloc(x, u) ek_tt_malloc((u64)(x), (u))
-#define STBTT_free(x, u)   ((void)(x), (void)(u))
-#define STBTT_assert(x)    EK_ASSERT(x)
-#define STBTT_strlen(x)    ek_tt_strlen(x)
-#define STBTT_memcpy(d, s, n) EK_MEM_COPY((d), (s), (n))
-#define STBTT_memset(d, v, n) EK_MEM_SET((d), (v), (n))
-#define STBTT_STATIC
-#define STB_TRUETYPE_IMPLEMENTATION
 #include "stb/stb_truetype.h"
+
+// A table's offset in the font (0: none there): the table directory follows the 12-byte offset subtable, 16 bytes an
+// entry (tag, checksum, offset, length).
+static u32 ek_tt_find_table(const u8 *data, u32 font, const c8 *tag) {
+  u32 count = (u32)data[font + 4] << 8 | data[font + 5];
+  for (u32 i = 0; i < count; i++) {
+    const u8 *e = data + font + 12u + 16u * i;
+    if (e[0] == (u8)tag[0] && e[1] == (u8)tag[1] && e[2] == (u8)tag[2] && e[3] == (u8)tag[3]) {
+      return (u32)e[8] << 24 | (u32)e[9] << 16 | (u32)e[10] << 8 | e[11];
+    }
+  }
+  return 0;
+}
 
 typedef struct {
   stbtt_fontinfo info; // userdata NULL: copied per call
@@ -76,7 +73,7 @@ static ek_tt_font_t *ek_tt_open(ek_arena_t *arena, const u8 *data, u64 size, ek_
   info->units_per_em = (f32)upem;
   info->glyph_count = (u32)f->info.numGlyphs;
   // Cap and x heights: OS/2 version 2 and up has them; else the ink of H and x.
-  u32 os2 = stbtt__find_table((u8 *)data, (u32)offset, "OS/2");
+  u32 os2 = ek_tt_find_table((const u8 *)data, (u32)offset, "OS/2");
   if (os2 && (u64)os2 + 90 <= size && ek_tt_u16(data + os2) >= 2) {
     info->x_height = (f32)ek_tt_s16(data + os2 + 86) * f->scale;
     info->cap_height = (f32)ek_tt_s16(data + os2 + 88) * f->scale;
@@ -92,8 +89,8 @@ static ek_tt_font_t *ek_tt_open(ek_arena_t *arena, const u8 *data, u64 size, ek_
   // COLRv0: version 0 (or 1, whose v0 part is the same), base glyph records
   // (glyph, first layer, layer count; sorted by glyph) and layer records
   // (glyph, palette entry); CPAL's palette 0 gives the colours (BGRA).
-  u32 colr = stbtt__find_table((u8 *)data, (u32)offset, "COLR");
-  u32 cpal = stbtt__find_table((u8 *)data, (u32)offset, "CPAL");
+  u32 colr = ek_tt_find_table((const u8 *)data, (u32)offset, "COLR");
+  u32 cpal = ek_tt_find_table((const u8 *)data, (u32)offset, "CPAL");
   if (colr && cpal && (u64)colr + 14 <= size && (u64)cpal + 14 <= size && ek_tt_u16(data + colr) <= 1) {
     u32 nb = ek_tt_u16(data + colr + 2), nl = ek_tt_u16(data + colr + 12);
     u32 bo = colr + ek_tt_u32(data + colr + 4), lo = colr + ek_tt_u32(data + colr + 8);
@@ -111,7 +108,7 @@ static ek_tt_font_t *ek_tt_open(ek_arena_t *arena, const u8 *data, u64 size, ek_
   }
   // OpenType MATH table (version 1.0): constants, glyph italic corrections /
   // accent attachment, and vertical/horizontal stretchy variants & assemblies.
-  u32 math = stbtt__find_table((u8 *)data, (u32)offset, "MATH");
+  u32 math = ek_tt_find_table((const u8 *)data, (u32)offset, "MATH");
   if (math && (u64)math + 10u <= size && ek_tt_u16(data + math) == 1u) {
     u32 c_off = ek_tt_u16(data + math + 4);
     u32 g_off = ek_tt_u16(data + math + 6);

@@ -28,17 +28,8 @@ static void ek_wav_free(void *p, void *user) {
   (void)user; // the arena's scope ends with the call
 }
 
-#define DR_WAV_IMPLEMENTATION
 #define DR_WAV_NO_STDIO
 #define DR_WAV_NO_WCHAR
-#define DRWAV_API static
-#define DRWAV_PRIVATE static
-#define DRWAV_ASSERT(x)      EK_ASSERT(x)
-#define DRWAV_MALLOC(sz)     ((void)(sz), (void *)0) // unused: every call passes the callbacks above
-#define DRWAV_REALLOC(p, sz) ((void)(p), (void)(sz), (void *)0)
-#define DRWAV_FREE(p)        ((void)(p))
-#define DRWAV_COPY_MEMORY(dst, src, sz) EK_MEM_COPY((dst), (src), (sz))
-#define DRWAV_ZERO_MEMORY(p, sz)        EK_MEM_ZERO((p), (sz))
 #include "dr/dr_wav.h"
 
 ek_err_t ek_wav_decode(ek_arena_t *arena, ek_arena_t *scratch, sp_mem_slice_t file, ek_audio_info_t *info, s16 **pcm) {

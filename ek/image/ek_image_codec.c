@@ -13,7 +13,7 @@ static _Thread_local ek_arena_t *ek_image_arena;
 // Each block starts with its size, so realloc knows how much to copy.
 #define EK_IMAGE_HEADER 16u
 
-static void *ek_image_malloc(u64 size) {
+void *ek_image_malloc(u64 size) {
   EK_ASSERT(ek_image_arena && "stb called outside ek_image_*");
   u8 *block = ek_arena_try_push(ek_image_arena, size + EK_IMAGE_HEADER, 16, true);
   if (!block) return NULL; // stb says so: a file too big fails
@@ -21,7 +21,7 @@ static void *ek_image_malloc(u64 size) {
   return block + EK_IMAGE_HEADER;
 }
 
-static void *ek_image_realloc(void *p, u64 size) {
+void *ek_image_realloc(void *p, u64 size) {
   if (!p) return ek_image_malloc(size);
   u64 old = 0;
   EK_MEM_COPY(&old, (u8 *)p - EK_IMAGE_HEADER, sizeof(old));
@@ -32,26 +32,15 @@ static void *ek_image_realloc(void *p, u64 size) {
   return grown;
 }
 
-#define STBI_MALLOC(sz)        ek_image_malloc((u64)(sz))
-#define STBI_REALLOC(p, newsz) ek_image_realloc((p), (u64)(newsz))
-#define STBI_FREE(p)           ((void)(p))
-#define STBI_ASSERT(x)         EK_ASSERT(x)
 #define STBI_NO_STDIO
-#define STBI_MAX_DIMENSIONS 65535
 #define STBI_NO_HDR
 #define STBI_NO_LINEAR
-#define STB_IMAGE_STATIC
-#define STB_IMAGE_IMPLEMENTATION
 #include "stb/stb_image.h"
 
-#define STBIW_MALLOC(sz)        ek_image_malloc((u64)(sz))
-#define STBIW_REALLOC(p, newsz) ek_image_realloc((p), (u64)(newsz))
-#define STBIW_FREE(p)           ((void)(p))
-#define STBIW_ASSERT(x)         EK_ASSERT(x)
 #define STBI_WRITE_NO_STDIO
-#define STB_IMAGE_WRITE_STATIC
-#define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "stb/stb_image_write.h"
+// Public in stb_image_write, but declared only in its implementation (ek_vendors.c).
+unsigned char *stbi_write_png_to_mem(const unsigned char *pixels, ptrdiff_t stride_bytes, int x, int y, int n, int *out_len);
 
 ek_err_t ek_image_decode(ek_arena_t *arena, ek_arena_t *scratch, sp_mem_slice_t file, ek_image_t *out) {
   EK_ASSERT(arena != scratch);
