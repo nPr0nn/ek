@@ -72,8 +72,7 @@ u64 ek_qoi_encode_max_bytes(const ek_qoi_desc_t *desc) {
   return EK_QOI_HEADER_SIZE + EK_QOI_END_SIZE + (u64)desc->width * desc->height * (desc->channels + 1u);
 }
 
-// The ops for n pixels of `channels` bytes (a constant at each call, so each
-// gets its own loop); returns where they end.
+// Pixel i of `channels` bytes as a u32 (alpha 255 for RGB).
 static inline u32 ek_qoi_pixel(const u8 *pixels, u64 i, u32 channels) {
   u32 px;
   if (channels == 4) {
@@ -85,6 +84,18 @@ static inline u32 ek_qoi_pixel(const u8 *pixels, u64 i, u32 channels) {
   return px;
 }
 
+// Where the pixels from i on that equal px end. A function of its own, out of
+// the main loop: inlined there, the scan slowed a photo's encoding (few runs)
+// by 15% on wasm.
+static u64 ek_qoi_run_end(const u8 *pixels, u64 i, u64 n, u32 channels, u32 px) {
+  if (channels == 4) {
+    while (i < n && ek_qoi_pixel(pixels, i, 4) == px) i++;
+  } else {
+    while (i < n && ek_qoi_pixel(pixels, i, 3) == px) i++;
+  }
+  return i;
+}
+
 // The ops for n pixels of `channels` bytes (a constant at each call, so each
 // gets its own loop); returns where they end.
 static inline u64 ek_qoi_encode_ops(const u8 *pixels, u64 n, u32 channels, u8 *out, u64 at) {
@@ -92,11 +103,9 @@ static inline u64 ek_qoi_encode_ops(const u8 *pixels, u64 n, u32 channels, u8 *o
   for (u64 i = 0; i < n; i++) {
     u32 px = ek_qoi_pixel(pixels, i, channels);
     if (px == prev) {
-      // A run is measured in one tight scan, then written as the reference
-      // writes it pixel by pixel: runs of 62 while they last, then the rest.
-      u64 j = i + 1u;
-      while (j < n && ek_qoi_pixel(pixels, j, channels) == prev) j++;
-      u64 len = j - i;
+      // A run is measured in one scan, then written as the reference writes it
+      // pixel by pixel: runs of 62 while they last, then the rest.
+      u64 j = ek_qoi_run_end(pixels, i + 1u, n, channels, prev), len = j - i;
       for (; len >= 62u; len -= 62u) out[at++] = (u8)(EK_QOI_OP_RUN | 61u);
       if (len) out[at++] = (u8)(EK_QOI_OP_RUN | (len - 1u));
       i = j - 1u;
