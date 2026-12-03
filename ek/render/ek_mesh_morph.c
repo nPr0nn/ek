@@ -92,7 +92,8 @@ static void ek_morph_winding(const ek_mesh_morph_t *m, const ek_morph_source_t *
         f32 at = (w0 * p[0][axis] + w1 * p[1][axis] + w2 * p[2][axis]) / area;
         s32 from = (s32)ek_ceilf(EK_CLAMP(at, 0.0f, 1e6f));
         if (from >= (s32)m->nodes[axis]) continue;
-        wind[(u32)i * stride[u] + (u32)j * stride[v] + (u32)from * stride[axis]] += area > 0.0f ? 1 : -1;
+        wind[(u32)i * stride[u] + (u32)j * stride[v] + (u32)from * stride[axis]] =
+            (s16)(wind[(u32)i * stride[u] + (u32)j * stride[v] + (u32)from * stride[axis]] + (area > 0.0f ? 1 : -1));
       }
     }
   }

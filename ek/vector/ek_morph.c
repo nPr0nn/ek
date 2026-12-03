@@ -541,7 +541,7 @@ void ek_shape_partial(const ek_shape_t *s, f32 t, f32 lag, ek_shape_t *out) {
     bool add_close = closed && count && (s->curves[first + count - 1u].p2.x != s->curves[first].p0.x ||
                                          s->curves[first + count - 1u].p2.y != s->curves[first].p0.y);
     if (add_close) {
-      closing = (ek_curve_t){ s->curves[first + count - 1u].p2, {0}, s->curves[first].p0, true };
+      closing = (ek_curve_t){ .p0 = s->curves[first + count - 1u].p2, .p2 = s->curves[first].p0, .line = true };
       closing.p1 = ek_lerp2(closing.p0, closing.p2, 0.5f);
     }
     u32 all = count + (add_close ? 1u : 0u);

@@ -5,6 +5,7 @@
 ek_build_target_t ek_build_target(const ek_build_t *b) { return b->target; }
 ek_build_mode_t ek_build_mode(const ek_build_t *b) { return b->mode; }
 ek_build_arch_t ek_build_arch(const ek_build_t *b) { return b->arch; }
+const c8 *ek_build_cc(const ek_build_t *b) { return ek_build_cstr((ek_build_t *)b, b->cc); }
 
 ek_build_arch_t ek_build_host_arch(void) {
 #if defined(__aarch64__) || defined(_M_ARM64)
@@ -52,7 +53,14 @@ static bool ek_build_rebuild_self(ek_build_t *b, sp_str_t source, int argc, char
   sp_str_t exe = b->exe;
   sp_str_t dir = EK_S("out/builder"), list = EK_F(b, "out/builder/{}.txt", EK_STR(sp_fs_get_name(exe)));
   if (sp_os_env_get(EK_S("EK_BUILD_CHILD")).len || ek_build_self_fresh(b, list)) return false;
-  if (!ek_build_need(b, "clang", "it is the compiler everything here is built with: install it, or put it on PATH")) {
+#if defined(__clang__)
+  const c8 *self_cc = "clang";
+#elif defined(__GNUC__)
+  const c8 *self_cc = "gcc";
+#else
+  const c8 *self_cc = "cc";
+#endif
+  if (!ek_build_need(b, self_cc, "it is the compiler the builder was built with: install it, or put it on PATH")) {
     *exit_code = 1;
     return true;
   }
@@ -61,7 +69,9 @@ static bool ek_build_rebuild_self(ek_build_t *b, sp_str_t source, int argc, char
   // Beside the program, so moving it over is a rename.
   sp_str_t next = EK_F(b, "{}.new", EK_STR(exe)), old = EK_F(b, "{}.old", EK_STR(exe));
   sp_str_t deps = EK_F(b, "out/builder/{}.d", EK_STR(sp_fs_get_name(exe)));
-  ek_build_strs_t args = ek_build_words(b, "clang -O0 -MMD -MF");
+  ek_build_strs_t args = ek_build_list(b);
+  sp_da_push(args, sp_cstr_as_str(self_cc));
+  ek_build_push_words(b, &args, EK_S("-O0 -MMD -MF"));
   sp_da_push(args, deps);
   sp_da_push(args, source);
   sp_da_push(args, EK_S("-o"));
@@ -104,6 +114,12 @@ static bool ek_build_option(ek_build_t *b, int argc, char **argv, int *i) {
     if (a[1] == 'j') b->jobs = n;
     else b->port = n;
     (*i)++;
+  } else if (sp_cstr_equal(a, "-cc")) {
+    if (*i + 1 >= argc || !argv[*i + 1][0] || argv[*i + 1][0] == '-') {
+      EK_ERROR(b, "-cc needs a compiler name after it, like -cc gcc");
+      sp_sys_exit(2);
+    }
+    b->cc = sp_cstr_as_str(argv[++(*i)]);
   } else if (sp_cstr_equal(a, "-verification")) b->mode = EK_BUILD_VERIFICATION;
   else if (sp_cstr_equal(a, "-release")) b->mode = EK_BUILD_RELEASE;
   else if (sp_cstr_equal(a, "-tsan")) b->mode = EK_BUILD_TSAN;
@@ -154,7 +170,7 @@ static bool ek_build_find_root(ek_build_t *b, sp_str_t source, sp_str_t *root) {
 ek_build_t *ek_build_start_from(const c8 *file, int argc, char **argv) {
   sp_mem_t mem = sp_mem_arena_as_allocator(sp_mem_arena_new(sp_mem_os_new()));
   ek_build_t *b = sp_alloc_type(mem, ek_build_t);
-  *b = (ek_build_t){ .mem = mem, .argc = argc, .argv = argv, .target = ek_build_host(), .arch = ek_build_host_arch() };
+  *b = (ek_build_t){ .mem = mem, .argc = argc, .argv = argv, .target = ek_build_host(), .arch = ek_build_host_arch(), .cc = EK_S("clang") };
   u32 cores = ek_build_cores();
   b->jobs = cores / 4 < 2 ? 2 : cores / 4 > 8 ? 8 : cores / 4;
   b->ci = sp_os_env_get(EK_S("CI")).len > 0;
@@ -261,6 +277,7 @@ static s32 ek_build_cmd_help(ek_build_t *b) {
   ek_build_help_row("-arm64", "with -windows: Windows on ARM (Snapdragon laptops); -x64 the usual PCs");
   sp_log("\nOptions");
   ek_build_help_row("-j N", ek_build_text(b, "steps at once ({}: a quarter of the cores)", sp_fmt_uint(b->jobs)));
+  ek_build_help_row("-cc NAME", "the C compiler (default: clang; gcc works on Linux)");
   ek_build_help_row("-v", "show the commands, and why each step runs");
   ek_build_help_row("-force", "build what is up to date too");
   ek_build_help_row("-ci", "warnings are errors (also CI=1)");

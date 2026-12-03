@@ -169,11 +169,14 @@ static bool ek_build_plan_linux(ek_build_t *b, ek_build_engine_t *e) {
   ek_build_push_words(b, &e->compile, EK_S("-D_DEFAULT_SOURCE -DEK_PLATFORM_LINUX -DEK_WSI_X11 -DEK_WSI_WAYLAND -DEK_GPU_VULKAN -DEK_VIDEO_H264 "
                                                 "-DEK_AUDIO_PIPEWIRE -DEK_AUDIO_ALSA"));
   ek_build_push_dirs(b, e, &e->compile);
+  bool gcc = ek_build_is_gcc(b);
   const c8 *const modes[EK_BUILD_MODES] = {
     [EK_BUILD_DEFAULT] = "-g -O0 -DEK_DEV",
-    [EK_BUILD_VERIFICATION] = "-gline-tables-only -O1 -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all -DEK_DEV",
+    [EK_BUILD_VERIFICATION] = gcc ? "-g1 -O1 -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all -DEK_DEV"
+                                  : "-gline-tables-only -O1 -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all -DEK_DEV",
     [EK_BUILD_RELEASE] = "-O2",
-    [EK_BUILD_TSAN] = "-gline-tables-only -O1 -fno-omit-frame-pointer -fsanitize=thread -DEK_DEV",
+    [EK_BUILD_TSAN] = gcc ? "-g1 -O1 -fno-omit-frame-pointer -fsanitize=thread -DEK_DEV"
+                          : "-gline-tables-only -O1 -fno-omit-frame-pointer -fsanitize=thread -DEK_DEV",
   };
   ek_build_push_words(b, &e->compile, sp_cstr_as_str(modes[b->mode]));
   return true;
@@ -190,6 +193,10 @@ static bool ek_build_plan_linux(ek_build_t *b, ek_build_engine_t *e) {
 static bool ek_build_plan_windows_imports(ek_build_t *b, ek_build_engine_t *e);
 
 static bool ek_build_plan_windows(ek_build_t *b, ek_build_engine_t *e) {
+  if (ek_build_is_gcc(b)) {
+    EK_ERROR(b, "Windows builds need clang (not {}); drop -cc", EK_STR(b->cc));
+    return false;
+  }
   sp_str_t inc = sp_os_env_get(EK_S("WINE_INC"));
   e->wine_lib = sp_os_env_get(EK_S("WINE_LIB"));
   if (!inc.len) inc = EK_S("/usr/include/wine");
@@ -289,6 +296,10 @@ static bool ek_build_plan_windows_imports(ek_build_t *b, ek_build_engine_t *e) {
 // the page loads otherwise. No libc: sp.h brings mem*, ek_libc_shim.c the rest, and undefined functions (libm, sp's
 // WASI calls) become imports the JS side answers.
 static bool ek_build_plan_web(ek_build_t *b, ek_build_engine_t *e) {
+  if (ek_build_is_gcc(b)) {
+    EK_ERROR(b, "web builds need clang (not {}); drop -cc", EK_STR(b->cc));
+    return false;
+  }
   ek_build_push_words(b, &e->compile, EK_S("--target=wasm32 -mbulk-memory -DEK_PLATFORM_WEB -DEK_GPU_WEBGPU -DEK_AUDIO_WEB"));
   ek_build_push_dirs(b, e, &e->compile);
   sp_da_push(e->compile, EK_S("-isystem"));
@@ -383,7 +394,8 @@ static ek_build_strs_t ek_build_game_objects(ek_build_t *b, ek_build_engine_t *e
 
 static void ek_build_link_linux(ek_build_t *b, const ek_build_program_t *p, const ek_build_game_t *g, ek_build_strs_t objects) {
   const c8 *const sanitizers[EK_BUILD_MODES] = { "", "-fsanitize=address,undefined", "", "-fsanitize=thread" };
-  ek_build_job_t s = { .verb = "link", .out = ek_build_program_path(b, p), .args = ek_build_words(b, "clang"), .inputs = objects };
+  ek_build_job_t s = { .verb = "link", .out = ek_build_program_path(b, p), .args = ek_build_list(b), .inputs = objects };
+  sp_da_push(s.args, b->cc);
   if (ek_build_is_file("/usr/bin/ld.lld")) sp_da_push(s.args, EK_S("-fuse-ld=lld"));
   ek_build_push_words(b, &s.args, sp_cstr_as_str(sanitizers[b->mode]));
   ek_build_push_all(&s.args, objects);
@@ -537,7 +549,9 @@ static sp_str_t ek_build_plan_cooker(ek_build_t *b, ek_build_engine_t *e) {
   sp_str_t out = EK_F(b, "out/tools/ek_cook{}", EK_CSTR(windows ? ".exe" : ""));
   sp_str_t source = EK_F(b, "{}/cook/ek_cook.c", EK_STR(e->dir));
   ek_build_job_t s = { .verb = "compile", .out = out, .inputs = ek_build_list(b), .depfile = EK_F(b, "{}.d", EK_STR(out)),
-                       .color = true, .label = source, .args = ek_build_words(b, "clang " EK_BUILD_WARNINGS " -O0 -g") };
+                       .color = true, .label = source, .args = ek_build_list(b) };
+  sp_da_push(s.args, b->cc);
+  ek_build_push_words(b, &s.args, EK_S(EK_BUILD_WARNINGS " -O0 -g"));
   ek_build_push_words(b, &s.args, windows ? EK_S("-DEK_PLATFORM_WIN32 -DEK_WSI_WIN32 -DEK_GPU_VULKAN -DUNICODE -D_UNICODE -DNOMINMAX")
                                           : EK_S("-D_DEFAULT_SOURCE -DEK_PLATFORM_LINUX -DEK_WSI_X11 -DEK_WSI_WAYLAND -DEK_GPU_VULKAN"));
   ek_build_push_dirs(b, e, &s.args);

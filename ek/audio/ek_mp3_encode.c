@@ -354,7 +354,7 @@ static u32 ek_mp3_pair_bits(const s16 *q, u32 a, u32 z, u32 table) {
   u32 first = ek_mp3_first[table], top = ek_mp3_max[table], lin = ek_mp3_linbits[table], bits = 0;
   for (u32 i = a; i < z; i += 2u) {
     u32 x = (u32)(q[i] < 0 ? -q[i] : q[i]), y = (u32)(q[i + 1u] < 0 ? -q[i + 1u] : q[i + 1u]);
-    bits += (x != 0) + (y != 0);
+    bits += (x != 0u ? 1u : 0u) + (y != 0u ? 1u : 0u);
     if (lin) {
       bits += (x >= 15u ? lin : 0u) + (y >= 15u ? lin : 0u);
       x = EK_MIN(x, 15u);

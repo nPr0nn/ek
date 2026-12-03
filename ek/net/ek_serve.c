@@ -2,6 +2,9 @@
 // files) and sp_http.h (request parsing, response heads): no OS headers here.
 // A unity fragment for tools: define SP_IMPLEMENTATION before including it.
 #include "ek_serve.h"
+#if defined(__has_include) && __has_include(<sp/sp_http.h>)
+#include <sp/sp_http.h>
+#else
 #if defined(__clang__)
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Weverything"
@@ -9,6 +12,7 @@
 #include "../_vendors/sp/sp_http.h"
 #if defined(__clang__)
 #pragma clang diagnostic pop
+#endif
 #endif
 
 #define EK_SERVE_WORKERS 16

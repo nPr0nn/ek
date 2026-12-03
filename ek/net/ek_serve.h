@@ -1,7 +1,10 @@
 #ifndef EK_SERVE_H
 #define EK_SERVE_H
 
-// Relative paths, so build.c (which includes this) compiles with no flags.
+// Uses <sp/sp.h> when -isystem ek/_vendors is set (tools, -Werror), else relative path (build.c with no flags).
+#if defined(__has_include) && __has_include(<sp/sp.h>)
+#include <sp/sp.h>
+#else
 #if defined(__clang__)
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Weverything"
@@ -9,6 +12,7 @@
 #include "../_vendors/sp/sp.h"
 #if defined(__clang__)
 #pragma clang diagnostic pop
+#endif
 #endif
 
 // A small static file server for trying web builds locally: the build program

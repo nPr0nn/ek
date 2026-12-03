@@ -270,7 +270,7 @@ static u32 ek_aac_band_bits(const s16 *q, u32 start, u32 end, u32 cb) {
     for (u32 i = start; i < end; i += 4u) {
       u32 a = (u32)(q[i] < 0 ? -q[i] : q[i]), b = (u32)(q[i + 1u] < 0 ? -q[i + 1u] : q[i + 1u]);
       u32 c = (u32)(q[i + 2u] < 0 ? -q[i + 2u] : q[i + 2u]), d = (u32)(q[i + 3u] < 0 ? -q[i + 3u] : q[i + 3u]);
-      bits += lens[a * 27u + b * 9u + c * 3u + d] + (a != 0) + (b != 0) + (c != 0) + (d != 0);
+      bits += (u32)lens[a * 27u + b * 9u + c * 3u + d] + (a != 0u ? 1u : 0u) + (b != 0u ? 1u : 0u) + (c != 0u ? 1u : 0u) + (d != 0u ? 1u : 0u);
     }
   } else if (cb <= 6u) { // signed 2-tuple [-4, 4]
     for (u32 i = start; i < end; i += 2u) {
@@ -281,13 +281,13 @@ static u32 ek_aac_band_bits(const s16 *q, u32 start, u32 end, u32 cb) {
     u32 base = cb <= 8u ? 8u : 13u;
     for (u32 i = start; i < end; i += 2u) {
       u32 a = (u32)(q[i] < 0 ? -q[i] : q[i]), b = (u32)(q[i + 1u] < 0 ? -q[i + 1u] : q[i + 1u]);
-      bits += lens[a * base + b] + (a != 0) + (b != 0);
+      bits += (u32)lens[a * base + b] + (a != 0u ? 1u : 0u) + (b != 0u ? 1u : 0u);
     }
   } else { // cb == 11: unsigned 2-tuple [0, 16] + ESCAPE
     for (u32 i = start; i < end; i += 2u) {
       u32 a = (u32)(q[i] < 0 ? -q[i] : q[i]), b = (u32)(q[i + 1u] < 0 ? -q[i + 1u] : q[i + 1u]);
       u32 ca = EK_MIN(a, 16u), cb_ = EK_MIN(b, 16u);
-      bits += lens[ca * 17u + cb_] + (a != 0) + (b != 0);
+      bits += (u32)lens[ca * 17u + cb_] + (a != 0u ? 1u : 0u) + (b != 0u ? 1u : 0u);
       if (a >= 16u) bits += ek_aac_esc_bits(a);
       if (b >= 16u) bits += ek_aac_esc_bits(b);
     }

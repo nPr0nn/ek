@@ -43,7 +43,8 @@ void ek_build_push_common(ek_build_t *b, ek_build_strs_t *flags) {
 sp_str_t ek_build_add_compile(ek_build_t *b, sp_str_t source, sp_str_t name, ek_build_strs_t flags, const c8 *suffix) {
   sp_str_t out = EK_F(b, "{}/obj/{}{}", EK_STR(b->out), EK_STR(name), EK_CSTR(suffix));
   ek_build_job_t s = { .out = out, .depfile = EK_F(b, "{}/obj/{}.d", EK_STR(b->out), EK_STR(name)), .color = true,
-                       .verb = "compile", .label = source, .inputs = ek_build_list(b), .args = ek_build_words(b, "clang") };
+                       .verb = "compile", .label = source, .inputs = ek_build_list(b), .args = ek_build_list(b) };
+  sp_da_push(s.args, b->cc);
   ek_build_push_all(&s.args, flags);
   ek_build_push_words(b, &s.args, EK_S("-MD -MF"));
   sp_da_push(s.args, s.depfile);
@@ -120,7 +121,7 @@ static void ek_build_job_start(ek_build_t *b, ek_build_job_t *s) {
   ek_build_strs_t args = ek_build_list(b);
   if (ek_build_host() != EK_BUILD_WINDOWS) ek_build_push_words(b, &args, EK_S("nice -n 15"));
   ek_build_push_all(&args, s->args);
-  if (s->color && b->color) sp_da_push(args, EK_S("-fcolor-diagnostics"));
+  if (s->color && b->color) sp_da_push(args, ek_build_is_gcc(b) ? EK_S("-fdiagnostics-color=always") : EK_S("-fcolor-diagnostics"));
   if (b->verbose) {
     sp_str_t line = sp_str_join_n(b->mem, s->args, (u32)sp_da_size(s->args), EK_S(" "));
     ek_build_say(b, EK_BUILD_DIM, line);

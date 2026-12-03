@@ -75,7 +75,11 @@ echo '// slow' >> src/greet.c; printf 'X out/linux/obj/greet/src_greet.c.o\n' >>
 sed -i '$ d' src/greet.c
 run -v; check "an interrupted step runs again" "grep -q \"didn't finish\" $TMP/log"
 run clean; check "clean removes the build" "[[ ! -e out/linux && -e out/linux-verification ]]"
-run clean all; check "clean all removes them all" "[[ ! -e out/linux-verification ]]"
+if command -v gcc > /dev/null; then
+  run -cc gcc; check "builds with -cc gcc" "[[ \$(steps) == '7 of 7 steps' ]] && ./out/linux/hello | grep -q v3"
+  run -cc gcc; check "and is up to date with -cc gcc" "[[ \$(steps) == '0 of 7 steps' ]]"
+fi
+run clean all; check "clean all removes them all" "[[ ! -e out/linux-verification && ! -e out/linux ]]"
 
 # --- a game with its own build.c, linking the engine ---
 mkdir "$TMP/game"; cp -r "$REPO/tests/builder/game/." "$TMP/game/"; ln -s "$REPO/ek" "$TMP/game/ek"
@@ -86,6 +90,11 @@ check "run needs no name with one game, and it reads its data" "[[ $? == 0 ]] &&
 check "cooks the game's glTF assets into its data" "[[ -s out/linux/data/mygame/triangle.ekmodel && -x out/tools/ek_cook ]]"
 run; check "nothing left to do" "[[ \$(steps) =~ ^0\ of ]]"
 run -web; check "builds for the web" "[[ -s out/web/mygame.wasm && -s out/web/mygame-st.wasm && \$(cat out/web/samples.txt) == mygame ]]"
+if command -v gcc > /dev/null; then
+  run -cc gcc -web; check "refuses -cc gcc for web" "[[ \$? != 0 ]] && grep -q 'need clang' $TMP/log"
+  EK_HEADLESS=1 EK_LANES=2 EK_QUIT_AFTER=5 ./build run -cc gcc > "$TMP/log" 2>&1
+  check "a game builds and runs with -cc gcc" "[[ \$? == 0 ]] && grep -q 'read 5 bytes' $TMP/log"
+fi
 if [[ -d /usr/include/wine/windows ]]; then
   run -windows; check "builds for Windows" "[[ -s out/windows/mygame.exe ]]"
   if command -v llvm-readobj > /dev/null; then

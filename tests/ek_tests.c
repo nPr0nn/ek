@@ -285,6 +285,35 @@ static bool f32_same(f32 a, f32 b) {
   return x == y;
 }
 
+static bool event_same(const ek_event_t *a, const ek_event_t *b) {
+  if (a->type != b->type) return false;
+  switch (a->type) {
+    case EK_EVENT_WINDOW_RESIZED: return a->resize.width == b->resize.width && a->resize.height == b->resize.height;
+    case EK_EVENT_WINDOW_SCALE_CHANGED: return f32_same(a->scale.scale, b->scale.scale);
+    case EK_EVENT_KEY_DOWN:
+    case EK_EVENT_KEY_UP: return a->key.key == b->key.key && a->key.mods == b->key.mods && a->key.repeat == b->key.repeat;
+    case EK_EVENT_TEXT: return a->text.codepoint == b->text.codepoint;
+    case EK_EVENT_MOUSE_MOVED:
+    case EK_EVENT_MOUSE_DOWN:
+    case EK_EVENT_MOUSE_UP:
+    case EK_EVENT_MOUSE_ENTERED:
+    case EK_EVENT_MOUSE_LEFT:
+      return f32_same(a->mouse.x, b->mouse.x) && f32_same(a->mouse.y, b->mouse.y) && f32_same(a->mouse.dx, b->mouse.dx) &&
+             f32_same(a->mouse.dy, b->mouse.dy) && a->mouse.button == b->mouse.button && a->mouse.mods == b->mouse.mods;
+    case EK_EVENT_MOUSE_WHEEL: return f32_same(a->wheel.x, b->wheel.x) && f32_same(a->wheel.y, b->wheel.y);
+    case EK_EVENT_PAD_CONNECTED:
+    case EK_EVENT_PAD_DISCONNECTED:
+    case EK_EVENT_PAD_DOWN:
+    case EK_EVENT_PAD_UP:
+    case EK_EVENT_PAD_AXIS:
+      return a->pad.slot == b->pad.slot && a->pad.index == b->pad.index && f32_same(a->pad.value, b->pad.value) &&
+             a->pad.kind == b->pad.kind && a->pad.caps == b->pad.caps;
+    case EK_EVENT_FILE_DROPPED:
+      return f32_same(a->drop.x, b->drop.x) && f32_same(a->drop.y, b->drop.y) && a->drop.path == b->drop.path;
+    default: return true;
+  }
+}
+
 static void test_script(u32 *failures) {
   ek_arena_t *a = ek_arena_create(EK_MB(64));
   ek_arena_t *scratch = ek_arena_create(EK_MB(64));
@@ -398,7 +427,7 @@ static void test_script(u32 *failures) {
   for (u32 i = 0; same && i < EK_ARRAY_COUNT(evs); i++) {
     const ek_script_item_t *it = &sc.items[3 + i];
     same &= it->kind == EK_SCRIPT_EVENT && it->frame == (i < 3 ? 0u : 1u);
-    same &= sp_mem_is_equal(&it->event, &evs[i], sizeof(ek_event_t));
+    same &= event_same(&it->event, &evs[i]);
   }
   CHECK(same);
 

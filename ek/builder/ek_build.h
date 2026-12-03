@@ -33,6 +33,9 @@
 // folder build.c is in. It needs only clang, sp.h and this folder. Tools
 // code: never part of a game.
 
+#if defined(__has_include) && __has_include(<sp/sp.h>)
+#include <sp/sp.h>
+#else
 #if defined(__clang__)
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Weverything"
@@ -40,6 +43,7 @@
 #include "../_vendors/sp/sp.h"
 #if defined(__clang__)
 #pragma clang diagnostic pop
+#endif
 #endif
 
 typedef enum { EK_BUILD_LINUX, EK_BUILD_WINDOWS, EK_BUILD_WEB, EK_BUILD_TARGETS } ek_build_target_t;
@@ -122,6 +126,7 @@ ek_build_target_t ek_build_host(void);
 ek_build_arch_t   ek_build_arch(const ek_build_t *b);
 ek_build_arch_t   ek_build_host_arch(void);
 ek_build_mode_t   ek_build_mode(const ek_build_t *b);
+const c8         *ek_build_cc(const ek_build_t *b);
 const c8         *ek_build_out(ek_build_t *b, const c8 *path); // "out/linux/<path>"
 const c8         *ek_build_text(ek_build_t *b, const c8 *fmt, ...); // formatted with sp_fmt; lives as long as the build
 bool              ek_build_is_file(const c8 *path);

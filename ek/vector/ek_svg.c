@@ -240,7 +240,7 @@ static bool ek_svg_hex_color(const c8 *p, u32 n, ek_color_t *out) {
   }
   if (n == 6 || n == 8) {
     *out = (ek_color_t){ (u8)(v[0] << 4 | v[1]), (u8)(v[2] << 4 | v[3]), (u8)(v[4] << 4 | v[5]),
-                         n == 8 ? (u8)(v[6] << 4 | v[7]) : 255 };
+                         (u8)(n == 8 ? (v[6] << 4 | v[7]) : 255) };
     return true;
   }
   return false;
@@ -433,7 +433,7 @@ static void ek_svg_parse_paint(sp_str_t v, ek_svg_src_t *out) {
     }
     return;
   }
-  ek_color_t c;
+  ek_color_t c = {0};
   if (ek_svg_color(v, &c)) *out = (ek_svg_src_t){ .kind = EK_SVG_SRC_COLOR, .color = c };
 }
 
@@ -617,7 +617,7 @@ static ek_color_t ek_svg_stop_color(const f32 *stops, const ek_color_t *colors, 
 static ek_svg_paint_t ek_svg_resolve(ek_svg_parser_t *p, const ek_svg_src_t *src, const ek_svg_state_t *st, f32 opacity,
                                      ek_rect_t bbox) {
   ek_svg_paint_t out = {0};
-  ek_color_t c;
+  ek_color_t c = {0};
   switch (src->kind) {
     case EK_SVG_SRC_NONE: return out;
     case EK_SVG_SRC_COLOR: c = src->color; break;

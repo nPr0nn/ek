@@ -69,7 +69,14 @@ u64   ek_tt_strlen(const c8 *s);
 #define KBTS_MEMSET(d, v, n) EK_MEM_SET((d), (v), (n))
 #define KBTS_MEMCPY(d, s, n) EK_MEM_COPY((d), (s), (n))
 #define KB_TEXT_SHAPE_IMPLEMENTATION
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wstringop-overflow"
+#endif
 #include "kb/kb_text_shape.h"
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 
 // qoa (ek/audio/ek_qoa.c)
 #ifndef QOA_NO_STDIO

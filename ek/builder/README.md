@@ -150,7 +150,7 @@ runs, `-force` runs them all. The state is in `out/<target>/build.txt`.
 Steps run on a quarter of the cores (`-j N`) at low priority, so the machine stays usable. `compile_commands.json` is
 written for editors.
 
-Limits: clang only; a string of flags is split at spaces (no quoting: give paths with spaces through `.sources` or a
+Limits: clang by default (`-cc gcc` works on Linux desktop; Windows and web builds need clang); a string of flags is split at spaces (no quoting: give paths with spaces through `.sources` or a
 step's `.args`); building on Windows (with LLVM and the Windows SDK) runs under Wine but is untested on a real PC.
 
 ## The files

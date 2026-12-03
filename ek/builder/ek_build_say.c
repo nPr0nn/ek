@@ -178,7 +178,7 @@ static void ek_build_say_unknown(ek_build_t *b, sp_str_t word, bool commands) {
 }
 
 static void ek_build_say_option(ek_build_t *b, sp_str_t word) {
-  const c8 *const own[] = { "-verification", "-release", "-tsan", "-linux", "-windows", "-web", "-ci", "-force", "-no-open", "-port", "-j", "-v" };
+  const c8 *const own[] = { "-verification", "-release", "-tsan", "-linux", "-windows", "-web", "-x64", "-arm64", "-cc", "-ci", "-force", "-no-open", "-port", "-j", "-v" };
   ek_build_strs_t guesses = ek_build_list(b);
   for (u32 i = 0; i < sizeof(own) / sizeof(own[0]); i++) ek_build_guess(&guesses, word, sp_cstr_as_str(own[i]));
   sp_da_for(b->flags, i) ek_build_guess(&guesses, word, sp_cstr_as_str(b->flags[i].name));

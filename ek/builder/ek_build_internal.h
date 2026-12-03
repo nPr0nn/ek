@@ -68,6 +68,7 @@ struct ek_build {
   ek_build_target_t target;
   ek_build_arch_t arch;
   ek_build_mode_t mode;
+  sp_str_t cc; // compiler executable ("clang" by default; -cc picks another)
   u32 jobs, port;
   bool ci, verbose, no_open, force;
   ek_build_strs_t words;   // the command, names and unclaimed options, in order
@@ -139,6 +140,7 @@ void     ek_build_push_common(ek_build_t *b, ek_build_strs_t *flags);
 // ek_build_programs.c
 const ek_build_program_t *ek_build_find(ek_build_t *b, sp_str_t name);
 sp_str_t ek_build_program_path(ek_build_t *b, const ek_build_program_t *p);
+bool     ek_build_is_gcc(const ek_build_t *b);
 
 extern const c8 *const ek_build_target_names[EK_BUILD_TARGETS];
 extern const c8 *const ek_build_mode_names[EK_BUILD_MODES];

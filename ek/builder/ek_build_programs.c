@@ -22,12 +22,22 @@ sp_str_t ek_build_program_path(ek_build_t *b, const ek_build_program_t *p) {
   return EK_F(b, "{}/{}{}{}", EK_STR(dir), EK_CSTR(p->library ? "lib" : ""), EK_CSTR(p->name), EK_CSTR(ext));
 }
 
+bool ek_build_is_gcc(const ek_build_t *b) {
+  if (b->compiler.len) return !sp_str_contains(b->compiler, EK_S("clang"));
+  return sp_str_contains(b->cc, EK_S("gcc"));
+}
+
 static const c8 *ek_build_mode_flags(const ek_build_t *b) {
   bool windows = ek_build_host() == EK_BUILD_WINDOWS; // no UBSan runtime to count on there
+  bool gcc = ek_build_is_gcc(b);
   switch (b->mode) {
-    case EK_BUILD_VERIFICATION: return windows ? "-gline-tables-only -O1" : "-gline-tables-only -O1 -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all";
+    case EK_BUILD_VERIFICATION:
+      if (windows) return "-gline-tables-only -O1";
+      return gcc ? "-g1 -O1 -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all"
+                 : "-gline-tables-only -O1 -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all";
     case EK_BUILD_DEFAULT: return "-g -O0";
-    case EK_BUILD_TSAN: return "-gline-tables-only -O1 -fno-omit-frame-pointer -fsanitize=thread";
+    case EK_BUILD_TSAN: return gcc ? "-g1 -O1 -fno-omit-frame-pointer -fsanitize=thread"
+                                   : "-gline-tables-only -O1 -fno-omit-frame-pointer -fsanitize=thread";
     default: return "-O2";
   }
 }
@@ -59,8 +69,11 @@ static bool ek_build_plan(ek_build_t *b, const ek_build_program_t *p) {
   }
   ek_build_job_t link = { .out = ek_build_program_path(b, p), .inputs = inputs, .verb = "link" };
   if (p->library) {
-    if (!ek_build_need(b, "llvm-ar", "it comes with LLVM")) return false;
-    link.args = ek_build_words(b, "llvm-ar rcs");
+    const c8 *ar = ek_build_is_gcc(b) || !ek_build_on_path(b, EK_S("llvm-ar")) ? "ar" : "llvm-ar";
+    if (!ek_build_need(b, ar, sp_cstr_equal(ar, "llvm-ar") ? "it comes with LLVM" : "it comes with binutils")) return false;
+    link.args = ek_build_list(b);
+    sp_da_push(link.args, sp_cstr_as_str(ar));
+    sp_da_push(link.args, EK_S("rcs"));
     sp_da_push(link.args, link.out);
     ek_build_push_all(&link.args, inputs);
     ek_build_add(b, link);
@@ -76,7 +89,8 @@ static bool ek_build_plan(ek_build_t *b, const ek_build_program_t *p) {
     sp_da_push(inputs, ek_build_program_path(b, lib));
     link.inputs = inputs;
   }
-  link.args = ek_build_words(b, "clang");
+  link.args = ek_build_list(b);
+  sp_da_push(link.args, b->cc);
   if (!p->plain) ek_build_push_words(b, &link.args, sp_cstr_as_str(ek_build_mode_link(b)));
   ek_build_push_all(&link.args, inputs);
   sp_da_push(link.args, EK_S("-o"));
@@ -152,10 +166,11 @@ static bool ek_build_make_list(ek_build_t *b, ek_build_strs_t wanted) {
   if (all) sp_da_for(b->programs, i) if (!b->programs[i]->group) sp_da_push(programs, (const ek_build_program_t *)b->programs[i]);
 
   if (!b->loaded) {
-    if (!ek_build_need(b, "clang", "it is the compiler everything here is built with: install it, or put it on PATH")) return false;
-    b->compiler = sp_cstr_as_str(ek_build_capture(b, "clang --version"));
+    const c8 *cc = ek_build_cstr(b, b->cc);
+    if (!ek_build_need(b, cc, "install it, put it on PATH, or pick another compiler with -cc")) return false;
+    b->compiler = sp_cstr_as_str(ek_build_capture(b, ek_build_text(b, "{} --version", EK_CSTR(cc))));
     if (!b->compiler.len) {
-      EK_ERROR(b, "clang is there but doesn't run (try clang --version)");
+      EK_ERROR(b, "{} is there but doesn't run (try {} --version)", EK_CSTR(cc), EK_CSTR(cc));
       return false;
     }
     sp_str_ht_init(b->mem, b->records);
