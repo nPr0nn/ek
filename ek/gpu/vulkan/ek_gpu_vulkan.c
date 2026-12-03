@@ -1800,6 +1800,9 @@ ek_gpu_pipeline_h ek_gpu_pipeline_create(ek_gpu_t *gpu, const ek_gpu_pipeline_de
     .pColorAttachmentFormats = color_formats,
     .depthAttachmentFormat = has_depth ? ek_vk_format(desc->depth_format) : VK_FORMAT_UNDEFINED,
   };
+  if (desc->bindless && !gpu->bindless) {
+    EK_LOG(EK_LOG_WARN, "gpu", "ek_gpu_pipeline_create(.bindless): bindless textures are off on this device; check ek_gpu_bindless()");
+  }
   VkGraphicsPipelineCreateInfo info = {
     .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
     .pNext = &rendering,

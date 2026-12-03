@@ -142,6 +142,7 @@ struct ek_gpu {
     u32 width, height;
     bool window;
   } reads[EK_GPU_READS];
+  u32 bindless_warned; // bitmask: one warning per bindless call that reached WebGPU
 };
 
 static const c8 *ek_wg_format_name(ek_gpu_format_t format) {
@@ -246,7 +247,15 @@ static u32 ek_wg_f32_bits(f32 value) {
   return bits;
 }
 
+static void ek_wg_warn_bindless(ek_gpu_t *gpu, u32 bit, const c8 *what) {
+  if (gpu->bindless_warned & bit) return;
+  gpu->bindless_warned |= bit;
+  EK_LOG(EK_LOG_WARN, "gpu", "{}: WebGPU has no bindless textures; check ek_gpu_bindless() and fall back to 8-slot binding",
+         sp_fmt_cstr(what));
+}
+
 ek_gpu_pipeline_h ek_gpu_pipeline_create(ek_gpu_t *gpu, const ek_gpu_pipeline_desc_t *desc) {
+  if (desc->bindless) ek_wg_warn_bindless(gpu, 1u << 0, "ek_gpu_pipeline_create(.bindless)");
   const ek_gpu_stage_t *stages[2] = { &desc->vertex, &desc->fragment };
   bool has_depth = desc->depth_format != EK_GPU_FORMAT_UNDEFINED;
   if (has_depth && !ek_gpu_format_is_depth(desc->depth_format)) {
@@ -549,17 +558,19 @@ bool ek_gpu_bindless(ek_gpu_t *gpu) {
 }
 
 u32 ek_gpu_texture_index(ek_gpu_t *gpu, ek_gpu_texture_h texture) {
-  (void)gpu, (void)texture;
+  (void)texture;
+  ek_wg_warn_bindless(gpu, 1u << 1, "ek_gpu_texture_index");
   return 0;
 }
 
 u32 ek_gpu_sampler_index(ek_gpu_t *gpu, ek_gpu_sampler_h sampler) {
-  (void)gpu, (void)sampler;
+  (void)sampler;
+  ek_wg_warn_bindless(gpu, 1u << 2, "ek_gpu_sampler_index");
   return 0;
 }
 
 void ek_gpu_bind_bindless(ek_gpu_cmd_t *cmd) {
-  (void)cmd;
+  ek_wg_warn_bindless(cmd->gpu, 1u << 3, "ek_gpu_bind_bindless");
 }
 
 u32 ek_gpu_window_kinds(ek_arena_t *scratch) {
