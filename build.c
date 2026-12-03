@@ -54,6 +54,7 @@ int main(int argc, char **argv) {
   tool(b, "ek_serve", "serves a web build", "tools/serve/ek_serve.c", "", "");
   tool(b, "ek_audioconv", "WAV, QOA and Ogg to QOA or WAV", "tools/audio/ek_audioconv.c", engine, libs);
   tool(b, "ui_bench", "times the UI's build and layout", "tools/testing/ui_bench.c", engine, libs);
+  tool(b, "codec_bench", "times our codecs' encoding and decoding", "tools/testing/codec_bench.c", engine, libs);
   if (linux_host) { // they drive Linux: X11 windows, and a uinput gamepad
     tool(b, "xdrive", "drives X11 windows (tests)", "tools/testing/xdrive.c", "", "-lX11 -lXtst");
     tool(b, "padsim", "a virtual gamepad (tests)", "tools/testing/padsim.c", "", "");

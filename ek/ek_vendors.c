@@ -78,15 +78,6 @@ u64   ek_tt_strlen(const c8 *s);
 #pragma GCC diagnostic pop
 #endif
 
-// qoa (ek/audio/ek_qoa.c)
-#ifndef QOA_NO_STDIO
-  #define QOA_NO_STDIO
-#endif
-#define QOA_MALLOC(sz) ((void)(sz), (void *)0)
-#define QOA_FREE(p)    ((void)(p))
-#define QOA_IMPLEMENTATION
-#include "qo/qoa.h"
-
 // dr_wav (ek/audio/ek_wav.c)
 #ifndef DR_WAV_NO_STDIO
   #define DR_WAV_NO_STDIO
@@ -326,20 +317,5 @@ void *ek_plm_realloc(void *p, u64 size);
 #endif // EK_VIDEO_H264
 
 #endif // !EK_NO_VIDEO
-
-#if !defined(EK_BASE_ONLY) && defined(EK_GPU_VULKAN)
-// volk (ek/gpu/vulkan/ek_gpu_vulkan.c)
-#if defined(EK_WSI_X11) && !defined(VK_USE_PLATFORM_XLIB_KHR)
-  #define VK_USE_PLATFORM_XLIB_KHR
-#endif
-#if defined(EK_WSI_WAYLAND) && !defined(VK_USE_PLATFORM_WAYLAND_KHR)
-  #define VK_USE_PLATFORM_WAYLAND_KHR
-#endif
-#if defined(EK_WSI_WIN32) && !defined(VK_USE_PLATFORM_WIN32_KHR)
-  #define VK_USE_PLATFORM_WIN32_KHR
-#endif
-#define VOLK_IMPLEMENTATION
-#include "volk/volk.h"
-#endif
 
 #endif // !EK_CORE_ONLY

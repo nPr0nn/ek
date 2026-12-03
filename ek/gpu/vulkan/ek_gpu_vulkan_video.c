@@ -119,6 +119,7 @@ static void ek_vk_video_pack_nv12(const u8 *y, const u8 *u, const u8 *v, u32 w, 
 
 static bool ek_vk_video_find_nv12(ek_gpu_t *gpu, const VkVideoProfileInfoKHR *profile, VkImageUsageFlags usage,
                                   bool prefer_linear, VkImageTiling *out_tiling, VkImageCreateFlags *out_flags) {
+  const ek_vk_instance_fns_t *vki = &gpu->vki;
   VkVideoProfileListInfoKHR list = {
     .sType = VK_STRUCTURE_TYPE_VIDEO_PROFILE_LIST_INFO_KHR,
     .profileCount = 1,
@@ -130,7 +131,7 @@ static bool ek_vk_video_find_nv12(ek_gpu_t *gpu, const VkVideoProfileInfoKHR *pr
     .imageUsage = usage,
   };
   u32 count = 0;
-  if (vkGetPhysicalDeviceVideoFormatPropertiesKHR(gpu->physical, &info, &count, NULL) != VK_SUCCESS || !count) {
+  if (vki->GetPhysicalDeviceVideoFormatPropertiesKHR(gpu->physical, &info, &count, NULL) != VK_SUCCESS || !count) {
     return false;
   }
   if (count > 32u) count = 32u;
@@ -138,7 +139,7 @@ static bool ek_vk_video_find_nv12(ek_gpu_t *gpu, const VkVideoProfileInfoKHR *pr
   for (u32 i = 0; i < count; i++) {
     props[i] = (VkVideoFormatPropertiesKHR){ .sType = VK_STRUCTURE_TYPE_VIDEO_FORMAT_PROPERTIES_KHR };
   }
-  if (vkGetPhysicalDeviceVideoFormatPropertiesKHR(gpu->physical, &info, &count, props) != VK_SUCCESS) return false;
+  if (vki->GetPhysicalDeviceVideoFormatPropertiesKHR(gpu->physical, &info, &count, props) != VK_SUCCESS) return false;
   bool found = false;
   for (u32 i = 0; i < count; i++) {
     if (props[i].format != VK_FORMAT_G8_B8R8_2PLANE_420_UNORM) continue;
@@ -157,38 +158,41 @@ static bool ek_vk_video_find_nv12(ek_gpu_t *gpu, const VkVideoProfileInfoKHR *pr
 }
 
 void ek_gpu_video_enc_destroy(ek_gpu_video_enc_t *enc) {
+  const ek_vk_device_fns_t *vk = &enc->gpu->vk;
   if (!enc || !enc->gpu || !enc->gpu->device) return;
   VkDevice dev = enc->gpu->device;
-  if (enc->enc_fence) vkWaitForFences(dev, 1, &enc->enc_fence, VK_TRUE, 2000000000ull);
-  if (enc->query_pool) vkDestroyQueryPool(dev, enc->query_pool, NULL);
-  if (enc->enc_fence) vkDestroyFence(dev, enc->enc_fence, NULL);
-  if (enc->enc_pool) vkDestroyCommandPool(dev, enc->enc_pool, NULL);
-  if (enc->xfer_done) vkDestroySemaphore(dev, enc->xfer_done, NULL);
-  if (enc->xfer_pool) vkDestroyCommandPool(dev, enc->xfer_pool, NULL);
-  if (enc->dst_mapped && enc->dst_mem) vkUnmapMemory(dev, enc->dst_mem);
-  if (enc->dst_buf) vkDestroyBuffer(dev, enc->dst_buf, NULL);
-  if (enc->dst_mem) vkFreeMemory(dev, enc->dst_mem, NULL);
-  if (enc->staging_mapped && enc->staging_mem) vkUnmapMemory(dev, enc->staging_mem);
-  if (enc->staging_buf) vkDestroyBuffer(dev, enc->staging_buf, NULL);
-  if (enc->staging_mem) vkFreeMemory(dev, enc->staging_mem, NULL);
+  if (enc->enc_fence) vk->WaitForFences(dev, 1, &enc->enc_fence, VK_TRUE, 2000000000ull);
+  if (enc->query_pool) vk->DestroyQueryPool(dev, enc->query_pool, NULL);
+  if (enc->enc_fence) vk->DestroyFence(dev, enc->enc_fence, NULL);
+  if (enc->enc_pool) vk->DestroyCommandPool(dev, enc->enc_pool, NULL);
+  if (enc->xfer_done) vk->DestroySemaphore(dev, enc->xfer_done, NULL);
+  if (enc->xfer_pool) vk->DestroyCommandPool(dev, enc->xfer_pool, NULL);
+  if (enc->dst_mapped && enc->dst_mem) vk->UnmapMemory(dev, enc->dst_mem);
+  if (enc->dst_buf) vk->DestroyBuffer(dev, enc->dst_buf, NULL);
+  if (enc->dst_mem) vk->FreeMemory(dev, enc->dst_mem, NULL);
+  if (enc->staging_mapped && enc->staging_mem) vk->UnmapMemory(dev, enc->staging_mem);
+  if (enc->staging_buf) vk->DestroyBuffer(dev, enc->staging_buf, NULL);
+  if (enc->staging_mem) vk->FreeMemory(dev, enc->staging_mem, NULL);
   for (u32 i = 0; i < 2u; i++) {
-    if (enc->dpb_views[i]) vkDestroyImageView(dev, enc->dpb_views[i], NULL);
+    if (enc->dpb_views[i]) vk->DestroyImageView(dev, enc->dpb_views[i], NULL);
   }
-  if (enc->dpb_image) vkDestroyImage(dev, enc->dpb_image, NULL);
-  if (enc->dpb_mem) vkFreeMemory(dev, enc->dpb_mem, NULL);
-  if (enc->src_view) vkDestroyImageView(dev, enc->src_view, NULL);
-  if (enc->src_mapped && enc->src_mem) vkUnmapMemory(dev, enc->src_mem);
-  if (enc->src_image) vkDestroyImage(dev, enc->src_image, NULL);
-  if (enc->src_mem) vkFreeMemory(dev, enc->src_mem, NULL);
-  if (enc->params) vkDestroyVideoSessionParametersKHR(dev, enc->params, NULL);
-  if (enc->session) vkDestroyVideoSessionKHR(dev, enc->session, NULL);
+  if (enc->dpb_image) vk->DestroyImage(dev, enc->dpb_image, NULL);
+  if (enc->dpb_mem) vk->FreeMemory(dev, enc->dpb_mem, NULL);
+  if (enc->src_view) vk->DestroyImageView(dev, enc->src_view, NULL);
+  if (enc->src_mapped && enc->src_mem) vk->UnmapMemory(dev, enc->src_mem);
+  if (enc->src_image) vk->DestroyImage(dev, enc->src_image, NULL);
+  if (enc->src_mem) vk->FreeMemory(dev, enc->src_mem, NULL);
+  if (enc->params) vk->DestroyVideoSessionParametersKHR(dev, enc->params, NULL);
+  if (enc->session) vk->DestroyVideoSessionKHR(dev, enc->session, NULL);
   for (u32 i = 0; i < enc->session_mem_count; i++) {
-    if (enc->session_mem[i]) vkFreeMemory(dev, enc->session_mem[i], NULL);
+    if (enc->session_mem[i]) vk->FreeMemory(dev, enc->session_mem[i], NULL);
   }
   enc->gpu = NULL;
 }
 
 ek_gpu_video_enc_t *ek_gpu_video_enc_create(ek_gpu_t *gpu, ek_arena_t *arena, const ek_gpu_video_enc_desc_t *desc) {
+  const ek_vk_device_fns_t *vk = &gpu->vk;
+  const ek_vk_instance_fns_t *vki = &gpu->vki;
   if (!ek_gpu_video_encode_supported(gpu) || !arena || !desc) return NULL;
   if (desc->width < 16u || desc->height < 16u || (desc->width & 1u) || (desc->height & 1u)) return NULL;
 
@@ -223,7 +227,7 @@ ek_gpu_video_enc_t *ek_gpu_video_enc_create(ek_gpu_t *gpu, ek_arena_t *arena, co
   bool profile_ok = false;
   for (u32 p = 0; p < 2u; p++) {
     h264_profile.stdProfileIdc = profiles[p];
-    if (vkGetPhysicalDeviceVideoCapabilitiesKHR(gpu->physical, &profile, &caps) == VK_SUCCESS) {
+    if (vki->GetPhysicalDeviceVideoCapabilitiesKHR(gpu->physical, &profile, &caps) == VK_SUCCESS) {
       profile_ok = true;
       break;
     }
@@ -293,10 +297,10 @@ ek_gpu_video_enc_t *ek_gpu_video_enc_create(ek_gpu_t *gpu, ek_arena_t *arena, co
     .maxActiveReferencePictures = 1u,
     .pStdHeaderVersion = &caps.stdHeaderVersion,
   };
-  if (vkCreateVideoSessionKHR(dev, &sess_info, NULL, &enc->session) != VK_SUCCESS) goto fail;
+  if (vk->CreateVideoSessionKHR(dev, &sess_info, NULL, &enc->session) != VK_SUCCESS) goto fail;
 
   u32 mem_count = 0;
-  if (vkGetVideoSessionMemoryRequirementsKHR(dev, enc->session, &mem_count, NULL) != VK_SUCCESS) goto fail;
+  if (vk->GetVideoSessionMemoryRequirementsKHR(dev, enc->session, &mem_count, NULL) != VK_SUCCESS) goto fail;
   if (mem_count > EK_VK_VIDEO_MAX_MEM_BINDS) goto fail;
   if (mem_count > 0) {
     VkVideoSessionMemoryRequirementsKHR mem_reqs[EK_VK_VIDEO_MAX_MEM_BINDS];
@@ -304,7 +308,7 @@ ek_gpu_video_enc_t *ek_gpu_video_enc_create(ek_gpu_t *gpu, ek_arena_t *arena, co
     for (u32 i = 0; i < mem_count; i++) {
       mem_reqs[i] = (VkVideoSessionMemoryRequirementsKHR){ .sType = VK_STRUCTURE_TYPE_VIDEO_SESSION_MEMORY_REQUIREMENTS_KHR };
     }
-    if (vkGetVideoSessionMemoryRequirementsKHR(dev, enc->session, &mem_count, mem_reqs) != VK_SUCCESS) goto fail;
+    if (vk->GetVideoSessionMemoryRequirementsKHR(dev, enc->session, &mem_count, mem_reqs) != VK_SUCCESS) goto fail;
     for (u32 i = 0; i < mem_count; i++) {
       u32 mt = 0;
       if (!ek_vk_pick_memory(gpu, mem_reqs[i].memoryRequirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &mt) &&
@@ -316,7 +320,7 @@ ek_gpu_video_enc_t *ek_gpu_video_enc_create(ek_gpu_t *gpu, ek_arena_t *arena, co
         .allocationSize = mem_reqs[i].memoryRequirements.size,
         .memoryTypeIndex = mt,
       };
-      if (vkAllocateMemory(dev, &ai, NULL, &enc->session_mem[i]) != VK_SUCCESS) goto fail;
+      if (vk->AllocateMemory(dev, &ai, NULL, &enc->session_mem[i]) != VK_SUCCESS) goto fail;
       enc->session_mem_count = i + 1u;
       binds[i] = (VkBindVideoSessionMemoryInfoKHR){
         .sType = VK_STRUCTURE_TYPE_BIND_VIDEO_SESSION_MEMORY_INFO_KHR,
@@ -326,7 +330,7 @@ ek_gpu_video_enc_t *ek_gpu_video_enc_create(ek_gpu_t *gpu, ek_arena_t *arena, co
         .memorySize = mem_reqs[i].memoryRequirements.size,
       };
     }
-    if (vkBindVideoSessionMemoryKHR(dev, enc->session, mem_count, binds) != VK_SUCCESS) goto fail;
+    if (vk->BindVideoSessionMemoryKHR(dev, enc->session, mem_count, binds) != VK_SUCCESS) goto fail;
   }
 
   // 2. SPS & PPS + driver-encoded Annex B parameter headers.
@@ -399,7 +403,7 @@ ek_gpu_video_enc_t *ek_gpu_video_enc_create(ek_gpu_t *gpu, ek_arena_t *arena, co
     .pNext = &h264_params,
     .videoSession = enc->session,
   };
-  if (vkCreateVideoSessionParametersKHR(dev, &params_info, NULL, &enc->params) != VK_SUCCESS) goto fail;
+  if (vk->CreateVideoSessionParametersKHR(dev, &params_info, NULL, &enc->params) != VK_SUCCESS) goto fail;
 
   VkVideoEncodeH264SessionParametersGetInfoKHR h264_get = {
     .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_SESSION_PARAMETERS_GET_INFO_KHR,
@@ -421,7 +425,7 @@ ek_gpu_video_enc_t *ek_gpu_video_enc_create(ek_gpu_t *gpu, ek_arena_t *arena, co
     .pNext = &h264_fb,
   };
   size_t hdr_size = sizeof(enc->headers);
-  if (vkGetEncodedVideoSessionParametersKHR(dev, &get_info, &fb, &hdr_size, enc->headers) != VK_SUCCESS ||
+  if (vk->GetEncodedVideoSessionParametersKHR(dev, &get_info, &fb, &hdr_size, enc->headers) != VK_SUCCESS ||
       hdr_size < 8u || hdr_size > sizeof(enc->headers)) {
     goto fail;
   }
@@ -452,9 +456,9 @@ ek_gpu_video_enc_t *ek_gpu_video_enc_create(ek_gpu_t *gpu, ek_arena_t *arena, co
     .pQueueFamilyIndices = concurrent ? src_families : NULL,
     .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
   };
-  if (vkCreateImage(dev, &src_ci, NULL, &enc->src_image) != VK_SUCCESS) goto fail;
+  if (vk->CreateImage(dev, &src_ci, NULL, &enc->src_image) != VK_SUCCESS) goto fail;
   VkMemoryRequirements src_req;
-  vkGetImageMemoryRequirements(dev, enc->src_image, &src_req);
+  vk->GetImageMemoryRequirements(dev, enc->src_image, &src_req);
   u32 src_mt = 0;
   VkMemoryPropertyFlags src_props = src_linear
       ? (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
@@ -465,18 +469,18 @@ ek_gpu_video_enc_t *ek_gpu_video_enc_create(ek_gpu_t *gpu, ek_arena_t *arena, co
     .allocationSize = src_req.size,
     .memoryTypeIndex = src_mt,
   };
-  if (vkAllocateMemory(dev, &src_ai, NULL, &enc->src_mem) != VK_SUCCESS ||
-      vkBindImageMemory(dev, enc->src_image, enc->src_mem, 0) != VK_SUCCESS) {
+  if (vk->AllocateMemory(dev, &src_ai, NULL, &enc->src_mem) != VK_SUCCESS ||
+      vk->BindImageMemory(dev, enc->src_image, enc->src_mem, 0) != VK_SUCCESS) {
     goto fail;
   }
   if (src_linear) {
     void *p = NULL;
-    if (vkMapMemory(dev, enc->src_mem, 0, src_req.size, 0, &p) != VK_SUCCESS) goto fail;
+    if (vk->MapMemory(dev, enc->src_mem, 0, src_req.size, 0, &p) != VK_SUCCESS) goto fail;
     enc->src_mapped = p;
     VkImageSubresource sr0 = { .aspectMask = VK_IMAGE_ASPECT_PLANE_0_BIT };
     VkImageSubresource sr1 = { .aspectMask = VK_IMAGE_ASPECT_PLANE_1_BIT };
-    vkGetImageSubresourceLayout(dev, enc->src_image, &sr0, &enc->src_layout_y);
-    vkGetImageSubresourceLayout(dev, enc->src_image, &sr1, &enc->src_layout_uv);
+    vk->GetImageSubresourceLayout(dev, enc->src_image, &sr0, &enc->src_layout_y);
+    vk->GetImageSubresourceLayout(dev, enc->src_image, &sr1, &enc->src_layout_uv);
   } else {
     u64 stg_size = (u64)coded_w * coded_h * 3u / 2u;
     VkBufferCreateInfo stg_ci = {
@@ -485,9 +489,9 @@ ek_gpu_video_enc_t *ek_gpu_video_enc_create(ek_gpu_t *gpu, ek_arena_t *arena, co
       .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
       .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
     };
-    if (vkCreateBuffer(dev, &stg_ci, NULL, &enc->staging_buf) != VK_SUCCESS) goto fail;
+    if (vk->CreateBuffer(dev, &stg_ci, NULL, &enc->staging_buf) != VK_SUCCESS) goto fail;
     VkMemoryRequirements stg_req;
-    vkGetBufferMemoryRequirements(dev, enc->staging_buf, &stg_req);
+    vk->GetBufferMemoryRequirements(dev, enc->staging_buf, &stg_req);
     u32 stg_mt = 0;
     if (!ek_vk_pick_memory(gpu, stg_req.memoryTypeBits,
                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &stg_mt)) {
@@ -499,9 +503,9 @@ ek_gpu_video_enc_t *ek_gpu_video_enc_create(ek_gpu_t *gpu, ek_arena_t *arena, co
       .memoryTypeIndex = stg_mt,
     };
     void *p = NULL;
-    if (vkAllocateMemory(dev, &stg_ai, NULL, &enc->staging_mem) != VK_SUCCESS ||
-        vkBindBufferMemory(dev, enc->staging_buf, enc->staging_mem, 0) != VK_SUCCESS ||
-        vkMapMemory(dev, enc->staging_mem, 0, stg_size, 0, &p) != VK_SUCCESS) {
+    if (vk->AllocateMemory(dev, &stg_ai, NULL, &enc->staging_mem) != VK_SUCCESS ||
+        vk->BindBufferMemory(dev, enc->staging_buf, enc->staging_mem, 0) != VK_SUCCESS ||
+        vk->MapMemory(dev, enc->staging_mem, 0, stg_size, 0, &p) != VK_SUCCESS) {
       goto fail;
     }
     enc->staging_mapped = p;
@@ -510,16 +514,16 @@ ek_gpu_video_enc_t *ek_gpu_video_enc_create(ek_gpu_t *gpu, ek_arena_t *arena, co
       .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
       .queueFamilyIndex = gpu->video_transfer_family,
     };
-    if (vkCreateCommandPool(dev, &xcp, NULL, &enc->xfer_pool) != VK_SUCCESS) goto fail;
+    if (vk->CreateCommandPool(dev, &xcp, NULL, &enc->xfer_pool) != VK_SUCCESS) goto fail;
     VkCommandBufferAllocateInfo xca = {
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
       .commandPool = enc->xfer_pool,
       .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
       .commandBufferCount = 1,
     };
-    if (vkAllocateCommandBuffers(dev, &xca, &enc->xfer_cb) != VK_SUCCESS) goto fail;
+    if (vk->AllocateCommandBuffers(dev, &xca, &enc->xfer_cb) != VK_SUCCESS) goto fail;
     VkSemaphoreCreateInfo sci = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
-    if (vkCreateSemaphore(dev, &sci, NULL, &enc->xfer_done) != VK_SUCCESS) goto fail;
+    if (vk->CreateSemaphore(dev, &sci, NULL, &enc->xfer_done) != VK_SUCCESS) goto fail;
   }
 
   VkImageViewCreateInfo src_vi = {
@@ -529,7 +533,7 @@ ek_gpu_video_enc_t *ek_gpu_video_enc_create(ek_gpu_t *gpu, ek_arena_t *arena, co
     .format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
     .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
   };
-  if (vkCreateImageView(dev, &src_vi, NULL, &enc->src_view) != VK_SUCCESS) goto fail;
+  if (vk->CreateImageView(dev, &src_vi, NULL, &enc->src_view) != VK_SUCCESS) goto fail;
 
   // 4. 2-layer DPB image + 2 per-layer image views.
   VkImageCreateInfo dpb_ci = {
@@ -547,9 +551,9 @@ ek_gpu_video_enc_t *ek_gpu_video_enc_create(ek_gpu_t *gpu, ek_arena_t *arena, co
     .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
     .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
   };
-  if (vkCreateImage(dev, &dpb_ci, NULL, &enc->dpb_image) != VK_SUCCESS) goto fail;
+  if (vk->CreateImage(dev, &dpb_ci, NULL, &enc->dpb_image) != VK_SUCCESS) goto fail;
   VkMemoryRequirements dpb_req;
-  vkGetImageMemoryRequirements(dev, enc->dpb_image, &dpb_req);
+  vk->GetImageMemoryRequirements(dev, enc->dpb_image, &dpb_req);
   u32 dpb_mt = 0;
   if (!ek_vk_pick_memory(gpu, dpb_req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &dpb_mt) &&
       !ek_vk_pick_memory(gpu, dpb_req.memoryTypeBits, 0, &dpb_mt)) {
@@ -560,8 +564,8 @@ ek_gpu_video_enc_t *ek_gpu_video_enc_create(ek_gpu_t *gpu, ek_arena_t *arena, co
     .allocationSize = dpb_req.size,
     .memoryTypeIndex = dpb_mt,
   };
-  if (vkAllocateMemory(dev, &dpb_ai, NULL, &enc->dpb_mem) != VK_SUCCESS ||
-      vkBindImageMemory(dev, enc->dpb_image, enc->dpb_mem, 0) != VK_SUCCESS) {
+  if (vk->AllocateMemory(dev, &dpb_ai, NULL, &enc->dpb_mem) != VK_SUCCESS ||
+      vk->BindImageMemory(dev, enc->dpb_image, enc->dpb_mem, 0) != VK_SUCCESS) {
     goto fail;
   }
   for (u32 i = 0; i < 2u; i++) {
@@ -572,7 +576,7 @@ ek_gpu_video_enc_t *ek_gpu_video_enc_create(ek_gpu_t *gpu, ek_arena_t *arena, co
       .format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
       .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, i, 1 },
     };
-    if (vkCreateImageView(dev, &dvi, NULL, &enc->dpb_views[i]) != VK_SUCCESS) goto fail;
+    if (vk->CreateImageView(dev, &dvi, NULL, &enc->dpb_views[i]) != VK_SUCCESS) goto fail;
   }
 
   // 5. Bitstream destination buffer + CPU staging slice.
@@ -586,9 +590,9 @@ ek_gpu_video_enc_t *ek_gpu_video_enc_create(ek_gpu_t *gpu, ek_arena_t *arena, co
     .usage = VK_BUFFER_USAGE_VIDEO_ENCODE_DST_BIT_KHR,
     .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
   };
-  if (vkCreateBuffer(dev, &dst_ci, NULL, &enc->dst_buf) != VK_SUCCESS) goto fail;
+  if (vk->CreateBuffer(dev, &dst_ci, NULL, &enc->dst_buf) != VK_SUCCESS) goto fail;
   VkMemoryRequirements dst_req;
-  vkGetBufferMemoryRequirements(dev, enc->dst_buf, &dst_req);
+  vk->GetBufferMemoryRequirements(dev, enc->dst_buf, &dst_req);
   u32 dst_mt = 0;
   if (!ek_vk_pick_memory(gpu, dst_req.memoryTypeBits,
                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &dst_mt)) {
@@ -600,9 +604,9 @@ ek_gpu_video_enc_t *ek_gpu_video_enc_create(ek_gpu_t *gpu, ek_arena_t *arena, co
     .memoryTypeIndex = dst_mt,
   };
   void *dst_p = NULL;
-  if (vkAllocateMemory(dev, &dst_ai, NULL, &enc->dst_mem) != VK_SUCCESS ||
-      vkBindBufferMemory(dev, enc->dst_buf, enc->dst_mem, 0) != VK_SUCCESS ||
-      vkMapMemory(dev, enc->dst_mem, 0, enc->dst_size, 0, &dst_p) != VK_SUCCESS) {
+  if (vk->AllocateMemory(dev, &dst_ai, NULL, &enc->dst_mem) != VK_SUCCESS ||
+      vk->BindBufferMemory(dev, enc->dst_buf, enc->dst_mem, 0) != VK_SUCCESS ||
+      vk->MapMemory(dev, enc->dst_mem, 0, enc->dst_size, 0, &dst_p) != VK_SUCCESS) {
     goto fail;
   }
   enc->dst_mapped = dst_p;
@@ -617,16 +621,16 @@ ek_gpu_video_enc_t *ek_gpu_video_enc_create(ek_gpu_t *gpu, ek_arena_t *arena, co
     .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
     .queueFamilyIndex = gpu->video_encode_family,
   };
-  if (vkCreateCommandPool(dev, &ecp, NULL, &enc->enc_pool) != VK_SUCCESS) goto fail;
+  if (vk->CreateCommandPool(dev, &ecp, NULL, &enc->enc_pool) != VK_SUCCESS) goto fail;
   VkCommandBufferAllocateInfo eca = {
     .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
     .commandPool = enc->enc_pool,
     .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
     .commandBufferCount = 1,
   };
-  if (vkAllocateCommandBuffers(dev, &eca, &enc->enc_cb) != VK_SUCCESS) goto fail;
+  if (vk->AllocateCommandBuffers(dev, &eca, &enc->enc_cb) != VK_SUCCESS) goto fail;
   VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
-  if (vkCreateFence(dev, &fci, NULL, &enc->enc_fence) != VK_SUCCESS) goto fail;
+  if (vk->CreateFence(dev, &fci, NULL, &enc->enc_fence) != VK_SUCCESS) goto fail;
 
   VkQueryPoolVideoEncodeFeedbackCreateInfoKHR qfb = {
     .sType = VK_STRUCTURE_TYPE_QUERY_POOL_VIDEO_ENCODE_FEEDBACK_CREATE_INFO_KHR,
@@ -640,7 +644,7 @@ ek_gpu_video_enc_t *ek_gpu_video_enc_create(ek_gpu_t *gpu, ek_arena_t *arena, co
     .queryType = VK_QUERY_TYPE_VIDEO_ENCODE_FEEDBACK_KHR,
     .queryCount = 1,
   };
-  if (vkCreateQueryPool(dev, &qci, NULL, &enc->query_pool) != VK_SUCCESS) goto fail;
+  if (vk->CreateQueryPool(dev, &qci, NULL, &enc->query_pool) != VK_SUCCESS) goto fail;
 
   EK_LOG(EK_LOG_INFO, "gpu", "Vulkan Video H.264 encoder active ({}x{}, coded {}x{}, QP {}, {})",
          sp_fmt_uint(enc->width), sp_fmt_uint(enc->height), sp_fmt_uint(enc->coded_w), sp_fmt_uint(enc->coded_h),
@@ -654,6 +658,7 @@ fail:
 
 bool ek_gpu_video_enc_encode(ek_gpu_video_enc_t *enc, const u8 *y, const u8 *u, const u8 *v,
                              sp_mem_slice_t *out, bool *keyframe) {
+  const ek_vk_device_fns_t *vk = &enc->gpu->vk;
   if (!enc || !enc->gpu || !y || !u || !v || !out || !keyframe) return false;
   ek_gpu_t *gpu = enc->gpu;
   VkDevice dev = gpu->device;
@@ -668,12 +673,12 @@ bool ek_gpu_video_enc_encode(ek_gpu_video_enc_t *enc, const u8 *y, const u8 *u, 
     ek_vk_video_pack_nv12(y, u, v, enc->width, enc->height, enc->coded_w, enc->coded_h,
                           enc->staging_mapped, enc->coded_w,
                           enc->staging_mapped + luma_bytes, enc->coded_w);
-    vkResetCommandBuffer(enc->xfer_cb, 0);
+    vk->ResetCommandBuffer(enc->xfer_cb, 0);
     VkCommandBufferBeginInfo bi = {
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
       .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
     };
-    if (vkBeginCommandBuffer(enc->xfer_cb, &bi) != VK_SUCCESS) return false;
+    if (vk->BeginCommandBuffer(enc->xfer_cb, &bi) != VK_SUCCESS) return false;
 
     VkImageMemoryBarrier2 to_dst = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
@@ -693,7 +698,7 @@ bool ek_gpu_video_enc_encode(ek_gpu_video_enc_t *enc, const u8 *y, const u8 *u, 
       .imageMemoryBarrierCount = 1,
       .pImageMemoryBarriers = &to_dst,
     };
-    vkCmdPipelineBarrier2(enc->xfer_cb, &dep0);
+    vk->CmdPipelineBarrier2(enc->xfer_cb, &dep0);
 
     VkBufferImageCopy copies[2] = {
       {
@@ -711,7 +716,7 @@ bool ek_gpu_video_enc_encode(ek_gpu_video_enc_t *enc, const u8 *y, const u8 *u, 
         .imageExtent = { enc->coded_w / 2u, enc->coded_h / 2u, 1u },
       },
     };
-    vkCmdCopyBufferToImage(enc->xfer_cb, enc->staging_buf, enc->src_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 2, copies);
+    vk->CmdCopyBufferToImage(enc->xfer_cb, enc->staging_buf, enc->src_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 2, copies);
 
     VkImageMemoryBarrier2 to_enc = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
@@ -731,8 +736,8 @@ bool ek_gpu_video_enc_encode(ek_gpu_video_enc_t *enc, const u8 *y, const u8 *u, 
       .imageMemoryBarrierCount = 1,
       .pImageMemoryBarriers = &to_enc,
     };
-    vkCmdPipelineBarrier2(enc->xfer_cb, &dep1);
-    if (vkEndCommandBuffer(enc->xfer_cb) != VK_SUCCESS) return false;
+    vk->CmdPipelineBarrier2(enc->xfer_cb, &dep1);
+    if (vk->EndCommandBuffer(enc->xfer_cb) != VK_SUCCESS) return false;
 
     VkCommandBufferSubmitInfo cbs = {
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
@@ -750,7 +755,7 @@ bool ek_gpu_video_enc_encode(ek_gpu_video_enc_t *enc, const u8 *y, const u8 *u, 
       .signalSemaphoreInfoCount = 1,
       .pSignalSemaphoreInfos = &sig,
     };
-    if (vkQueueSubmit2(gpu->video_transfer_queue, 1, &sub, VK_NULL_HANDLE) != VK_SUCCESS) return false;
+    if (vk->QueueSubmit2(gpu->video_transfer_queue, 1, &sub, VK_NULL_HANDLE) != VK_SUCCESS) return false;
     enc->src_ready = true;
   }
 
@@ -761,12 +766,12 @@ bool ek_gpu_video_enc_encode(ek_gpu_video_enc_t *enc, const u8 *y, const u8 *u, 
   u32 frame_num = idr ? 0u : ((enc->frame_idx % enc->gop) & 255u);
   s32 poc = (s32)(frame_num * 2u);
 
-  vkResetCommandBuffer(enc->enc_cb, 0);
+  vk->ResetCommandBuffer(enc->enc_cb, 0);
   VkCommandBufferBeginInfo bi = {
     .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
     .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
   };
-  if (vkBeginCommandBuffer(enc->enc_cb, &bi) != VK_SUCCESS) return false;
+  if (vk->BeginCommandBuffer(enc->enc_cb, &bi) != VK_SUCCESS) return false;
 
   // Initial layout transitions on first frame.
   VkImageMemoryBarrier2 barriers[2];
@@ -809,10 +814,10 @@ bool ek_gpu_video_enc_encode(ek_gpu_video_enc_t *enc, const u8 *y, const u8 *u, 
       .imageMemoryBarrierCount = nb,
       .pImageMemoryBarriers = barriers,
     };
-    vkCmdPipelineBarrier2(enc->enc_cb, &dep);
+    vk->CmdPipelineBarrier2(enc->enc_cb, &dep);
   }
 
-  vkCmdResetQueryPool(enc->enc_cb, enc->query_pool, 0, 1);
+  vk->CmdResetQueryPool(enc->enc_cb, enc->query_pool, 0, 1);
 
   // Reference slot descriptors.
   VkVideoPictureResourceInfoKHR dpb_res[2] = {
@@ -883,7 +888,7 @@ bool ek_gpu_video_enc_encode(ek_gpu_video_enc_t *enc, const u8 *y, const u8 *u, 
     .referenceSlotCount = begin_count,
     .pReferenceSlots = begin_slots,
   };
-  vkCmdBeginVideoCodingKHR(enc->enc_cb, &begin_vid);
+  vk->CmdBeginVideoCodingKHR(enc->enc_cb, &begin_vid);
 
   if (!enc->session_reset) {
     VkVideoEncodeRateControlInfoKHR rc = {
@@ -896,7 +901,7 @@ bool ek_gpu_video_enc_encode(ek_gpu_video_enc_t *enc, const u8 *y, const u8 *u, 
       .pNext = &rc,
       .flags = VK_VIDEO_CODING_CONTROL_RESET_BIT_KHR | VK_VIDEO_CODING_CONTROL_ENCODE_RATE_CONTROL_BIT_KHR,
     };
-    vkCmdControlVideoCodingKHR(enc->enc_cb, &ctrl);
+    vk->CmdControlVideoCodingKHR(enc->enc_cb, &ctrl);
     enc->session_reset = true;
   }
 
@@ -958,15 +963,15 @@ bool ek_gpu_video_enc_encode(ek_gpu_video_enc_t *enc, const u8 *y, const u8 *u, 
     .pReferenceSlots = idr ? NULL : &ref_slot,
   };
 
-  vkCmdBeginQuery(enc->enc_cb, enc->query_pool, 0, 0);
-  vkCmdEncodeVideoKHR(enc->enc_cb, &enc_info);
-  vkCmdEndQuery(enc->enc_cb, enc->query_pool, 0);
+  vk->CmdBeginQuery(enc->enc_cb, enc->query_pool, 0, 0);
+  vk->CmdEncodeVideoKHR(enc->enc_cb, &enc_info);
+  vk->CmdEndQuery(enc->enc_cb, enc->query_pool, 0);
 
   VkVideoEndCodingInfoKHR end_vid = { .sType = VK_STRUCTURE_TYPE_VIDEO_END_CODING_INFO_KHR };
-  vkCmdEndVideoCodingKHR(enc->enc_cb, &end_vid);
-  if (vkEndCommandBuffer(enc->enc_cb) != VK_SUCCESS) return false;
+  vk->CmdEndVideoCodingKHR(enc->enc_cb, &end_vid);
+  if (vk->EndCommandBuffer(enc->enc_cb) != VK_SUCCESS) return false;
 
-  vkResetFences(dev, 1, &enc->enc_fence);
+  vk->ResetFences(dev, 1, &enc->enc_fence);
   VkCommandBufferSubmitInfo e_cbs = {
     .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
     .commandBuffer = enc->enc_cb,
@@ -983,12 +988,12 @@ bool ek_gpu_video_enc_encode(ek_gpu_video_enc_t *enc, const u8 *y, const u8 *u, 
     .commandBufferInfoCount = 1,
     .pCommandBufferInfos = &e_cbs,
   };
-  if (vkQueueSubmit2(gpu->video_encode_queue, 1, &e_sub, enc->enc_fence) != VK_SUCCESS) return false;
-  if (vkWaitForFences(dev, 1, &enc->enc_fence, VK_TRUE, 2000000000ull) != VK_SUCCESS) return false;
+  if (vk->QueueSubmit2(gpu->video_encode_queue, 1, &e_sub, enc->enc_fence) != VK_SUCCESS) return false;
+  if (vk->WaitForFences(dev, 1, &enc->enc_fence, VK_TRUE, 2000000000ull) != VK_SUCCESS) return false;
 
   // 3. Read feedback query: [offset, bytes_written, status].
   u64 result[3] = {0};
-  VkResult qr = vkGetQueryPoolResults(
+  VkResult qr = vk->GetQueryPoolResults(
       dev, enc->query_pool, 0, 1, sizeof(result), result, sizeof(result),
       VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT | VK_QUERY_RESULT_WITH_STATUS_BIT_KHR);
   if (qr != VK_SUCCESS || (VkQueryResultStatusKHR)result[2] != VK_QUERY_RESULT_STATUS_COMPLETE_KHR) return false;

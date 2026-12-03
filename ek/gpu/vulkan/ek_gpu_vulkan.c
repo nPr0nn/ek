@@ -1,8 +1,10 @@
 // Vulkan backend: Linux, Steam Deck, Android, Quest, optionally Windows.
 //
 // Needs Vulkan 1.3 with dynamic rendering and synchronization2, so passes map
-// straight onto vkCmdBeginRendering with no VkRenderPass objects. volk loads
-// libvulkan at runtime: nothing links against it.
+// straight onto vkCmdBeginRendering with no VkRenderPass objects. The Vulkan
+// loader library opens at runtime (nothing links against it), once for the
+// process (ek_gpu_loader_open); every command is called through the tables in
+// ek_vk_fns.h, which ek_gpu_t keeps: no globals.
 
 #if defined(EK_WSI_X11)
   #define VK_USE_PLATFORM_XLIB_KHR
@@ -13,7 +15,8 @@
 #if defined(EK_WSI_WIN32)
   #define VK_USE_PLATFORM_WIN32_KHR // windows.h is in already, through sp.h
 #endif
-#include "volk/volk.h"
+#include "gpu/vulkan/ek_vk_fns.h"
+#include "gpu/vulkan/ek_vk_fns.c"
 
 #define EK_VK_FRAMES_IN_FLIGHT 2u
 #define EK_VK_MAX_SWAPCHAIN_IMAGES 16u
@@ -115,6 +118,9 @@ typedef struct {
 } ek_vk_frame_t;
 
 struct ek_gpu {
+  ek_vk_loader_t vkl;       // the loader's commands (a copy: the engine owns the library)
+  ek_vk_instance_fns_t vki; // the instance's
+  ek_vk_device_fns_t vk;    // the device's, straight to the driver
   VkInstance instance;
   VkDebugUtilsMessengerEXT messenger;
   VkSurfaceKHR surface;
@@ -382,7 +388,7 @@ static void ek_vk_layout_scope(VkImageLayout layout, VkPipelineStageFlags2 *stag
   }
 }
 
-static void ek_vk_transition(VkCommandBuffer cb, ek_vk_texture_t *tex, VkImageLayout layout) {
+static void ek_vk_transition(const ek_vk_device_fns_t *vk, VkCommandBuffer cb, ek_vk_texture_t *tex, VkImageLayout layout) {
   if (tex->layout == layout) return;
   VkImageMemoryBarrier2 barrier = {
     .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
@@ -400,7 +406,7 @@ static void ek_vk_transition(VkCommandBuffer cb, ek_vk_texture_t *tex, VkImageLa
     .imageMemoryBarrierCount = 1,
     .pImageMemoryBarriers = &barrier,
   };
-  vkCmdPipelineBarrier2(cb, &dep);
+  vk->CmdPipelineBarrier2(cb, &dep);
   tex->layout = layout;
 }
 
@@ -436,10 +442,11 @@ static const c8 *ek_vk_surface_extension(ek_native_window_kind_t kind) {
 }
 
 static bool ek_vk_create_instance(ek_gpu_t *gpu, ek_arena_t *scratch, const ek_gpu_desc_t *desc) {
+  const ek_vk_instance_fns_t *vki = &gpu->vki;
   u32 ext_count = 0;
-  vkEnumerateInstanceExtensionProperties(NULL, &ext_count, NULL);
+  gpu->vkl.EnumerateInstanceExtensionProperties(NULL, &ext_count, NULL);
   VkExtensionProperties *exts = EK_PUSH_ARRAY(scratch, VkExtensionProperties, ext_count);
-  vkEnumerateInstanceExtensionProperties(NULL, &ext_count, exts);
+  gpu->vkl.EnumerateInstanceExtensionProperties(NULL, &ext_count, exts);
 
   const c8 *wanted[3];
   u32 wanted_count = 0;
@@ -459,9 +466,9 @@ static bool ek_vk_create_instance(ek_gpu_t *gpu, ek_arena_t *scratch, const ek_g
   bool debug_utils = false;
   if (desc->validation) {
     u32 layer_count = 0;
-    vkEnumerateInstanceLayerProperties(&layer_count, NULL);
+    gpu->vkl.EnumerateInstanceLayerProperties(&layer_count, NULL);
     VkLayerProperties *layers = EK_PUSH_ARRAY(scratch, VkLayerProperties, layer_count);
-    vkEnumerateInstanceLayerProperties(&layer_count, layers);
+    gpu->vkl.EnumerateInstanceLayerProperties(&layer_count, layers);
     for (u32 i = 0; i < layer_count; i++) {
       if (sp_cstr_equal(layers[i].layerName, validation_layer)) validation = true;
     }
@@ -494,20 +501,21 @@ static bool ek_vk_create_instance(ek_gpu_t *gpu, ek_arena_t *scratch, const ek_g
     .enabledExtensionCount = wanted_count,
     .ppEnabledExtensionNames = wanted,
   };
-  VkResult r = vkCreateInstance(&info, NULL, &gpu->instance);
+  VkResult r = gpu->vkl.CreateInstance(&info, NULL, &gpu->instance);
   if (r != VK_SUCCESS) {
     EK_LOG(EK_LOG_ERROR, "gpu", "vkCreateInstance failed: {}", sp_fmt_cstr(ek_vk_result_name(r)));
     return false;
   }
-  volkLoadInstanceOnly(gpu->instance);
+  ek_vk_load_instance(&gpu->vki, &gpu->vkl, gpu->instance);
 
   if (debug_utils) {
-    vkCreateDebugUtilsMessengerEXT(gpu->instance, &messenger_info, NULL, &gpu->messenger);
+    vki->CreateDebugUtilsMessengerEXT(gpu->instance, &messenger_info, NULL, &gpu->messenger);
   }
   return true;
 }
 
 static bool ek_vk_create_surface(ek_gpu_t *gpu, const ek_gpu_desc_t *desc) {
+  const ek_vk_instance_fns_t *vki = &gpu->vki;
   VkResult r = VK_ERROR_INITIALIZATION_FAILED;
   switch (desc->window.kind) {
 #if defined(EK_WSI_X11)
@@ -517,7 +525,7 @@ static bool ek_vk_create_surface(ek_gpu_t *gpu, const ek_gpu_desc_t *desc) {
         .dpy = (Display *)desc->window.x11.display,
         .window = (Window)desc->window.x11.window,
       };
-      r = vkCreateXlibSurfaceKHR(gpu->instance, &info, NULL, &gpu->surface);
+      r = vki->CreateXlibSurfaceKHR(gpu->instance, &info, NULL, &gpu->surface);
     } break;
 #endif
 #if defined(EK_WSI_WAYLAND)
@@ -527,7 +535,7 @@ static bool ek_vk_create_surface(ek_gpu_t *gpu, const ek_gpu_desc_t *desc) {
         .display = (struct wl_display *)desc->window.wayland.display,
         .surface = (struct wl_surface *)desc->window.wayland.surface,
       };
-      r = vkCreateWaylandSurfaceKHR(gpu->instance, &info, NULL, &gpu->surface);
+      r = vki->CreateWaylandSurfaceKHR(gpu->instance, &info, NULL, &gpu->surface);
     } break;
 #endif
 #if defined(EK_WSI_WIN32)
@@ -537,7 +545,7 @@ static bool ek_vk_create_surface(ek_gpu_t *gpu, const ek_gpu_desc_t *desc) {
         .hinstance = (HINSTANCE)desc->window.win32.instance,
         .hwnd = (HWND)desc->window.win32.hwnd,
       };
-      r = vkCreateWin32SurfaceKHR(gpu->instance, &info, NULL, &gpu->surface);
+      r = vki->CreateWin32SurfaceKHR(gpu->instance, &info, NULL, &gpu->surface);
     } break;
 #endif
     default:
@@ -551,23 +559,24 @@ static bool ek_vk_create_surface(ek_gpu_t *gpu, const ek_gpu_desc_t *desc) {
 }
 
 static bool ek_vk_can_present(ek_gpu_t *gpu, const ek_gpu_desc_t *desc, VkPhysicalDevice pd, u32 family) {
+  const ek_vk_instance_fns_t *vki = &gpu->vki;
   if (desc->headless) return true;
   VkBool32 surface_ok = VK_FALSE;
-  vkGetPhysicalDeviceSurfaceSupportKHR(pd, family, gpu->surface, &surface_ok);
+  vki->GetPhysicalDeviceSurfaceSupportKHR(pd, family, gpu->surface, &surface_ok);
   if (!surface_ok) return false;
   switch (desc->window.kind) {
 #if defined(EK_WSI_X11)
     case EK_NATIVE_WINDOW_X11:
-      return vkGetPhysicalDeviceXlibPresentationSupportKHR(pd, family, (Display *)desc->window.x11.display,
+      return vki->GetPhysicalDeviceXlibPresentationSupportKHR(pd, family, (Display *)desc->window.x11.display,
                                                            (VisualID)desc->window.x11.visual_id);
 #endif
 #if defined(EK_WSI_WAYLAND)
     case EK_NATIVE_WINDOW_WAYLAND:
-      return vkGetPhysicalDeviceWaylandPresentationSupportKHR(pd, family, (struct wl_display *)desc->window.wayland.display);
+      return vki->GetPhysicalDeviceWaylandPresentationSupportKHR(pd, family, (struct wl_display *)desc->window.wayland.display);
 #endif
 #if defined(EK_WSI_WIN32)
     case EK_NATIVE_WINDOW_WIN32:
-      return vkGetPhysicalDeviceWin32PresentationSupportKHR(pd, family);
+      return vki->GetPhysicalDeviceWin32PresentationSupportKHR(pd, family);
 #endif
     default:
       return true;
@@ -593,10 +602,11 @@ static bool ek_vk_name_has(const c8 *name, sp_str_t needle) {
 // The device with everything we need, preferring a discrete GPU unless
 // desc->device asks for another.
 static bool ek_vk_pick_device(ek_gpu_t *gpu, ek_arena_t *scratch, const ek_gpu_desc_t *desc) {
+  const ek_vk_instance_fns_t *vki = &gpu->vki;
   u32 count = 0;
-  vkEnumeratePhysicalDevices(gpu->instance, &count, NULL);
+  vki->EnumeratePhysicalDevices(gpu->instance, &count, NULL);
   VkPhysicalDevice *devices = EK_PUSH_ARRAY(scratch, VkPhysicalDevice, count);
-  vkEnumeratePhysicalDevices(gpu->instance, &count, devices);
+  vki->EnumeratePhysicalDevices(gpu->instance, &count, devices);
 
   bool want_integrated = sp_str_equal_cstr(desc->device, "integrated");
   bool by_name = desc->device.len > 0 && !want_integrated && !sp_str_equal_cstr(desc->device, "discrete");
@@ -606,7 +616,7 @@ static bool ek_vk_pick_device(ek_gpu_t *gpu, ek_arena_t *scratch, const ek_gpu_d
   for (u32 i = 0; i < count; i++) {
     VkPhysicalDevice pd = devices[i];
     VkPhysicalDeviceProperties props;
-    vkGetPhysicalDeviceProperties(pd, &props);
+    vki->GetPhysicalDeviceProperties(pd, &props);
 
     const c8 *missing = NULL;
     VkPhysicalDeviceVulkan11Features f11 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES };
@@ -616,7 +626,7 @@ static bool ek_vk_pick_device(ek_gpu_t *gpu, ek_arena_t *scratch, const ek_gpu_d
     if (props.apiVersion < VK_API_VERSION_1_3) {
       missing = "Vulkan 1.3";
     } else {
-      vkGetPhysicalDeviceFeatures2(pd, &features);
+      vki->GetPhysicalDeviceFeatures2(pd, &features);
       if (!f13.dynamicRendering) missing = "dynamicRendering";
       else if (!f13.synchronization2) missing = "synchronization2";
       else if (!f11.shaderDrawParameters) missing = "shaderDrawParameters"; // Slang's SV_VertexID needs it
@@ -625,10 +635,10 @@ static bool ek_vk_pick_device(ek_gpu_t *gpu, ek_arena_t *scratch, const ek_gpu_d
     bool has_video_enc_exts = false, has_present_wait = false;
     if (!missing) {
       u32 ext_count = 0;
-      vkEnumerateDeviceExtensionProperties(pd, NULL, &ext_count, NULL);
+      vki->EnumerateDeviceExtensionProperties(pd, NULL, &ext_count, NULL);
       ek_temp_t temp = ek_temp_begin(scratch);
       VkExtensionProperties *exts = EK_PUSH_ARRAY(scratch, VkExtensionProperties, ext_count);
-      vkEnumerateDeviceExtensionProperties(pd, NULL, &ext_count, exts);
+      vki->EnumerateDeviceExtensionProperties(pd, NULL, &ext_count, exts);
       if (!desc->headless && !ek_vk_has_extension(exts, ext_count, VK_KHR_SWAPCHAIN_EXTENSION_NAME)) {
         missing = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
       }
@@ -650,7 +660,7 @@ static bool ek_vk_pick_device(ek_gpu_t *gpu, ek_arena_t *scratch, const ek_gpu_d
     u32 xfer_index = 0;
     if (!missing) {
       u32 family_count = 0;
-      vkGetPhysicalDeviceQueueFamilyProperties2(pd, &family_count, NULL);
+      vki->GetPhysicalDeviceQueueFamilyProperties2(pd, &family_count, NULL);
       ek_temp_t temp = ek_temp_begin(scratch);
       VkQueueFamilyProperties2 *families = EK_PUSH_ARRAY(scratch, VkQueueFamilyProperties2, family_count);
       VkQueueFamilyVideoPropertiesKHR *vid_props = EK_PUSH_ARRAY(scratch, VkQueueFamilyVideoPropertiesKHR, family_count);
@@ -661,7 +671,7 @@ static bool ek_vk_pick_device(ek_gpu_t *gpu, ek_arena_t *scratch, const ek_gpu_d
           .pNext = has_video_enc_exts ? &vid_props[q] : NULL,
         };
       }
-      vkGetPhysicalDeviceQueueFamilyProperties2(pd, &family_count, families);
+      vki->GetPhysicalDeviceQueueFamilyProperties2(pd, &family_count, families);
       for (u32 q = 0; q < family_count && family == UINT32_MAX; q++) {
         if ((families[q].queueFamilyProperties.queueFlags & VK_QUEUE_GRAPHICS_BIT) && ek_vk_can_present(gpu, desc, pd, q)) {
           family = q;
@@ -732,7 +742,7 @@ static bool ek_vk_pick_device(ek_gpu_t *gpu, ek_arena_t *scratch, const ek_gpu_d
   }
 
   VkPhysicalDeviceProperties props;
-  vkGetPhysicalDeviceProperties(gpu->physical, &props);
+  vki->GetPhysicalDeviceProperties(gpu->physical, &props);
   EK_LOG(EK_LOG_INFO, "gpu", "{} (Vulkan {}.{}.{})", sp_fmt_cstr(props.deviceName),
          sp_fmt_uint(VK_API_VERSION_MAJOR(props.apiVersion)), sp_fmt_uint(VK_API_VERSION_MINOR(props.apiVersion)),
          sp_fmt_uint(VK_API_VERSION_PATCH(props.apiVersion)));
@@ -740,6 +750,8 @@ static bool ek_vk_pick_device(ek_gpu_t *gpu, ek_arena_t *scratch, const ek_gpu_d
 }
 
 static bool ek_vk_create_device(ek_gpu_t *gpu) {
+  const ek_vk_device_fns_t *vk = &gpu->vk;
+  const ek_vk_instance_fns_t *vki = &gpu->vki;
   f32 priorities[2] = { 1.0f, 0.5f };
   VkDeviceQueueCreateInfo queues[3];
   u32 queue_count = 0;
@@ -777,10 +789,10 @@ static bool ek_vk_create_device(ek_gpu_t *gpu) {
   if (gpu->bindless) {
     VkPhysicalDeviceVulkan12Features have12 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
     VkPhysicalDeviceFeatures2 query = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &have12 };
-    vkGetPhysicalDeviceFeatures2(gpu->physical, &query);
+    vki->GetPhysicalDeviceFeatures2(gpu->physical, &query);
     VkPhysicalDeviceVulkan12Properties limits = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES };
     VkPhysicalDeviceProperties2 props2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &limits };
-    vkGetPhysicalDeviceProperties2(gpu->physical, &props2);
+    vki->GetPhysicalDeviceProperties2(gpu->physical, &props2);
     gpu->bindless = have12.shaderSampledImageArrayNonUniformIndexing && have12.descriptorBindingPartiallyBound &&
                     have12.descriptorBindingSampledImageUpdateAfterBind && have12.descriptorBindingUpdateUnusedWhilePending &&
                     limits.maxPerStageDescriptorUpdateAfterBindSampledImages >= EK_GPU_BINDLESS_TEXTURES &&
@@ -805,11 +817,11 @@ static bool ek_vk_create_device(ek_gpu_t *gpu) {
   VkPhysicalDeviceFeatures2 features = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f13 };
   // Anisotropic filtering, where the device has it (nearly all do).
   VkPhysicalDeviceFeatures have;
-  vkGetPhysicalDeviceFeatures(gpu->physical, &have);
+  vki->GetPhysicalDeviceFeatures(gpu->physical, &have);
   if (have.samplerAnisotropy) {
     features.features.samplerAnisotropy = VK_TRUE;
     VkPhysicalDeviceProperties props;
-    vkGetPhysicalDeviceProperties(gpu->physical, &props);
+    vki->GetPhysicalDeviceProperties(gpu->physical, &props);
     gpu->max_anisotropy = props.limits.maxSamplerAnisotropy;
   }
   // Knowing when a frame is on screen, to pace frames by it (see ek_gpu_frame_pace).
@@ -817,7 +829,7 @@ static bool ek_vk_create_device(ek_gpu_t *gpu) {
   VkPhysicalDevicePresentIdFeaturesKHR present_id = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR, .pNext = &present_wait };
   if (gpu->present_wait_exts) {
     VkPhysicalDeviceFeatures2 query = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &present_id };
-    vkGetPhysicalDeviceFeatures2(gpu->physical, &query);
+    vki->GetPhysicalDeviceFeatures2(gpu->physical, &query);
     gpu->present_wait = present_id.presentId && present_wait.presentWait;
     present_id.pNext = &present_wait; // the query may not keep the chain's links as they were
     present_wait.pNext = NULL;
@@ -843,22 +855,22 @@ static bool ek_vk_create_device(ek_gpu_t *gpu) {
     .enabledExtensionCount = ext_count,
     .ppEnabledExtensionNames = exts,
   };
-  VkResult r = vkCreateDevice(gpu->physical, &info, NULL, &gpu->device);
+  VkResult r = vki->CreateDevice(gpu->physical, &info, NULL, &gpu->device);
   if (r != VK_SUCCESS) {
     EK_LOG(EK_LOG_ERROR, "gpu", "vkCreateDevice failed: {}", sp_fmt_cstr(ek_vk_result_name(r)));
     return false;
   }
-  volkLoadDevice(gpu->device); // one device: call drivers directly, skipping the loader
+  ek_vk_load_device(&gpu->vk, &gpu->vki, gpu->device); // its commands straight from the driver, no loader trampoline
   if (!gpu->headless) {
     EK_LOG(EK_LOG_DEBUG, "gpu", "{}", sp_fmt_cstr(!gpu->present_wait ? "frames queue as the driver likes (no VK_KHR_present_wait)"
                                                   : gpu->no_pacing  ? "present wait: watching only (EK_PRESENT_WAIT=0)"
                                                                     : "present wait: one frame queued at most"));
   }
-  vkGetDeviceQueue(gpu->device, gpu->queue_family, 0, &gpu->queue);
+  vk->GetDeviceQueue(gpu->device, gpu->queue_family, 0, &gpu->queue);
   if (gpu->video_encode_supported) {
-    vkGetDeviceQueue(gpu->device, gpu->video_encode_family, 0, &gpu->video_encode_queue);
+    vk->GetDeviceQueue(gpu->device, gpu->video_encode_family, 0, &gpu->video_encode_queue);
     if (gpu->video_transfer_dedicated) {
-      vkGetDeviceQueue(gpu->device, gpu->video_transfer_family, gpu->video_transfer_index, &gpu->video_transfer_queue);
+      vk->GetDeviceQueue(gpu->device, gpu->video_transfer_family, gpu->video_transfer_index, &gpu->video_transfer_queue);
     }
     EK_LOG(EK_LOG_INFO, "gpu", "Vulkan Video H.264 hardware encode available (queue family {})",
            sp_fmt_uint(gpu->video_encode_family));
@@ -868,9 +880,10 @@ static bool ek_vk_create_device(ek_gpu_t *gpu) {
 
 // sRGB first, so shaders write linear colour and the hardware encodes it.
 static bool ek_vk_pick_surface_format(ek_gpu_t *gpu, ek_arena_t *scratch) {
+  const ek_vk_instance_fns_t *vki = &gpu->vki;
   if (gpu->headless) {
     VkFormatProperties props;
-    vkGetPhysicalDeviceFormatProperties(gpu->physical, VK_FORMAT_R8G8B8A8_SRGB, &props);
+    vki->GetPhysicalDeviceFormatProperties(gpu->physical, VK_FORMAT_R8G8B8A8_SRGB, &props);
     VkFormatFeatureFlags need = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT |
                                 VK_FORMAT_FEATURE_TRANSFER_SRC_BIT;
     if ((props.optimalTilingFeatures & need) != need) {
@@ -882,9 +895,9 @@ static bool ek_vk_pick_surface_format(ek_gpu_t *gpu, ek_arena_t *scratch) {
     return true;
   }
   u32 count = 0;
-  vkGetPhysicalDeviceSurfaceFormatsKHR(gpu->physical, gpu->surface, &count, NULL);
+  vki->GetPhysicalDeviceSurfaceFormatsKHR(gpu->physical, gpu->surface, &count, NULL);
   VkSurfaceFormatKHR *formats = EK_PUSH_ARRAY(scratch, VkSurfaceFormatKHR, count);
-  vkGetPhysicalDeviceSurfaceFormatsKHR(gpu->physical, gpu->surface, &count, formats);
+  vki->GetPhysicalDeviceSurfaceFormatsKHR(gpu->physical, gpu->surface, &count, formats);
 
   const VkFormat preferred[] = {
     VK_FORMAT_B8G8R8A8_SRGB, VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM,
@@ -906,8 +919,9 @@ static bool ek_vk_pick_surface_format(ek_gpu_t *gpu, ek_arena_t *scratch) {
 // a frame: 0.16 ms into cached system memory, 0.70 ms into device-local memory
 // through the BAR; the GPU reading that much over PCIe doesn't show.
 static bool ek_vk_pick_memory(ek_gpu_t *gpu, u32 type_bits, VkMemoryPropertyFlags wanted, u32 *out) {
+  const ek_vk_instance_fns_t *vki = &gpu->vki;
   VkPhysicalDeviceMemoryProperties props;
-  vkGetPhysicalDeviceMemoryProperties(gpu->physical, &props);
+  vki->GetPhysicalDeviceMemoryProperties(gpu->physical, &props);
   for (u32 i = 0; i < props.memoryTypeCount; i++) {
     if ((type_bits & (1u << i)) && (props.memoryTypes[i].propertyFlags & wanted) == wanted) {
       *out = i;
@@ -918,8 +932,9 @@ static bool ek_vk_pick_memory(ek_gpu_t *gpu, u32 type_bits, VkMemoryPropertyFlag
 }
 
 static bool ek_vk_pick_host_memory(ek_gpu_t *gpu, u32 type_bits, u32 *out) {
+  const ek_vk_instance_fns_t *vki = &gpu->vki;
   VkPhysicalDeviceMemoryProperties props;
-  vkGetPhysicalDeviceMemoryProperties(gpu->physical, &props);
+  vki->GetPhysicalDeviceMemoryProperties(gpu->physical, &props);
   const VkMemoryPropertyFlags wanted[] = {
     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
@@ -940,6 +955,7 @@ static bool ek_vk_pick_host_memory(ek_gpu_t *gpu, u32 type_bits, u32 *out) {
 static void ek_vk_upload_end(ek_gpu_t *gpu);
 static VkCommandBuffer ek_vk_upload_begin(ek_gpu_t *gpu);
 static bool ek_vk_buffer_make(ek_gpu_t *gpu, u64 size, ek_vk_buffer_t *out) {
+  const ek_vk_device_fns_t *vk = &gpu->vk;
   *out = (ek_vk_buffer_t){0};
   VkBufferCreateInfo info = {
     .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
@@ -947,28 +963,28 @@ static bool ek_vk_buffer_make(ek_gpu_t *gpu, u64 size, ek_vk_buffer_t *out) {
     .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
     .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
   };
-  if (vkCreateBuffer(gpu->device, &info, NULL, &out->buffer) != VK_SUCCESS) return false;
+  if (vk->CreateBuffer(gpu->device, &info, NULL, &out->buffer) != VK_SUCCESS) return false;
   VkMemoryRequirements req;
-  vkGetBufferMemoryRequirements(gpu->device, out->buffer, &req);
+  vk->GetBufferMemoryRequirements(gpu->device, out->buffer, &req);
   u32 type = 0;
   if (!ek_vk_pick_memory(gpu, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &type) &&
       !ek_vk_pick_memory(gpu, req.memoryTypeBits, 0, &type)) {
-    vkDestroyBuffer(gpu->device, out->buffer, NULL);
+    vk->DestroyBuffer(gpu->device, out->buffer, NULL);
     *out = (ek_vk_buffer_t){0};
     return false;
   }
   VkMemoryAllocateInfo alloc = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size,
                                  .memoryTypeIndex = type };
-  if (vkAllocateMemory(gpu->device, &alloc, NULL, &out->memory) != VK_SUCCESS ||
-      vkBindBufferMemory(gpu->device, out->buffer, out->memory, 0) != VK_SUCCESS) {
-    vkDestroyBuffer(gpu->device, out->buffer, NULL);
-    vkFreeMemory(gpu->device, out->memory, NULL);
+  if (vk->AllocateMemory(gpu->device, &alloc, NULL, &out->memory) != VK_SUCCESS ||
+      vk->BindBufferMemory(gpu->device, out->buffer, out->memory, 0) != VK_SUCCESS) {
+    vk->DestroyBuffer(gpu->device, out->buffer, NULL);
+    vk->FreeMemory(gpu->device, out->memory, NULL);
     *out = (ek_vk_buffer_t){0};
     return false;
   }
   out->size = size;
   VkCommandBuffer cb = ek_vk_upload_begin(gpu);
-  vkCmdFillBuffer(cb, out->buffer, 0, VK_WHOLE_SIZE, 0);
+  vk->CmdFillBuffer(cb, out->buffer, 0, VK_WHOLE_SIZE, 0);
   ek_vk_upload_end(gpu);
   return true;
 }
@@ -976,6 +992,7 @@ static bool ek_vk_buffer_make(ek_gpu_t *gpu, u64 size, ek_vk_buffer_t *out) {
 // Bindless textures: a set of three update-after-bind arrays (textures, samplers, comparison samplers),
 // partly bound (places not written or freed are never read), and a pipeline layout with it as set 1.
 static bool ek_vk_create_bindless(ek_gpu_t *gpu) {
+  const ek_vk_device_fns_t *vk = &gpu->vk;
   VkDescriptorSetLayoutBinding bindings[3] = {
     { .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .descriptorCount = EK_GPU_BINDLESS_TEXTURES,
       .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT },
@@ -994,12 +1011,12 @@ static bool ek_vk_create_bindless(ek_gpu_t *gpu) {
     .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .pNext = &flag_info,
     .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT, .bindingCount = 3, .pBindings = bindings,
   };
-  if (vkCreateDescriptorSetLayout(gpu->device, &layout_info, NULL, &gpu->bindless_layout) != VK_SUCCESS) return false;
+  if (vk->CreateDescriptorSetLayout(gpu->device, &layout_info, NULL, &gpu->bindless_layout) != VK_SUCCESS) return false;
   VkDescriptorSetLayout layouts[2] = { gpu->set_layout, gpu->bindless_layout };
   VkPipelineLayoutCreateInfo pipeline_info = {
     .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 2, .pSetLayouts = layouts,
   };
-  if (vkCreatePipelineLayout(gpu->device, &pipeline_info, NULL, &gpu->bindless_pipeline_layout) != VK_SUCCESS) return false;
+  if (vk->CreatePipelineLayout(gpu->device, &pipeline_info, NULL, &gpu->bindless_pipeline_layout) != VK_SUCCESS) return false;
   VkDescriptorPoolSize sizes[2] = {
     { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, EK_GPU_BINDLESS_TEXTURES },
     { VK_DESCRIPTOR_TYPE_SAMPLER, EK_GPU_BINDLESS_SAMPLERS * 2u },
@@ -1008,12 +1025,12 @@ static bool ek_vk_create_bindless(ek_gpu_t *gpu) {
     .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT,
     .maxSets = 1, .poolSizeCount = 2, .pPoolSizes = sizes,
   };
-  if (vkCreateDescriptorPool(gpu->device, &pool_info, NULL, &gpu->bindless_pool) != VK_SUCCESS) return false;
+  if (vk->CreateDescriptorPool(gpu->device, &pool_info, NULL, &gpu->bindless_pool) != VK_SUCCESS) return false;
   VkDescriptorSetAllocateInfo alloc = {
     .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = gpu->bindless_pool,
     .descriptorSetCount = 1, .pSetLayouts = &gpu->bindless_layout,
   };
-  if (vkAllocateDescriptorSets(gpu->device, &alloc, &gpu->bindless_set) != VK_SUCCESS) return false;
+  if (vk->AllocateDescriptorSets(gpu->device, &alloc, &gpu->bindless_set) != VK_SUCCESS) return false;
   // Places handed out lowest first.
   gpu->bindless_free_count = EK_GPU_BINDLESS_TEXTURES;
   for (u32 i = 0; i < EK_GPU_BINDLESS_TEXTURES; i++) gpu->bindless_free[i] = (u16)(EK_GPU_BINDLESS_TEXTURES - 1u - i);
@@ -1022,6 +1039,7 @@ static bool ek_vk_create_bindless(ek_gpu_t *gpu) {
 
 // A texture's place in the bindless array, written with its view (0: none taken).
 static u32 ek_vk_bindless_add(ek_gpu_t *gpu, VkImageView view) {
+  const ek_vk_device_fns_t *vk = &gpu->vk;
   if (!gpu->bindless || !gpu->bindless_free_count) return 0;
   u32 place = gpu->bindless_free[--gpu->bindless_free_count];
   VkDescriptorImageInfo image = { .imageView = view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
@@ -1029,7 +1047,7 @@ static u32 ek_vk_bindless_add(ek_gpu_t *gpu, VkImageView view) {
     .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = gpu->bindless_set, .dstBinding = 0, .dstArrayElement = place,
     .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = &image,
   };
-  vkUpdateDescriptorSets(gpu->device, 1, &write, 0, NULL);
+  vk->UpdateDescriptorSets(gpu->device, 1, &write, 0, NULL);
   return place + 1u;
 }
 
@@ -1038,6 +1056,7 @@ static u32 ek_vk_bindless_add(ek_gpu_t *gpu, VkImageView view) {
 // buffer. The buffer has EK_GPU_STORAGE_RANGE of slack past its capacity, so
 // a storage binding at any allocation's offset stays inside it.
 static bool ek_vk_create_bindings(ek_gpu_t *gpu) {
+  const ek_vk_device_fns_t *vk = &gpu->vk;
   VkDescriptorSetLayoutBinding bindings[] = {
     { .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, .descriptorCount = 1,
       .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT },
@@ -1055,7 +1074,7 @@ static bool ek_vk_create_bindings(ek_gpu_t *gpu) {
     .bindingCount = (u32)EK_ARRAY_COUNT(bindings),
     .pBindings = bindings,
   };
-  if (vkCreateDescriptorSetLayout(gpu->device, &set_info, NULL, &gpu->set_layout) != VK_SUCCESS) {
+  if (vk->CreateDescriptorSetLayout(gpu->device, &set_info, NULL, &gpu->set_layout) != VK_SUCCESS) {
     EK_LOG(EK_LOG_ERROR, "gpu", "could not create the descriptor set layout");
     return false;
   }
@@ -1074,7 +1093,7 @@ static bool ek_vk_create_bindings(ek_gpu_t *gpu) {
     .bindingCount = (u32)EK_ARRAY_COUNT(texture_bindings),
     .pBindings = texture_bindings,
   };
-  if (vkCreateDescriptorSetLayout(gpu->device, &texture_info, NULL, &gpu->texture_layout) != VK_SUCCESS) {
+  if (vk->CreateDescriptorSetLayout(gpu->device, &texture_info, NULL, &gpu->texture_layout) != VK_SUCCESS) {
     EK_LOG(EK_LOG_ERROR, "gpu", "could not create the texture descriptor set layout");
     return false;
   }
@@ -1084,7 +1103,7 @@ static bool ek_vk_create_bindings(ek_gpu_t *gpu) {
     .setLayoutCount = 2,
     .pSetLayouts = layouts,
   };
-  if (vkCreatePipelineLayout(gpu->device, &layout_info, NULL, &gpu->pipeline_layout) != VK_SUCCESS) {
+  if (vk->CreatePipelineLayout(gpu->device, &layout_info, NULL, &gpu->pipeline_layout) != VK_SUCCESS) {
     EK_LOG(EK_LOG_ERROR, "gpu", "could not create the pipeline layout");
     return false;
   }
@@ -1103,7 +1122,7 @@ static bool ek_vk_create_bindings(ek_gpu_t *gpu) {
     .poolSizeCount = (u32)EK_ARRAY_COUNT(sizes),
     .pPoolSizes = sizes,
   };
-  if (vkCreateDescriptorPool(gpu->device, &pool_info, NULL, &gpu->descriptor_pool) != VK_SUCCESS) {
+  if (vk->CreateDescriptorPool(gpu->device, &pool_info, NULL, &gpu->descriptor_pool) != VK_SUCCESS) {
     EK_LOG(EK_LOG_ERROR, "gpu", "could not create the descriptor pool");
     return false;
   }
@@ -1123,12 +1142,12 @@ static bool ek_vk_create_bindings(ek_gpu_t *gpu) {
                VK_BUFFER_USAGE_TRANSFER_SRC_BIT, // in-frame uploads copy out of it
       .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
     };
-    if (vkCreateBuffer(gpu->device, &buffer_info, NULL, &f->transient) != VK_SUCCESS) {
+    if (vk->CreateBuffer(gpu->device, &buffer_info, NULL, &f->transient) != VK_SUCCESS) {
       EK_LOG(EK_LOG_ERROR, "gpu", "could not create frame {} transient buffer", sp_fmt_uint(i));
       return false;
     }
     VkMemoryRequirements req;
-    vkGetBufferMemoryRequirements(gpu->device, f->transient, &req);
+    vk->GetBufferMemoryRequirements(gpu->device, f->transient, &req);
     u32 type = 0;
     if (!ek_vk_pick_host_memory(gpu, req.memoryTypeBits, &type)) {
       EK_LOG(EK_LOG_ERROR, "gpu", "no host-visible coherent memory for transient buffers");
@@ -1140,9 +1159,9 @@ static bool ek_vk_create_bindings(ek_gpu_t *gpu) {
       .memoryTypeIndex = type,
     };
     void *mapped = NULL;
-    if (vkAllocateMemory(gpu->device, &alloc, NULL, &f->transient_memory) != VK_SUCCESS ||
-        vkBindBufferMemory(gpu->device, f->transient, f->transient_memory, 0) != VK_SUCCESS ||
-        vkMapMemory(gpu->device, f->transient_memory, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS) {
+    if (vk->AllocateMemory(gpu->device, &alloc, NULL, &f->transient_memory) != VK_SUCCESS ||
+        vk->BindBufferMemory(gpu->device, f->transient, f->transient_memory, 0) != VK_SUCCESS ||
+        vk->MapMemory(gpu->device, f->transient_memory, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS) {
       EK_LOG(EK_LOG_ERROR, "gpu", "could not allocate frame {} transient memory", sp_fmt_uint(i));
       return false;
     }
@@ -1158,7 +1177,7 @@ static bool ek_vk_create_bindings(ek_gpu_t *gpu) {
       .poolSizeCount = (u32)EK_ARRAY_COUNT(texture_sizes),
       .pPoolSizes = texture_sizes,
     };
-    if (vkCreateDescriptorPool(gpu->device, &texture_pool_info, NULL, &f->cmd.texture_sets) != VK_SUCCESS) {
+    if (vk->CreateDescriptorPool(gpu->device, &texture_pool_info, NULL, &f->cmd.texture_sets) != VK_SUCCESS) {
       EK_LOG(EK_LOG_ERROR, "gpu", "could not create frame {} texture descriptor pool", sp_fmt_uint(i));
       return false;
     }
@@ -1169,7 +1188,7 @@ static bool ek_vk_create_bindings(ek_gpu_t *gpu) {
       .descriptorSetCount = 1,
       .pSetLayouts = &gpu->set_layout,
     };
-    if (vkAllocateDescriptorSets(gpu->device, &set_alloc, &f->cmd.set) != VK_SUCCESS) {
+    if (vk->AllocateDescriptorSets(gpu->device, &set_alloc, &f->cmd.set) != VK_SUCCESS) {
       EK_LOG(EK_LOG_ERROR, "gpu", "could not allocate frame {} descriptor set", sp_fmt_uint(i));
       return false;
     }
@@ -1190,12 +1209,13 @@ static bool ek_vk_create_bindings(ek_gpu_t *gpu) {
       { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = f->cmd.set, .dstBinding = 1, .descriptorCount = 1,
         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, .pBufferInfo = &storage },
     };
-    vkUpdateDescriptorSets(gpu->device, (u32)EK_ARRAY_COUNT(writes), writes, 0, NULL);
+    vk->UpdateDescriptorSets(gpu->device, (u32)EK_ARRAY_COUNT(writes), writes, 0, NULL);
   }
   return true;
 }
 
 static bool ek_vk_create_frames(ek_gpu_t *gpu) {
+  const ek_vk_device_fns_t *vk = &gpu->vk;
   for (u32 i = 0; i < EK_VK_FRAMES_IN_FLIGHT; i++) {
     ek_vk_frame_t *f = &gpu->frames[i];
     VkCommandPoolCreateInfo pool_info = {
@@ -1208,9 +1228,9 @@ static bool ek_vk_create_frames(ek_gpu_t *gpu) {
       .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
       .flags = VK_FENCE_CREATE_SIGNALED_BIT, // the first wait returns at once
     };
-    if (vkCreateCommandPool(gpu->device, &pool_info, NULL, &f->pool) != VK_SUCCESS ||
-        vkCreateSemaphore(gpu->device, &sem_info, NULL, &f->image_acquired) != VK_SUCCESS ||
-        vkCreateFence(gpu->device, &fence_info, NULL, &f->done) != VK_SUCCESS) {
+    if (vk->CreateCommandPool(gpu->device, &pool_info, NULL, &f->pool) != VK_SUCCESS ||
+        vk->CreateSemaphore(gpu->device, &sem_info, NULL, &f->image_acquired) != VK_SUCCESS ||
+        vk->CreateFence(gpu->device, &fence_info, NULL, &f->done) != VK_SUCCESS) {
       EK_LOG(EK_LOG_ERROR, "gpu", "could not create frame {} resources", sp_fmt_uint(i));
       return false;
     }
@@ -1220,7 +1240,7 @@ static bool ek_vk_create_frames(ek_gpu_t *gpu) {
       .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
       .commandBufferCount = 1,
     };
-    if (vkAllocateCommandBuffers(gpu->device, &cb_info, &f->cmd.cb) != VK_SUCCESS) {
+    if (vk->AllocateCommandBuffers(gpu->device, &cb_info, &f->cmd.cb) != VK_SUCCESS) {
       EK_LOG(EK_LOG_ERROR, "gpu", "could not allocate frame {} command buffer", sp_fmt_uint(i));
       return false;
     }
@@ -1233,8 +1253,8 @@ static bool ek_vk_create_frames(ek_gpu_t *gpu) {
     .queueFamilyIndex = gpu->queue_family,
   };
   VkFenceCreateInfo upload_fence_info = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
-  if (vkCreateCommandPool(gpu->device, &upload_pool_info, NULL, &gpu->upload_pool) != VK_SUCCESS ||
-      vkCreateFence(gpu->device, &upload_fence_info, NULL, &gpu->upload_fence) != VK_SUCCESS) {
+  if (vk->CreateCommandPool(gpu->device, &upload_pool_info, NULL, &gpu->upload_pool) != VK_SUCCESS ||
+      vk->CreateFence(gpu->device, &upload_fence_info, NULL, &gpu->upload_fence) != VK_SUCCESS) {
     EK_LOG(EK_LOG_ERROR, "gpu", "could not create the upload command pool");
     return false;
   }
@@ -1244,7 +1264,7 @@ static bool ek_vk_create_frames(ek_gpu_t *gpu) {
     .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
     .commandBufferCount = 1,
   };
-  if (vkAllocateCommandBuffers(gpu->device, &upload_cb_info, &gpu->upload_cb) != VK_SUCCESS) {
+  if (vk->AllocateCommandBuffers(gpu->device, &upload_cb_info, &gpu->upload_cb) != VK_SUCCESS) {
     EK_LOG(EK_LOG_ERROR, "gpu", "could not allocate the upload command buffer");
     return false;
   }
@@ -1252,14 +1272,44 @@ static bool ek_vk_create_frames(ek_gpu_t *gpu) {
   return ek_vk_create_bindings(gpu);
 }
 
-u32 ek_gpu_window_kinds(ek_arena_t *scratch) {
-  if (volkInitialize() != VK_SUCCESS) return 0;
+struct ek_gpu_loader {
+  ek_vk_loader_t vk;
+};
+
+ek_gpu_loader_t *ek_gpu_loader_open(ek_arena_t *arena) {
+#if defined(EK_PLATFORM_WIN32)
+  static const c8 *const names[] = { "vulkan-1.dll" };
+#else
+  static const c8 *const names[] = { "libvulkan.so.1", "libvulkan.so" };
+#endif
+  void *library = NULL;
+  for (u32 i = 0; i < EK_ARRAY_COUNT(names) && !library; i++) library = ek_platform_library_open(names[i]);
+  PFN_vkGetInstanceProcAddr get = library ? (PFN_vkGetInstanceProcAddr)ek_platform_library_symbol(library, "vkGetInstanceProcAddr") : NULL;
+  if (!get) {
+    EK_LOG(EK_LOG_ERROR, "gpu", "could not load the Vulkan loader ({})", sp_fmt_cstr(names[0]));
+    if (library) ek_platform_library_close(library);
+    return NULL;
+  }
+  ek_gpu_loader_t *loader = EK_PUSH(arena, ek_gpu_loader_t);
+  loader->vk.library = library;
+  ek_vk_load_loader(&loader->vk, get);
+  return loader;
+}
+
+void ek_gpu_loader_close(ek_gpu_loader_t *loader) {
+  if (loader && loader->vk.library) ek_platform_library_close(loader->vk.library);
+  if (loader) *loader = (ek_gpu_loader_t){0};
+}
+
+u32 ek_gpu_window_kinds(const ek_gpu_loader_t *loader, ek_arena_t *scratch) {
+  if (!loader) return 0;
+  const ek_vk_loader_t *vkl = &loader->vk;
   u32 count = 0;
-  if (vkEnumerateInstanceExtensionProperties(NULL, &count, NULL) != VK_SUCCESS || !count) return 0;
+  if (vkl->EnumerateInstanceExtensionProperties(NULL, &count, NULL) != VK_SUCCESS || !count) return 0;
   ek_temp_t temp = ek_temp_begin(scratch);
   VkExtensionProperties *exts = EK_PUSH_ARRAY(scratch, VkExtensionProperties, count);
   u32 kinds = 0;
-  if (vkEnumerateInstanceExtensionProperties(NULL, &count, exts) == VK_SUCCESS) {
+  if (vkl->EnumerateInstanceExtensionProperties(NULL, &count, exts) == VK_SUCCESS) {
     const ek_native_window_kind_t all[] = { EK_NATIVE_WINDOW_X11, EK_NATIVE_WINDOW_WAYLAND, EK_NATIVE_WINDOW_WIN32 };
     for (u32 i = 0; i < EK_ARRAY_COUNT(all); i++) {
       const c8 *name = ek_vk_surface_extension(all[i]);
@@ -1282,12 +1332,10 @@ ek_gpu_t *ek_gpu_init(ek_arena_t *arena, ek_arena_t *scratch, const ek_gpu_desc_
     return NULL;
   }
 
-  VkResult r = volkInitialize();
-  if (r != VK_SUCCESS) {
-    EK_LOG(EK_LOG_ERROR, "gpu", "could not load the Vulkan loader (libvulkan.so.1)");
-    return NULL;
-  }
-  u32 version = volkGetInstanceVersion();
+  if (!desc->loader) return NULL; // ek_gpu_loader_open said why
+  const ek_vk_loader_t *vkl = &desc->loader->vk;
+  u32 version = VK_API_VERSION_1_0;
+  if (vkl->EnumerateInstanceVersion) vkl->EnumerateInstanceVersion(&version);
   if (version < VK_API_VERSION_1_3) {
     EK_LOG(EK_LOG_ERROR, "gpu", "Vulkan 1.3 needed, the loader has {}.{}",
            sp_fmt_uint(VK_API_VERSION_MAJOR(version)), sp_fmt_uint(VK_API_VERSION_MINOR(version)));
@@ -1296,6 +1344,7 @@ ek_gpu_t *ek_gpu_init(ek_arena_t *arena, ek_arena_t *scratch, const ek_gpu_desc_
 
   ek_temp_t undo = ek_temp_begin(arena);
   ek_gpu_t *gpu = EK_PUSH(arena, ek_gpu_t);
+  gpu->vkl = *vkl;
   gpu->transparent = desc->transparent && !desc->headless;
   gpu->headless = desc->headless;
   gpu->no_pacing = desc->no_pacing;
@@ -1340,15 +1389,16 @@ ek_gpu_t *ek_gpu_init(ek_arena_t *arena, ek_arena_t *scratch, const ek_gpu_desc_
 // Swapchain
 
 static void ek_vk_swapchain_release_images(ek_gpu_t *gpu) {
+  const ek_vk_device_fns_t *vk = &gpu->vk;
   for (u32 i = 0; i < gpu->image_count; i++) {
-    vkDestroyImageView(gpu->device, ek_vk_texture(gpu, gpu->images[i])->view, NULL);
+    vk->DestroyImageView(gpu->device, ek_vk_texture(gpu, gpu->images[i])->view, NULL);
     if (gpu->headless) { // ours, not the swapchain's
-      vkDestroyImage(gpu->device, ek_vk_texture(gpu, gpu->images[i])->image, NULL);
-      vkFreeMemory(gpu->device, gpu->offscreen_memory[i], NULL);
+      vk->DestroyImage(gpu->device, ek_vk_texture(gpu, gpu->images[i])->image, NULL);
+      vk->FreeMemory(gpu->device, gpu->offscreen_memory[i], NULL);
       gpu->offscreen_memory[i] = VK_NULL_HANDLE;
     }
     ek_pool_free(&gpu->texture_pool, gpu->images[i].v);
-    vkDestroySemaphore(gpu->device, gpu->render_done[i], NULL);
+    vk->DestroySemaphore(gpu->device, gpu->render_done[i], NULL);
     gpu->images[i] = (ek_gpu_texture_h){0};
     gpu->render_done[i] = VK_NULL_HANDLE;
   }
@@ -1358,15 +1408,17 @@ static void ek_vk_swapchain_release_images(ek_gpu_t *gpu) {
 // (Re)builds the swapchain for a window of width x height. False while the
 // surface has no area; the old swapchain stays until a build succeeds.
 static bool ek_vk_swapchain_build(ek_gpu_t *gpu, u32 width, u32 height) {
+  const ek_vk_device_fns_t *vk = &gpu->vk;
+  const ek_vk_instance_fns_t *vki = &gpu->vki;
   // shortcut: waits for the whole GPU; switch to retiring the old swapchain
   // per frame (VK_EXT_swapchain_maintenance1) if resizes ever hitch.
-  EK_VK_CHECK(vkDeviceWaitIdle(gpu->device));
+  EK_VK_CHECK(vk->DeviceWaitIdle(gpu->device));
 
   gpu->requested_width = width;
   gpu->requested_height = height;
 
   VkSurfaceCapabilitiesKHR caps;
-  EK_VK_CHECK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(gpu->physical, gpu->surface, &caps));
+  EK_VK_CHECK(vki->GetPhysicalDeviceSurfaceCapabilitiesKHR(gpu->physical, gpu->surface, &caps));
 
   VkExtent2D extent = caps.currentExtent;
   if (extent.width == UINT32_MAX) { // the surface takes its size from the swapchain (Wayland)
@@ -1425,7 +1477,7 @@ static bool ek_vk_swapchain_build(ek_gpu_t *gpu, u32 width, u32 height) {
   // The present mode asked for, or the next one down that the surface has.
   VkPresentModeKHR modes[16];
   u32 mode_count = EK_ARRAY_COUNT(modes);
-  if (vkGetPhysicalDeviceSurfacePresentModesKHR(gpu->physical, gpu->surface, &mode_count, modes) < 0) mode_count = 0;
+  if (vki->GetPhysicalDeviceSurfacePresentModesKHR(gpu->physical, gpu->surface, &mode_count, modes) < 0) mode_count = 0;
   const VkPresentModeKHR wanted[3][3] = {
     { VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_FIFO_KHR },
     { VK_PRESENT_MODE_MAILBOX_KHR, VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_FIFO_KHR },
@@ -1448,21 +1500,21 @@ static bool ek_vk_swapchain_build(ek_gpu_t *gpu, u32 width, u32 height) {
   gpu->present_mode = info.presentMode;
   gpu->can_read_back = (info.imageUsage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;
   VkSwapchainKHR swapchain = VK_NULL_HANDLE;
-  EK_VK_CHECK(vkCreateSwapchainKHR(gpu->device, &info, NULL, &swapchain));
+  EK_VK_CHECK(vk->CreateSwapchainKHR(gpu->device, &info, NULL, &swapchain));
 
   ek_vk_swapchain_release_images(gpu);
-  vkDestroySwapchainKHR(gpu->device, gpu->swapchain, NULL);
+  vk->DestroySwapchainKHR(gpu->device, gpu->swapchain, NULL);
   gpu->swapchain = swapchain;
   gpu->present_last = gpu->present_shown = 0; // ids are the old swapchain's: nothing to wait for on this one
 
   VkImage images[EK_VK_MAX_SWAPCHAIN_IMAGES];
   u32 count = 0;
-  EK_VK_CHECK(vkGetSwapchainImagesKHR(gpu->device, swapchain, &count, NULL));
+  EK_VK_CHECK(vk->GetSwapchainImagesKHR(gpu->device, swapchain, &count, NULL));
   if (count > EK_VK_MAX_SWAPCHAIN_IMAGES) {
     EK_FATAL("gpu", "the swapchain has {} images, at most {} supported", sp_fmt_uint(count),
              sp_fmt_uint(EK_VK_MAX_SWAPCHAIN_IMAGES));
   }
-  EK_VK_CHECK(vkGetSwapchainImagesKHR(gpu->device, swapchain, &count, images));
+  EK_VK_CHECK(vk->GetSwapchainImagesKHR(gpu->device, swapchain, &count, images));
 
   for (u32 i = 0; i < count; i++) {
     VkImageViewCreateInfo view_info = {
@@ -1473,9 +1525,9 @@ static bool ek_vk_swapchain_build(ek_gpu_t *gpu, u32 width, u32 height) {
       .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
     };
     VkImageView view = VK_NULL_HANDLE;
-    EK_VK_CHECK(vkCreateImageView(gpu->device, &view_info, NULL, &view));
+    EK_VK_CHECK(vk->CreateImageView(gpu->device, &view_info, NULL, &view));
     VkSemaphoreCreateInfo sem_info = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
-    EK_VK_CHECK(vkCreateSemaphore(gpu->device, &sem_info, NULL, &gpu->render_done[i]));
+    EK_VK_CHECK(vk->CreateSemaphore(gpu->device, &sem_info, NULL, &gpu->render_done[i]));
 
     u32 handle = ek_pool_alloc(&gpu->texture_pool);
     if (!handle) EK_FATAL("gpu", "texture pool full");
@@ -1498,7 +1550,8 @@ static bool ek_vk_swapchain_build(ek_gpu_t *gpu, u32 width, u32 height) {
 
 // Headless: one offscreen image per frame slot, sized width x height.
 static bool ek_vk_offscreen_build(ek_gpu_t *gpu, u32 width, u32 height) {
-  EK_VK_CHECK(vkDeviceWaitIdle(gpu->device));
+  const ek_vk_device_fns_t *vk = &gpu->vk;
+  EK_VK_CHECK(vk->DeviceWaitIdle(gpu->device));
   ek_vk_swapchain_release_images(gpu);
   gpu->requested_width = width;
   gpu->requested_height = height;
@@ -1518,26 +1571,26 @@ static bool ek_vk_offscreen_build(ek_gpu_t *gpu, u32 width, u32 height) {
       .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
     };
     VkImage image = VK_NULL_HANDLE;
-    if (vkCreateImage(gpu->device, &image_info, NULL, &image) != VK_SUCCESS) {
+    if (vk->CreateImage(gpu->device, &image_info, NULL, &image) != VK_SUCCESS) {
       EK_LOG(EK_LOG_ERROR, "gpu", "headless: could not create a {}x{} image", sp_fmt_uint(width), sp_fmt_uint(height));
       return false;
     }
     VkMemoryRequirements req;
-    vkGetImageMemoryRequirements(gpu->device, image, &req);
+    vk->GetImageMemoryRequirements(gpu->device, image, &req);
     u32 type = 0;
     VkMemoryAllocateInfo alloc = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size };
     if (!ek_vk_pick_memory(gpu, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &type) &&
         !ek_vk_pick_memory(gpu, req.memoryTypeBits, 0, &type)) {
-      vkDestroyImage(gpu->device, image, NULL);
+      vk->DestroyImage(gpu->device, image, NULL);
       EK_LOG(EK_LOG_ERROR, "gpu", "headless: no memory type for the offscreen image");
       return false;
     }
     alloc.memoryTypeIndex = type;
     VkDeviceMemory memory = VK_NULL_HANDLE;
-    if (vkAllocateMemory(gpu->device, &alloc, NULL, &memory) != VK_SUCCESS ||
-        vkBindImageMemory(gpu->device, image, memory, 0) != VK_SUCCESS) {
-      vkFreeMemory(gpu->device, memory, NULL);
-      vkDestroyImage(gpu->device, image, NULL);
+    if (vk->AllocateMemory(gpu->device, &alloc, NULL, &memory) != VK_SUCCESS ||
+        vk->BindImageMemory(gpu->device, image, memory, 0) != VK_SUCCESS) {
+      vk->FreeMemory(gpu->device, memory, NULL);
+      vk->DestroyImage(gpu->device, image, NULL);
       EK_LOG(EK_LOG_ERROR, "gpu", "headless: out of memory for a {}x{} image", sp_fmt_uint(width), sp_fmt_uint(height));
       return false;
     }
@@ -1549,7 +1602,7 @@ static bool ek_vk_offscreen_build(ek_gpu_t *gpu, u32 width, u32 height) {
       .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
     };
     VkImageView view = VK_NULL_HANDLE;
-    EK_VK_CHECK(vkCreateImageView(gpu->device, &view_info, NULL, &view));
+    EK_VK_CHECK(vk->CreateImageView(gpu->device, &view_info, NULL, &view));
     u32 handle = ek_pool_alloc(&gpu->texture_pool);
     if (!handle) EK_FATAL("gpu", "texture pool full");
     gpu->textures[ek_handle_index(handle)] = (ek_vk_texture_t){
@@ -1568,69 +1621,71 @@ static bool ek_vk_offscreen_build(ek_gpu_t *gpu, u32 width, u32 height) {
 }
 
 void ek_gpu_shutdown(ek_gpu_t *gpu) {
+  const ek_vk_device_fns_t *vk = &gpu->vk;
+  const ek_vk_instance_fns_t *vki = &gpu->vki;
   if (gpu->device) {
-    vkDeviceWaitIdle(gpu->device);
+    vk->DeviceWaitIdle(gpu->device);
     ek_vk_swapchain_release_images(gpu);
-    if (gpu->swapchain) vkDestroySwapchainKHR(gpu->device, gpu->swapchain, NULL); // not loaded when headless
+    if (gpu->swapchain) vk->DestroySwapchainKHR(gpu->device, gpu->swapchain, NULL); // not loaded when headless
     for (u32 i = 0; i < EK_VK_FRAMES_IN_FLIGHT; i++) {
       ek_vk_frame_t *f = &gpu->frames[i];
-      vkDestroyFence(gpu->device, f->done, NULL);
-      vkDestroySemaphore(gpu->device, f->image_acquired, NULL);
-      vkDestroyCommandPool(gpu->device, f->pool, NULL); // frees its command buffer
-      vkDestroyBuffer(gpu->device, f->transient, NULL);
-      vkFreeMemory(gpu->device, f->transient_memory, NULL); // unmaps it
+      vk->DestroyFence(gpu->device, f->done, NULL);
+      vk->DestroySemaphore(gpu->device, f->image_acquired, NULL);
+      vk->DestroyCommandPool(gpu->device, f->pool, NULL); // frees its command buffer
+      vk->DestroyBuffer(gpu->device, f->transient, NULL);
+      vk->FreeMemory(gpu->device, f->transient_memory, NULL); // unmaps it
     }
-    vkDestroyBuffer(gpu->device, gpu->readback, NULL);
-    vkFreeMemory(gpu->device, gpu->readback_memory, NULL);
+    vk->DestroyBuffer(gpu->device, gpu->readback, NULL);
+    vk->FreeMemory(gpu->device, gpu->readback_memory, NULL);
     for (u32 i = 0; i < 4u; i++) {
-      vkDestroyBuffer(gpu->device, gpu->rb[i].buffer, NULL);
-      vkFreeMemory(gpu->device, gpu->rb[i].memory, NULL);
+      vk->DestroyBuffer(gpu->device, gpu->rb[i].buffer, NULL);
+      vk->FreeMemory(gpu->device, gpu->rb[i].memory, NULL);
     }
     for (u32 i = 0; i < EK_GPU_READS; i++) {
-      vkDestroyBuffer(gpu->device, gpu->reads[i].buffer, NULL);
-      vkFreeMemory(gpu->device, gpu->reads[i].memory, NULL);
+      vk->DestroyBuffer(gpu->device, gpu->reads[i].buffer, NULL);
+      vk->FreeMemory(gpu->device, gpu->reads[i].memory, NULL);
     }
     for (u32 i = 0; i < gpu->deferred_count; i++) {
-      vkDestroyImageView(gpu->device, gpu->deferred[i].view, NULL);
-      vkDestroyImage(gpu->device, gpu->deferred[i].image, NULL);
-      vkDestroyBuffer(gpu->device, gpu->deferred[i].buffer, NULL);
-      vkFreeMemory(gpu->device, gpu->deferred[i].memory, NULL);
+      vk->DestroyImageView(gpu->device, gpu->deferred[i].view, NULL);
+      vk->DestroyImage(gpu->device, gpu->deferred[i].image, NULL);
+      vk->DestroyBuffer(gpu->device, gpu->deferred[i].buffer, NULL);
+      vk->FreeMemory(gpu->device, gpu->deferred[i].memory, NULL);
     }
     for (u32 i = 0; gpu->buffers && i < EK_VK_MAX_BUFFERS; i++) { // buffers the caller didn't destroy
-      vkDestroyBuffer(gpu->device, gpu->buffers[i].buffer, NULL);
-      vkFreeMemory(gpu->device, gpu->buffers[i].memory, NULL);
+      vk->DestroyBuffer(gpu->device, gpu->buffers[i].buffer, NULL);
+      vk->FreeMemory(gpu->device, gpu->buffers[i].memory, NULL);
     }
-    vkDestroyBuffer(gpu->device, gpu->empty.buffer, NULL);
-    vkFreeMemory(gpu->device, gpu->empty.memory, NULL);
+    vk->DestroyBuffer(gpu->device, gpu->empty.buffer, NULL);
+    vk->FreeMemory(gpu->device, gpu->empty.memory, NULL);
     gpu->deferred_count = 0;
     for (u32 i = 0; gpu->textures && i < EK_VK_MAX_TEXTURES; i++) { // user textures the game didn't destroy
       ek_vk_texture_t *t = &gpu->textures[i];
       if (t->image && !t->swapchain && t->memory) {
-        vkDestroyImageView(gpu->device, t->view, NULL);
-        vkDestroyImage(gpu->device, t->image, NULL);
-        vkFreeMemory(gpu->device, t->memory, NULL);
+        vk->DestroyImageView(gpu->device, t->view, NULL);
+        vk->DestroyImage(gpu->device, t->image, NULL);
+        vk->FreeMemory(gpu->device, t->memory, NULL);
         *t = (ek_vk_texture_t){0};
       }
     }
-    for (u32 i = 0; gpu->samplers && i < EK_VK_MAX_SAMPLERS; i++) vkDestroySampler(gpu->device, gpu->samplers[i].sampler, NULL);
-    vkDestroyBuffer(gpu->device, gpu->staging, NULL);
-    vkFreeMemory(gpu->device, gpu->staging_memory, NULL);
-    vkDestroyFence(gpu->device, gpu->upload_fence, NULL);
-    vkDestroyCommandPool(gpu->device, gpu->upload_pool, NULL);
-    for (u32 i = 0; i < EK_VK_FRAMES_IN_FLIGHT; i++) vkDestroyDescriptorPool(gpu->device, gpu->frames[i].cmd.texture_sets, NULL);
-    vkDestroyDescriptorSetLayout(gpu->device, gpu->texture_layout, NULL);
-    vkDestroyDescriptorPool(gpu->device, gpu->descriptor_pool, NULL); // frees the sets
-    vkDestroyPipelineLayout(gpu->device, gpu->pipeline_layout, NULL);
-    vkDestroyDescriptorPool(gpu->device, gpu->bindless_pool, NULL);
-    vkDestroyPipelineLayout(gpu->device, gpu->bindless_pipeline_layout, NULL);
-    vkDestroyDescriptorSetLayout(gpu->device, gpu->bindless_layout, NULL);
-    vkDestroyDescriptorSetLayout(gpu->device, gpu->set_layout, NULL);
-    vkDestroyDevice(gpu->device, NULL);
+    for (u32 i = 0; gpu->samplers && i < EK_VK_MAX_SAMPLERS; i++) vk->DestroySampler(gpu->device, gpu->samplers[i].sampler, NULL);
+    vk->DestroyBuffer(gpu->device, gpu->staging, NULL);
+    vk->FreeMemory(gpu->device, gpu->staging_memory, NULL);
+    vk->DestroyFence(gpu->device, gpu->upload_fence, NULL);
+    vk->DestroyCommandPool(gpu->device, gpu->upload_pool, NULL);
+    for (u32 i = 0; i < EK_VK_FRAMES_IN_FLIGHT; i++) vk->DestroyDescriptorPool(gpu->device, gpu->frames[i].cmd.texture_sets, NULL);
+    vk->DestroyDescriptorSetLayout(gpu->device, gpu->texture_layout, NULL);
+    vk->DestroyDescriptorPool(gpu->device, gpu->descriptor_pool, NULL); // frees the sets
+    vk->DestroyPipelineLayout(gpu->device, gpu->pipeline_layout, NULL);
+    vk->DestroyDescriptorPool(gpu->device, gpu->bindless_pool, NULL);
+    vk->DestroyPipelineLayout(gpu->device, gpu->bindless_pipeline_layout, NULL);
+    vk->DestroyDescriptorSetLayout(gpu->device, gpu->bindless_layout, NULL);
+    vk->DestroyDescriptorSetLayout(gpu->device, gpu->set_layout, NULL);
+    vk->DestroyDevice(gpu->device, NULL);
   }
   if (gpu->instance) {
-    if (gpu->surface) vkDestroySurfaceKHR(gpu->instance, gpu->surface, NULL);
-    if (gpu->messenger) vkDestroyDebugUtilsMessengerEXT(gpu->instance, gpu->messenger, NULL);
-    vkDestroyInstance(gpu->instance, NULL);
+    if (gpu->surface) vki->DestroySurfaceKHR(gpu->instance, gpu->surface, NULL);
+    if (gpu->messenger) vki->DestroyDebugUtilsMessengerEXT(gpu->instance, gpu->messenger, NULL);
+    vki->DestroyInstance(gpu->instance, NULL);
   }
   *gpu = (ek_gpu_t){0};
 }
@@ -1639,6 +1694,7 @@ void ek_gpu_shutdown(ek_gpu_t *gpu) {
 // Resources
 
 ek_gpu_shader_h ek_gpu_shader_create(ek_gpu_t *gpu, const ek_gpu_shader_desc_t *desc) {
+  const ek_vk_device_fns_t *vk = &gpu->vk;
   sp_mem_slice_t code = desc->code;
   u32 magic = 0;
   if (code.len >= 4) sp_mem_copy(&magic, code.data, 4);
@@ -1658,7 +1714,7 @@ ek_gpu_shader_h ek_gpu_shader_create(ek_gpu_t *gpu, const ek_gpu_shader_desc_t *
     .pCode = (const u32 *)code.data,
   };
   VkShaderModule module = VK_NULL_HANDLE;
-  VkResult r = vkCreateShaderModule(gpu->device, &info, NULL, &module);
+  VkResult r = vk->CreateShaderModule(gpu->device, &info, NULL, &module);
   if (r != VK_SUCCESS) {
     ek_pool_free(&gpu->shader_pool, handle);
     EK_LOG(EK_LOG_ERROR, "gpu", "vkCreateShaderModule failed: {}", sp_fmt_cstr(ek_vk_result_name(r)));
@@ -1671,9 +1727,10 @@ ek_gpu_shader_h ek_gpu_shader_create(ek_gpu_t *gpu, const ek_gpu_shader_desc_t *
 // A pipeline keeps what it needs from its shaders, so shaders can go right
 // after pipeline creation.
 void ek_gpu_shader_destroy(ek_gpu_t *gpu, ek_gpu_shader_h shader) {
+  const ek_vk_device_fns_t *vk = &gpu->vk;
   if (!shader.v) return;
   EK_ASSERT(ek_pool_alive(&gpu->shader_pool, shader.v));
-  vkDestroyShaderModule(gpu->device, gpu->shaders[ek_handle_index(shader.v)].module, NULL);
+  vk->DestroyShaderModule(gpu->device, gpu->shaders[ek_handle_index(shader.v)].module, NULL);
   ek_pool_free(&gpu->shader_pool, shader.v);
 }
 
@@ -1686,6 +1743,7 @@ static bool ek_vk_entry_name(sp_str_t entry, c8 out[EK_VK_MAX_ENTRY_NAME]) {
 }
 
 ek_gpu_pipeline_h ek_gpu_pipeline_create(ek_gpu_t *gpu, const ek_gpu_pipeline_desc_t *desc) {
+  const ek_vk_device_fns_t *vk = &gpu->vk;
   const ek_gpu_stage_t *stages[2] = { &desc->vertex, &desc->fragment };
   c8 entries[2][EK_VK_MAX_ENTRY_NAME];
   VkPipelineShaderStageCreateInfo stage_infos[2];
@@ -1824,7 +1882,7 @@ ek_gpu_pipeline_h ek_gpu_pipeline_create(ek_gpu_t *gpu, const ek_gpu_pipeline_de
     return (ek_gpu_pipeline_h){0};
   }
   VkPipeline pipeline = VK_NULL_HANDLE;
-  VkResult r = vkCreateGraphicsPipelines(gpu->device, VK_NULL_HANDLE, 1, &info, NULL, &pipeline);
+  VkResult r = vk->CreateGraphicsPipelines(gpu->device, VK_NULL_HANDLE, 1, &info, NULL, &pipeline);
   if (r != VK_SUCCESS) {
     ek_pool_free(&gpu->pipeline_pool, handle);
     EK_LOG(EK_LOG_ERROR, "gpu", "vkCreateGraphicsPipelines failed: {}", sp_fmt_cstr(ek_vk_result_name(r)));
@@ -1835,12 +1893,13 @@ ek_gpu_pipeline_h ek_gpu_pipeline_create(ek_gpu_t *gpu, const ek_gpu_pipeline_de
 }
 
 void ek_gpu_pipeline_destroy(ek_gpu_t *gpu, ek_gpu_pipeline_h pipeline) {
+  const ek_vk_device_fns_t *vk = &gpu->vk;
   if (!pipeline.v) return;
   EK_ASSERT(ek_pool_alive(&gpu->pipeline_pool, pipeline.v));
   // shortcut: waits for the GPU so no frame in flight still uses the pipeline;
   // switch to deferred deletion when resources churn at runtime.
-  EK_VK_CHECK(vkDeviceWaitIdle(gpu->device));
-  vkDestroyPipeline(gpu->device, gpu->pipelines[ek_handle_index(pipeline.v)].pipeline, NULL);
+  EK_VK_CHECK(vk->DeviceWaitIdle(gpu->device));
+  vk->DestroyPipeline(gpu->device, gpu->pipelines[ek_handle_index(pipeline.v)].pipeline, NULL);
   ek_pool_free(&gpu->pipeline_pool, pipeline.v);
 }
 
@@ -1851,37 +1910,40 @@ static void ek_vk_free_deferred(ek_gpu_t *gpu, bool all);
 
 // The upload command buffer: recorded, submitted and waited on in one go.
 static VkCommandBuffer ek_vk_upload_begin(ek_gpu_t *gpu) {
-  EK_VK_CHECK(vkResetCommandPool(gpu->device, gpu->upload_pool, 0));
+  const ek_vk_device_fns_t *vk = &gpu->vk;
+  EK_VK_CHECK(vk->ResetCommandPool(gpu->device, gpu->upload_pool, 0));
   VkCommandBufferBeginInfo begin = {
     .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
     .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
   };
-  EK_VK_CHECK(vkBeginCommandBuffer(gpu->upload_cb, &begin));
+  EK_VK_CHECK(vk->BeginCommandBuffer(gpu->upload_cb, &begin));
   return gpu->upload_cb;
 }
 
 static void ek_vk_upload_end(ek_gpu_t *gpu) {
-  EK_VK_CHECK(vkEndCommandBuffer(gpu->upload_cb));
+  const ek_vk_device_fns_t *vk = &gpu->vk;
+  EK_VK_CHECK(vk->EndCommandBuffer(gpu->upload_cb));
   VkCommandBufferSubmitInfo cb = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = gpu->upload_cb };
   VkSubmitInfo2 submit = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .commandBufferInfoCount = 1, .pCommandBufferInfos = &cb };
-  EK_VK_CHECK(vkQueueSubmit2(gpu->queue, 1, &submit, gpu->upload_fence));
-  EK_VK_CHECK(vkWaitForFences(gpu->device, 1, &gpu->upload_fence, VK_TRUE, UINT64_MAX));
-  EK_VK_CHECK(vkResetFences(gpu->device, 1, &gpu->upload_fence));
+  EK_VK_CHECK(vk->QueueSubmit2(gpu->queue, 1, &submit, gpu->upload_fence));
+  EK_VK_CHECK(vk->WaitForFences(gpu->device, 1, &gpu->upload_fence, VK_TRUE, UINT64_MAX));
+  EK_VK_CHECK(vk->ResetFences(gpu->device, 1, &gpu->upload_fence));
 }
 
 static bool ek_vk_staging_reserve(ek_gpu_t *gpu, u64 size) {
+  const ek_vk_device_fns_t *vk = &gpu->vk;
   if (gpu->staging && gpu->staging_size >= size) return true;
-  vkDestroyBuffer(gpu->device, gpu->staging, NULL);
-  vkFreeMemory(gpu->device, gpu->staging_memory, NULL);
+  vk->DestroyBuffer(gpu->device, gpu->staging, NULL);
+  vk->FreeMemory(gpu->device, gpu->staging_memory, NULL);
   gpu->staging = VK_NULL_HANDLE;
   gpu->staging_memory = VK_NULL_HANDLE;
   gpu->staging_size = 0;
   u64 want = EK_MAX(size, (u64)EK_MB(4));
   VkBufferCreateInfo info = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = want,
                               .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE };
-  if (vkCreateBuffer(gpu->device, &info, NULL, &gpu->staging) != VK_SUCCESS) return false;
+  if (vk->CreateBuffer(gpu->device, &info, NULL, &gpu->staging) != VK_SUCCESS) return false;
   VkMemoryRequirements req;
-  vkGetBufferMemoryRequirements(gpu->device, gpu->staging, &req);
+  vk->GetBufferMemoryRequirements(gpu->device, gpu->staging, &req);
   u32 type = 0;
   if (!ek_vk_pick_memory(gpu, req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                          &type)) {
@@ -1890,9 +1952,9 @@ static bool ek_vk_staging_reserve(ek_gpu_t *gpu, u64 size) {
   VkMemoryAllocateInfo alloc = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size,
                                  .memoryTypeIndex = type };
   void *mapped = NULL;
-  if (vkAllocateMemory(gpu->device, &alloc, NULL, &gpu->staging_memory) != VK_SUCCESS ||
-      vkBindBufferMemory(gpu->device, gpu->staging, gpu->staging_memory, 0) != VK_SUCCESS ||
-      vkMapMemory(gpu->device, gpu->staging_memory, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS) {
+  if (vk->AllocateMemory(gpu->device, &alloc, NULL, &gpu->staging_memory) != VK_SUCCESS ||
+      vk->BindBufferMemory(gpu->device, gpu->staging, gpu->staging_memory, 0) != VK_SUCCESS ||
+      vk->MapMemory(gpu->device, gpu->staging_memory, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS) {
     return false;
   }
   gpu->staging_data = mapped;
@@ -1901,6 +1963,7 @@ static bool ek_vk_staging_reserve(ek_gpu_t *gpu, u64 size) {
 }
 
 ek_gpu_texture_h ek_gpu_texture_create(ek_gpu_t *gpu, const ek_gpu_texture_desc_t *desc) {
+  const ek_vk_device_fns_t *vk = &gpu->vk;
   VkFormat format = ek_vk_format(desc->format);
   if (format == VK_FORMAT_UNDEFINED || !desc->width || !desc->height || desc->width > 16384 || desc->height > 16384) {
     EK_LOG(EK_LOG_ERROR, "gpu", "texture {}x{}: bad size or format", sp_fmt_uint(desc->width), sp_fmt_uint(desc->height));
@@ -1941,9 +2004,9 @@ ek_gpu_texture_h ek_gpu_texture_create(ek_gpu_t *gpu, const ek_gpu_texture_desc_
   VkDeviceMemory memory = VK_NULL_HANDLE;
   VkImageView view = VK_NULL_HANDLE;
   u32 handle = 0;
-  if (vkCreateImage(gpu->device, &image_info, NULL, &image) != VK_SUCCESS) goto fail;
+  if (vk->CreateImage(gpu->device, &image_info, NULL, &image) != VK_SUCCESS) goto fail;
   VkMemoryRequirements req;
-  vkGetImageMemoryRequirements(gpu->device, image, &req);
+  vk->GetImageMemoryRequirements(gpu->device, image, &req);
   u32 type = 0;
   if (!ek_vk_pick_memory(gpu, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &type) &&
       !ek_vk_pick_memory(gpu, req.memoryTypeBits, 0, &type)) {
@@ -1951,8 +2014,8 @@ ek_gpu_texture_h ek_gpu_texture_create(ek_gpu_t *gpu, const ek_gpu_texture_desc_
   }
   VkMemoryAllocateInfo alloc = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size,
                                  .memoryTypeIndex = type };
-  if (vkAllocateMemory(gpu->device, &alloc, NULL, &memory) != VK_SUCCESS) goto fail;
-  if (vkBindImageMemory(gpu->device, image, memory, 0) != VK_SUCCESS) goto fail;
+  if (vk->AllocateMemory(gpu->device, &alloc, NULL, &memory) != VK_SUCCESS) goto fail;
+  if (vk->BindImageMemory(gpu->device, image, memory, 0) != VK_SUCCESS) goto fail;
   VkImageViewCreateInfo view_info = {
     .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
     .image = image,
@@ -1960,7 +2023,7 @@ ek_gpu_texture_h ek_gpu_texture_create(ek_gpu_t *gpu, const ek_gpu_texture_desc_
     .format = format,
     .subresourceRange = { depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT, 0, mips, 0, 1 },
   };
-  if (vkCreateImageView(gpu->device, &view_info, NULL, &view) != VK_SUCCESS) goto fail;
+  if (vk->CreateImageView(gpu->device, &view_info, NULL, &view) != VK_SUCCESS) goto fail;
   handle = ek_pool_alloc(&gpu->texture_pool);
   if (!handle) {
     EK_LOG(EK_LOG_ERROR, "gpu", "texture pool full ({} textures)", sp_fmt_uint(EK_VK_MAX_TEXTURES));
@@ -1974,25 +2037,25 @@ ek_gpu_texture_h ek_gpu_texture_create(ek_gpu_t *gpu, const ek_gpu_texture_desc_
   if (msaa) return (ek_gpu_texture_h){ handle }; // undefined until its first pass clears it
   // Transparent black (depth 0), ready to sample.
   VkCommandBuffer cb = ek_vk_upload_begin(gpu);
-  ek_vk_transition(cb, tex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+  ek_vk_transition(&gpu->vk, cb, tex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
   if (depth) {
     VkClearDepthStencilValue zero = {0};
     VkImageSubresourceRange range = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1 };
-    vkCmdClearDepthStencilImage(cb, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &range);
+    vk->CmdClearDepthStencilImage(cb, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &range);
   } else {
     VkClearColorValue zero = {0};
     VkImageSubresourceRange range = { VK_IMAGE_ASPECT_COLOR_BIT, 0, mips, 0, 1 };
-    vkCmdClearColorImage(cb, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &range);
+    vk->CmdClearColorImage(cb, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &range);
   }
-  ek_vk_transition(cb, tex, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+  ek_vk_transition(&gpu->vk, cb, tex, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
   ek_vk_upload_end(gpu);
   return (ek_gpu_texture_h){ handle };
 
 fail:
   EK_LOG(EK_LOG_ERROR, "gpu", "could not create a {}x{} texture", sp_fmt_uint(desc->width), sp_fmt_uint(desc->height));
-  vkDestroyImageView(gpu->device, view, NULL);
-  vkDestroyImage(gpu->device, image, NULL);
-  vkFreeMemory(gpu->device, memory, NULL);
+  vk->DestroyImageView(gpu->device, view, NULL);
+  vk->DestroyImage(gpu->device, image, NULL);
+  vk->FreeMemory(gpu->device, memory, NULL);
   return (ek_gpu_texture_h){0};
 }
 
@@ -2003,6 +2066,7 @@ bool ek_gpu_texture_write(ek_gpu_t *gpu, ek_gpu_texture_h texture, u32 x, u32 y,
 
 bool ek_gpu_texture_write_pro(ek_gpu_t *gpu, ek_gpu_texture_h texture, u32 level, u32 x, u32 y, u32 width, u32 height,
                               const void *texels) {
+  const ek_vk_device_fns_t *vk = &gpu->vk;
   EK_ASSERT(ek_pool_alive(&gpu->texture_pool, texture.v));
   ek_vk_texture_t *tex = ek_vk_texture(gpu, texture);
   if (level >= EK_MAX(tex->mips, 1u)) return false;
@@ -2017,28 +2081,29 @@ bool ek_gpu_texture_write_pro(ek_gpu_t *gpu, ek_gpu_texture_h texture, u32 level
     return false;
   }
   // Frames in flight may sample it: let them finish first.
-  EK_VK_CHECK(vkQueueWaitIdle(gpu->queue));
+  EK_VK_CHECK(vk->QueueWaitIdle(gpu->queue));
   EK_MEM_COPY(gpu->staging_data, texels, size);
   VkCommandBuffer cb = ek_vk_upload_begin(gpu);
-  ek_vk_transition(cb, tex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+  ek_vk_transition(&gpu->vk, cb, tex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
   VkBufferImageCopy region = {
     .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, level, 0, 1 },
     .imageOffset = { (s32)x, (s32)y, 0 },
     .imageExtent = { width, height, 1 },
   };
-  vkCmdCopyBufferToImage(cb, gpu->staging, tex->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-  ek_vk_transition(cb, tex, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+  vk->CmdCopyBufferToImage(cb, gpu->staging, tex->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+  ek_vk_transition(&gpu->vk, cb, tex, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
   ek_vk_upload_end(gpu);
   return true;
 }
 
 void ek_gpu_texture_destroy(ek_gpu_t *gpu, ek_gpu_texture_h texture) {
+  const ek_vk_device_fns_t *vk = &gpu->vk;
   if (!texture.v) return;
   EK_ASSERT(ek_pool_alive(&gpu->texture_pool, texture.v));
   ek_vk_texture_t *tex = ek_vk_texture(gpu, texture);
   EK_ASSERT(!tex->swapchain);
   if (gpu->deferred_count == EK_VK_DEFERRED) { // a burst of destroys: wait them all out
-    EK_VK_CHECK(vkDeviceWaitIdle(gpu->device));
+    EK_VK_CHECK(vk->DeviceWaitIdle(gpu->device));
     ek_vk_free_deferred(gpu, true);
   }
   gpu->deferred[gpu->deferred_count++] = (ek_vk_deferred_t){
@@ -2049,10 +2114,11 @@ void ek_gpu_texture_destroy(ek_gpu_t *gpu, ek_gpu_texture_h texture) {
 }
 
 bool ek_gpu_texture_replace(ek_gpu_t *gpu, ek_gpu_texture_h dst, ek_gpu_texture_h src) {
+  const ek_vk_device_fns_t *vk = &gpu->vk;
   if (!dst.v || !src.v || !ek_pool_alive(&gpu->texture_pool, dst.v) || !ek_pool_alive(&gpu->texture_pool, src.v)) return false;
   ek_vk_texture_t *a = ek_vk_texture(gpu, dst), *b = ek_vk_texture(gpu, src);
   if (a->swapchain || b->swapchain) return false;
-  EK_VK_CHECK(vkDeviceWaitIdle(gpu->device));
+  EK_VK_CHECK(vk->DeviceWaitIdle(gpu->device));
   ek_vk_texture_t tmp = *a;
   *a = *b;
   *b = tmp;
@@ -2067,6 +2133,7 @@ void ek_gpu_texture_size(ek_gpu_t *gpu, ek_gpu_texture_h texture, u32 *width, u3
 }
 
 ek_gpu_sampler_h ek_gpu_sampler_create(ek_gpu_t *gpu, const ek_gpu_sampler_desc_t *desc) {
+  const ek_vk_device_fns_t *vk = &gpu->vk;
   VkFilter filter = desc->filter == EK_GPU_FILTER_NEAREST ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
   VkSamplerAddressMode mode = desc->wrap == EK_GPU_WRAP_REPEAT   ? VK_SAMPLER_ADDRESS_MODE_REPEAT
                               : desc->wrap == EK_GPU_WRAP_MIRROR ? VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT
@@ -2093,7 +2160,7 @@ ek_gpu_sampler_h ek_gpu_sampler_create(ek_gpu_t *gpu, const ek_gpu_sampler_desc_
     EK_LOG(EK_LOG_ERROR, "gpu", "sampler pool full ({} samplers)", sp_fmt_uint(EK_VK_MAX_SAMPLERS));
     return (ek_gpu_sampler_h){0};
   }
-  if (vkCreateSampler(gpu->device, &info, NULL, &gpu->samplers[ek_handle_index(handle)].sampler) != VK_SUCCESS) {
+  if (vk->CreateSampler(gpu->device, &info, NULL, &gpu->samplers[ek_handle_index(handle)].sampler) != VK_SUCCESS) {
     ek_pool_free(&gpu->sampler_pool, handle);
     EK_LOG(EK_LOG_ERROR, "gpu", "could not create a sampler");
     return (ek_gpu_sampler_h){0};
@@ -2106,17 +2173,18 @@ ek_gpu_sampler_h ek_gpu_sampler_create(ek_gpu_t *gpu, const ek_gpu_sampler_desc_
       .dstArrayElement = ek_handle_index(handle), .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER,
       .pImageInfo = &image,
     };
-    vkUpdateDescriptorSets(gpu->device, 1, &write, 0, NULL);
+    vk->UpdateDescriptorSets(gpu->device, 1, &write, 0, NULL);
   }
   return (ek_gpu_sampler_h){ handle };
 }
 
 void ek_gpu_sampler_destroy(ek_gpu_t *gpu, ek_gpu_sampler_h sampler) {
+  const ek_vk_device_fns_t *vk = &gpu->vk;
   if (!sampler.v) return;
   EK_ASSERT(ek_pool_alive(&gpu->sampler_pool, sampler.v));
-  EK_VK_CHECK(vkDeviceWaitIdle(gpu->device)); // shortcut: samplers are made once and kept
+  EK_VK_CHECK(vk->DeviceWaitIdle(gpu->device)); // shortcut: samplers are made once and kept
   ek_vk_sampler_t *s = &gpu->samplers[ek_handle_index(sampler.v)];
-  vkDestroySampler(gpu->device, s->sampler, NULL);
+  vk->DestroySampler(gpu->device, s->sampler, NULL);
   s->sampler = VK_NULL_HANDLE;
   ek_pool_free(&gpu->sampler_pool, sampler.v);
 }
@@ -2143,6 +2211,7 @@ ek_gpu_buffer_h ek_gpu_buffer_create(ek_gpu_t *gpu, u64 size) {
 }
 
 bool ek_gpu_buffer_write(ek_gpu_t *gpu, ek_gpu_buffer_h buffer, u64 offset, const void *data, u64 size) {
+  const ek_vk_device_fns_t *vk = &gpu->vk;
   EK_ASSERT(ek_pool_alive(&gpu->buffer_pool, buffer.v));
   ek_vk_buffer_t *b = &gpu->buffers[ek_handle_index(buffer.v)];
   if (!size || size % 4u || offset % 4u || offset > b->size || size > b->size - offset) return false;
@@ -2151,16 +2220,17 @@ bool ek_gpu_buffer_write(ek_gpu_t *gpu, ek_gpu_buffer_h buffer, u64 offset, cons
     return false;
   }
   // Frames in flight may read it: let them finish first.
-  EK_VK_CHECK(vkQueueWaitIdle(gpu->queue));
+  EK_VK_CHECK(vk->QueueWaitIdle(gpu->queue));
   EK_MEM_COPY(gpu->staging_data, data, size);
   VkCommandBuffer cb = ek_vk_upload_begin(gpu);
   VkBufferCopy region = { .srcOffset = 0, .dstOffset = offset, .size = size };
-  vkCmdCopyBuffer(cb, gpu->staging, b->buffer, 1, &region);
+  vk->CmdCopyBuffer(cb, gpu->staging, b->buffer, 1, &region);
   ek_vk_upload_end(gpu); // waited on: later submits see it
   return true;
 }
 
 void ek_gpu_buffer_destroy(ek_gpu_t *gpu, ek_gpu_buffer_h buffer) {
+  const ek_vk_device_fns_t *vk = &gpu->vk;
   if (!buffer.v) return;
   EK_ASSERT(ek_pool_alive(&gpu->buffer_pool, buffer.v));
   for (u32 g = 0; g < EK_GPU_GLOBAL_BUFFERS; g++) {
@@ -2168,7 +2238,7 @@ void ek_gpu_buffer_destroy(ek_gpu_t *gpu, ek_gpu_buffer_h buffer) {
   }
   ek_vk_buffer_t *b = &gpu->buffers[ek_handle_index(buffer.v)];
   if (gpu->deferred_count == EK_VK_DEFERRED) {
-    EK_VK_CHECK(vkDeviceWaitIdle(gpu->device));
+    EK_VK_CHECK(vk->DeviceWaitIdle(gpu->device));
     ek_vk_free_deferred(gpu, true);
   }
   // Slots whose set still points at it get the empty buffer at their next start.
@@ -2190,14 +2260,15 @@ static ek_gpu_cmd_t *ek_vk_frame_start(ek_gpu_t *gpu, ek_vk_frame_t *f);
 // Frees destroyed textures no frame in flight can still read: the slot's
 // fence just waited on covers every frame up to frames_submitted - 2.
 static void ek_vk_free_deferred(ek_gpu_t *gpu, bool all) {
+  const ek_vk_device_fns_t *vk = &gpu->vk;
   u32 kept = 0;
   for (u32 i = 0; i < gpu->deferred_count; i++) {
     ek_vk_deferred_t *d = &gpu->deferred[i];
     if (all || gpu->frames_submitted >= d->safe + EK_VK_FRAMES_IN_FLIGHT) {
-      vkDestroyImageView(gpu->device, d->view, NULL);
-      vkDestroyImage(gpu->device, d->image, NULL);
-      vkDestroyBuffer(gpu->device, d->buffer, NULL);
-      vkFreeMemory(gpu->device, d->memory, NULL);
+      vk->DestroyImageView(gpu->device, d->view, NULL);
+      vk->DestroyImage(gpu->device, d->image, NULL);
+      vk->DestroyBuffer(gpu->device, d->buffer, NULL);
+      vk->FreeMemory(gpu->device, d->memory, NULL);
       if (d->bindless) gpu->bindless_free[gpu->bindless_free_count++] = (u16)(d->bindless - 1u); // no frame reads it now
     } else {
       gpu->deferred[kept++] = *d;
@@ -2207,10 +2278,11 @@ static void ek_vk_free_deferred(ek_gpu_t *gpu, bool all) {
 }
 
 ek_gpu_cmd_t *ek_gpu_frame_begin(ek_gpu_t *gpu) {
+  const ek_vk_device_fns_t *vk = &gpu->vk;
   ek_vk_frame_t *f = &gpu->frames[gpu->frame];
   EK_ASSERT(!f->cmd.in_pass && !gpu->in_frame);
   gpu->shot_again = false;
-  VkResult wait = vkWaitForFences(gpu->device, 1, &f->done, VK_TRUE, EK_VK_FRAME_WAIT_NS);
+  VkResult wait = vk->WaitForFences(gpu->device, 1, &f->done, VK_TRUE, EK_VK_FRAME_WAIT_NS);
   if (wait == VK_TIMEOUT) return NULL; // the previous use of this slot still waits on its image
   EK_VK_CHECK(wait);
   gpu->in_frame = true;
@@ -2219,6 +2291,7 @@ ek_gpu_cmd_t *ek_gpu_frame_begin(ek_gpu_t *gpu) {
 }
 
 bool ek_gpu_frame_acquire(ek_gpu_t *gpu, ek_gpu_cmd_t *cmd, u32 width, u32 height) {
+  const ek_vk_device_fns_t *vk = &gpu->vk;
   ek_vk_frame_t *f = &gpu->frames[gpu->frame];
   EK_ASSERT(cmd == &f->cmd && gpu->in_frame && !gpu->acquired);
   (void)cmd;
@@ -2237,7 +2310,7 @@ bool ek_gpu_frame_acquire(ek_gpu_t *gpu, ek_gpu_cmd_t *cmd, u32 width, u32 heigh
   }
 
   u32 index = 0;
-  VkResult r = vkAcquireNextImageKHR(gpu->device, gpu->swapchain, EK_VK_FRAME_WAIT_NS, f->image_acquired,
+  VkResult r = vk->AcquireNextImageKHR(gpu->device, gpu->swapchain, EK_VK_FRAME_WAIT_NS, f->image_acquired,
                                      VK_NULL_HANDLE, &index);
   if (r == VK_TIMEOUT || r == VK_NOT_READY) return false; // no image came back in time: skip this frame
   if (r == VK_ERROR_OUT_OF_DATE_KHR) {
@@ -2259,12 +2332,13 @@ bool ek_gpu_frame_acquire(ek_gpu_t *gpu, ek_gpu_cmd_t *cmd, u32 width, u32 heigh
 // Resets the slot and begins its command buffer. The frame always submits
 // (with or without an image): the fence must get signalled again.
 static ek_gpu_cmd_t *ek_vk_frame_start(ek_gpu_t *gpu, ek_vk_frame_t *f) {
+  const ek_vk_device_fns_t *vk = &gpu->vk;
   // This slot's fence was waited on: a copy it made has landed. From here its
   // fence is reset until this frame submits, so waiting on it would never end
   // (a capture that stopped leaves its last copy unread, then a screenshot).
   if (gpu->shot_in_flight && &gpu->frames[gpu->shot_slot] == f) gpu->shot_in_flight = false;
-  EK_VK_CHECK(vkResetFences(gpu->device, 1, &f->done));
-  EK_VK_CHECK(vkResetDescriptorPool(gpu->device, f->cmd.texture_sets, 0));
+  EK_VK_CHECK(vk->ResetFences(gpu->device, 1, &f->done));
+  EK_VK_CHECK(vk->ResetDescriptorPool(gpu->device, f->cmd.texture_sets, 0));
   EK_MEM_ZERO(f->cmd.set_cache, sizeof(f->cmd.set_cache));
   f->cmd.bound_set = VK_NULL_HANDLE;
   ek_vk_free_deferred(gpu, false);
@@ -2277,26 +2351,27 @@ static ek_gpu_cmd_t *ek_vk_frame_start(ek_gpu_t *gpu, ek_vk_frame_t *f) {
     VkWriteDescriptorSet write = { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = f->cmd.set,
                                    .dstBinding = 3u + g, .descriptorCount = 1,
                                    .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &info };
-    vkUpdateDescriptorSets(gpu->device, 1, &write, 0, NULL);
+    vk->UpdateDescriptorSets(gpu->device, 1, &write, 0, NULL);
     f->global[g] = global;
   }
   sp_atomic_u64_store(&f->cmd.transient_used, 0, SP_ATOMIC_RELAXED); // the GPU is done with this slot
-  EK_VK_CHECK(vkResetCommandPool(gpu->device, f->pool, 0));
+  EK_VK_CHECK(vk->ResetCommandPool(gpu->device, f->pool, 0));
   VkCommandBufferBeginInfo begin = {
     .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
     .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
   };
-  EK_VK_CHECK(vkBeginCommandBuffer(f->cmd.cb, &begin));
+  EK_VK_CHECK(vk->BeginCommandBuffer(f->cmd.cb, &begin));
   return &f->cmd;
 }
 
 // The readback buffer, at least size bytes. Not in use: the last screenshot
 // was read (its fence waited on) or is dropped here after a wait.
 static bool ek_vk_readback_reserve(ek_gpu_t *gpu, u64 size) {
+  const ek_vk_device_fns_t *vk = &gpu->vk;
   if (gpu->readback && gpu->readback_size >= size) return true;
-  EK_VK_CHECK(vkDeviceWaitIdle(gpu->device));
-  vkDestroyBuffer(gpu->device, gpu->readback, NULL);
-  vkFreeMemory(gpu->device, gpu->readback_memory, NULL);
+  EK_VK_CHECK(vk->DeviceWaitIdle(gpu->device));
+  vk->DestroyBuffer(gpu->device, gpu->readback, NULL);
+  vk->FreeMemory(gpu->device, gpu->readback_memory, NULL);
   gpu->readback = VK_NULL_HANDLE;
   gpu->readback_memory = VK_NULL_HANDLE;
   gpu->readback_data = NULL;
@@ -2307,9 +2382,9 @@ static bool ek_vk_readback_reserve(ek_gpu_t *gpu, u64 size) {
     .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
     .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
   };
-  if (vkCreateBuffer(gpu->device, &info, NULL, &gpu->readback) != VK_SUCCESS) return false;
+  if (vk->CreateBuffer(gpu->device, &info, NULL, &gpu->readback) != VK_SUCCESS) return false;
   VkMemoryRequirements req;
-  vkGetBufferMemoryRequirements(gpu->device, gpu->readback, &req);
+  vk->GetBufferMemoryRequirements(gpu->device, gpu->readback, &req);
   u32 type = 0;
   if (!ek_vk_pick_host_memory(gpu, req.memoryTypeBits, &type)) return false;
   VkMemoryAllocateInfo alloc = {
@@ -2318,9 +2393,9 @@ static bool ek_vk_readback_reserve(ek_gpu_t *gpu, u64 size) {
     .memoryTypeIndex = type,
   };
   void *mapped = NULL;
-  if (vkAllocateMemory(gpu->device, &alloc, NULL, &gpu->readback_memory) != VK_SUCCESS ||
-      vkBindBufferMemory(gpu->device, gpu->readback, gpu->readback_memory, 0) != VK_SUCCESS ||
-      vkMapMemory(gpu->device, gpu->readback_memory, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS) {
+  if (vk->AllocateMemory(gpu->device, &alloc, NULL, &gpu->readback_memory) != VK_SUCCESS ||
+      vk->BindBufferMemory(gpu->device, gpu->readback, gpu->readback_memory, 0) != VK_SUCCESS ||
+      vk->MapMemory(gpu->device, gpu->readback_memory, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS) {
     return false;
   }
   gpu->readback_data = mapped;
@@ -2330,6 +2405,7 @@ static bool ek_vk_readback_reserve(ek_gpu_t *gpu, u64 size) {
 
 // Copies the frame's image into the readback buffer after everything drawn.
 static void ek_vk_record_screenshot(ek_gpu_t *gpu, ek_gpu_cmd_t *cmd, u32 index) {
+  const ek_vk_device_fns_t *vk = &gpu->vk;
   gpu->shot_requested = false;
   if (!gpu->can_read_back) {
     if (!gpu->warned_read_back) {
@@ -2339,7 +2415,7 @@ static void ek_vk_record_screenshot(ek_gpu_t *gpu, ek_gpu_cmd_t *cmd, u32 index)
     return;
   }
   if (gpu->shot_pending && gpu->shot_in_flight) { // wait for an unread prior copy before overwriting the shared readback buffer
-    EK_VK_CHECK(vkWaitForFences(gpu->device, 1, &gpu->frames[gpu->shot_slot].done, VK_TRUE, UINT64_MAX));
+    EK_VK_CHECK(vk->WaitForFences(gpu->device, 1, &gpu->frames[gpu->shot_slot].done, VK_TRUE, UINT64_MAX));
   }
   gpu->shot_pending = gpu->shot_in_flight = false;
   ek_vk_texture_t *tex = ek_vk_texture(gpu, gpu->images[index]);
@@ -2348,12 +2424,12 @@ static void ek_vk_record_screenshot(ek_gpu_t *gpu, ek_gpu_cmd_t *cmd, u32 index)
     EK_LOG(EK_LOG_ERROR, "gpu", "screenshot: no memory for a {}-byte readback buffer", sp_fmt_uint(size));
     return;
   }
-  ek_vk_transition(cmd->cb, tex, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+  ek_vk_transition(&cmd->gpu->vk, cmd->cb, tex, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
   VkBufferImageCopy region = {
     .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
     .imageExtent = { tex->extent.width, tex->extent.height, 1 },
   };
-  vkCmdCopyImageToBuffer(cmd->cb, tex->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, gpu->readback, 1, &region);
+  vk->CmdCopyImageToBuffer(cmd->cb, tex->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, gpu->readback, 1, &region);
   VkBufferMemoryBarrier2 to_host = {
     .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
     .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
@@ -2366,7 +2442,7 @@ static void ek_vk_record_screenshot(ek_gpu_t *gpu, ek_gpu_cmd_t *cmd, u32 index)
     .size = VK_WHOLE_SIZE,
   };
   VkDependencyInfo dep = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .bufferMemoryBarrierCount = 1, .pBufferMemoryBarriers = &to_host };
-  vkCmdPipelineBarrier2(cmd->cb, &dep);
+  vk->CmdPipelineBarrier2(cmd->cb, &dep);
   gpu->shot_pending = gpu->shot_in_flight = true;
   gpu->shot_slot = gpu->frame;
   gpu->shot_extent = tex->extent;
@@ -2379,16 +2455,17 @@ void ek_gpu_set_present(ek_gpu_t *gpu, ek_gpu_present_t present) {
 }
 
 u64 ek_gpu_frame_pace(ek_gpu_t *gpu) {
+  const ek_vk_device_fns_t *vk = &gpu->vk;
   if (!gpu->present_wait || !gpu->present_last) return 0;
   // One frame may wait to be shown: the one before the last must be on screen.
   if (!gpu->no_pacing && gpu->present_last > gpu->present_shown + 1u) {
-    VkResult r = vkWaitForPresentKHR(gpu->device, gpu->swapchain, gpu->present_last - 1u, EK_VK_FRAME_WAIT_NS);
+    VkResult r = vk->WaitForPresentKHR(gpu->device, gpu->swapchain, gpu->present_last - 1u, EK_VK_FRAME_WAIT_NS);
     if (r == VK_SUCCESS) gpu->present_shown = gpu->present_last - 1u;
     else if (r != VK_TIMEOUT && r != VK_SUBOPTIMAL_KHR) gpu->present_wait = false; // lost or out of date: stop pacing
   }
   // Newer ones already there, without waiting.
   while (gpu->present_wait && gpu->present_shown < gpu->present_last &&
-         vkWaitForPresentKHR(gpu->device, gpu->swapchain, gpu->present_shown + 1u, 0) == VK_SUCCESS) {
+         vk->WaitForPresentKHR(gpu->device, gpu->swapchain, gpu->present_shown + 1u, 0) == VK_SUCCESS) {
     gpu->present_shown++;
   }
   return gpu->present_shown;
@@ -2407,10 +2484,11 @@ void ek_gpu_screenshot_request(ek_gpu_t *gpu) {
 }
 
 bool ek_gpu_screenshot_read(ek_gpu_t *gpu, ek_arena_t *arena, ek_gpu_image_t *out) {
+  const ek_vk_device_fns_t *vk = &gpu->vk;
   *out = (ek_gpu_image_t){0};
   if (!gpu->shot_pending && !gpu->shot_again) return false;
   if (gpu->shot_pending && gpu->shot_in_flight) {
-    EK_VK_CHECK(vkWaitForFences(gpu->device, 1, &gpu->frames[gpu->shot_slot].done, VK_TRUE, UINT64_MAX));
+    EK_VK_CHECK(vk->WaitForFences(gpu->device, 1, &gpu->frames[gpu->shot_slot].done, VK_TRUE, UINT64_MAX));
   }
   gpu->shot_pending = gpu->shot_in_flight = false;
   gpu->shot_again = true;
@@ -2434,10 +2512,11 @@ bool ek_gpu_screenshot_read(ek_gpu_t *gpu, ek_arena_t *arena, ek_gpu_image_t *ou
 
 // A host-visible buffer of at least size bytes in those fields; the GPU is done with the one that is there.
 static bool ek_vk_host_buffer(ek_gpu_t *gpu, VkBuffer *buffer, VkDeviceMemory *memory, u8 **data, u64 *have, u64 size) {
+  const ek_vk_device_fns_t *vk = &gpu->vk;
   if (*buffer && *have >= size) return true;
-  EK_VK_CHECK(vkDeviceWaitIdle(gpu->device));
-  vkDestroyBuffer(gpu->device, *buffer, NULL);
-  vkFreeMemory(gpu->device, *memory, NULL);
+  EK_VK_CHECK(vk->DeviceWaitIdle(gpu->device));
+  vk->DestroyBuffer(gpu->device, *buffer, NULL);
+  vk->FreeMemory(gpu->device, *memory, NULL);
   *buffer = VK_NULL_HANDLE;
   *memory = VK_NULL_HANDLE;
   *data = NULL;
@@ -2448,9 +2527,9 @@ static bool ek_vk_host_buffer(ek_gpu_t *gpu, VkBuffer *buffer, VkDeviceMemory *m
     .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
     .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
   };
-  if (vkCreateBuffer(gpu->device, &info, NULL, buffer) != VK_SUCCESS) return false;
+  if (vk->CreateBuffer(gpu->device, &info, NULL, buffer) != VK_SUCCESS) return false;
   VkMemoryRequirements req;
-  vkGetBufferMemoryRequirements(gpu->device, *buffer, &req);
+  vk->GetBufferMemoryRequirements(gpu->device, *buffer, &req);
   u32 type = 0;
   if (!ek_vk_pick_host_memory(gpu, req.memoryTypeBits, &type)) return false;
   VkMemoryAllocateInfo alloc = {
@@ -2459,9 +2538,9 @@ static bool ek_vk_host_buffer(ek_gpu_t *gpu, VkBuffer *buffer, VkDeviceMemory *m
     .memoryTypeIndex = type,
   };
   void *mapped = NULL;
-  if (vkAllocateMemory(gpu->device, &alloc, NULL, memory) != VK_SUCCESS ||
-      vkBindBufferMemory(gpu->device, *buffer, *memory, 0) != VK_SUCCESS ||
-      vkMapMemory(gpu->device, *memory, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS) {
+  if (vk->AllocateMemory(gpu->device, &alloc, NULL, memory) != VK_SUCCESS ||
+      vk->BindBufferMemory(gpu->device, *buffer, *memory, 0) != VK_SUCCESS ||
+      vk->MapMemory(gpu->device, *memory, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS) {
     return false;
   }
   *data = mapped;
@@ -2471,12 +2550,13 @@ static bool ek_vk_host_buffer(ek_gpu_t *gpu, VkBuffer *buffer, VkDeviceMemory *m
 
 // One copy of an image into a host buffer, visible to the CPU once the frame's fence says so.
 static void ek_vk_copy_out(ek_gpu_cmd_t *cmd, ek_vk_texture_t *tex, VkBuffer buffer) {
-  ek_vk_transition(cmd->cb, tex, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+  const ek_vk_device_fns_t *vk = &cmd->gpu->vk;
+  ek_vk_transition(&cmd->gpu->vk, cmd->cb, tex, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
   VkBufferImageCopy region = {
     .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
     .imageExtent = { tex->extent.width, tex->extent.height, 1 },
   };
-  vkCmdCopyImageToBuffer(cmd->cb, tex->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &region);
+  vk->CmdCopyImageToBuffer(cmd->cb, tex->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &region);
   VkBufferMemoryBarrier2 to_host = {
     .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
     .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
@@ -2489,7 +2569,7 @@ static void ek_vk_copy_out(ek_gpu_cmd_t *cmd, ek_vk_texture_t *tex, VkBuffer buf
     .size = VK_WHOLE_SIZE,
   };
   VkDependencyInfo dep = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .bufferMemoryBarrierCount = 1, .pBufferMemoryBarriers = &to_host };
-  vkCmdPipelineBarrier2(cmd->cb, &dep);
+  vk->CmdPipelineBarrier2(cmd->cb, &dep);
 }
 
 // --- texture reads ---
@@ -2501,10 +2581,11 @@ typedef enum { EK_VK_READ_FREE = 0, EK_VK_READ_ASKED, EK_VK_READ_COPYING, EK_VK_
 // submitted after it are not enough: the slot is waited on at the next begin, and reading before then raced the GPU
 // (the top rows of a window capture came back black on a busy machine).
 static bool ek_vk_read_done(ek_gpu_t *gpu, u32 i) {
+  const ek_vk_device_fns_t *vk = &gpu->vk;
   if (gpu->frames_submitted > gpu->reads[i].submit_id + EK_VK_FRAMES_IN_FLIGHT) return true;
   if (gpu->in_frame && gpu->frame == gpu->reads[i].frame_slot) return true; // its fence was waited on
   if (gpu->frames_submitted <= gpu->reads[i].submit_id) return false;       // not submitted yet
-  return vkGetFenceStatus(gpu->device, gpu->frames[gpu->reads[i].frame_slot].done) == VK_SUCCESS;
+  return vk->GetFenceStatus(gpu->device, gpu->frames[gpu->reads[i].frame_slot].done) == VK_SUCCESS;
 }
 
 static void ek_vk_record_reads(ek_gpu_t *gpu, ek_gpu_cmd_t *cmd) {
@@ -2524,7 +2605,7 @@ static void ek_vk_record_reads(ek_gpu_t *gpu, ek_gpu_cmd_t *cmd) {
       continue;
     }
     ek_vk_copy_out(cmd, tex, gpu->reads[i].buffer);
-    if (!window) ek_vk_transition(cmd->cb, tex, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    if (!window) ek_vk_transition(&cmd->gpu->vk, cmd->cb, tex, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     VkFormat format = gpu->surface_format.format;
     gpu->reads[i].extent = tex->extent;
     gpu->reads[i].bgra = window && (format == VK_FORMAT_B8G8R8A8_SRGB || format == VK_FORMAT_B8G8R8A8_UNORM);
@@ -2614,6 +2695,7 @@ bool ek_gpu_readback_request(ek_gpu_t *gpu, u64 tag) {
 }
 
 bool ek_gpu_readback_acquire(ek_gpu_t *gpu, ek_gpu_readback_t *out, bool wait) {
+  const ek_vk_device_fns_t *vk = &gpu->vk;
   *out = (ek_gpu_readback_t){0};
   if (!gpu->rb_count) return false;
   u32 slot = gpu->rb_head;
@@ -2622,8 +2704,8 @@ bool ek_gpu_readback_acquire(ek_gpu_t *gpu, ek_gpu_readback_t *out, bool wait) {
   if (!done) {
     VkFence fence = gpu->frames[gpu->rb[slot].frame_slot].done;
     if (wait) {
-      EK_VK_CHECK(vkWaitForFences(gpu->device, 1, &fence, VK_TRUE, UINT64_MAX));
-    } else if (vkGetFenceStatus(gpu->device, fence) != VK_SUCCESS) {
+      EK_VK_CHECK(vk->WaitForFences(gpu->device, 1, &fence, VK_TRUE, UINT64_MAX));
+    } else if (vk->GetFenceStatus(gpu->device, fence) != VK_SUCCESS) {
       return false;
     }
   }
@@ -2650,6 +2732,7 @@ void ek_gpu_readback_discard(ek_gpu_t *gpu) {
 }
 
 void ek_gpu_frame_end(ek_gpu_t *gpu, ek_gpu_cmd_t *cmd) {
+  const ek_vk_device_fns_t *vk = &gpu->vk;
   ek_vk_frame_t *f = &gpu->frames[gpu->frame];
   EK_ASSERT(cmd == &f->cmd);
   EK_ASSERT(!cmd->in_pass);
@@ -2660,16 +2743,16 @@ void ek_gpu_frame_end(ek_gpu_t *gpu, ek_gpu_cmd_t *cmd) {
   if (gpu->acquired && gpu->rb_requested) ek_vk_record_readback(gpu, cmd, index);
   ek_vk_record_reads(gpu, cmd);
   if (gpu->headless || !gpu->acquired) {
-    EK_VK_CHECK(vkEndCommandBuffer(cmd->cb));
+    EK_VK_CHECK(vk->EndCommandBuffer(cmd->cb));
     VkCommandBufferSubmitInfo only = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cmd->cb };
     VkSubmitInfo2 submit = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .commandBufferInfoCount = 1, .pCommandBufferInfos = &only };
-    EK_VK_CHECK(vkQueueSubmit2(gpu->queue, 1, &submit, f->done));
+    EK_VK_CHECK(vk->QueueSubmit2(gpu->queue, 1, &submit, f->done));
     gpu->frame = (gpu->frame + 1) % EK_VK_FRAMES_IN_FLIGHT;
     gpu->frames_submitted++;
     return;
   }
-  ek_vk_transition(cmd->cb, ek_vk_texture(gpu, gpu->images[index]), VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
-  EK_VK_CHECK(vkEndCommandBuffer(cmd->cb));
+  ek_vk_transition(&cmd->gpu->vk, cmd->cb, ek_vk_texture(gpu, gpu->images[index]), VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+  EK_VK_CHECK(vk->EndCommandBuffer(cmd->cb));
 
   VkSemaphoreSubmitInfo wait = {
     .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
@@ -2694,7 +2777,7 @@ void ek_gpu_frame_end(ek_gpu_t *gpu, ek_gpu_cmd_t *cmd) {
     .signalSemaphoreInfoCount = 1,
     .pSignalSemaphoreInfos = &signal,
   };
-  EK_VK_CHECK(vkQueueSubmit2(gpu->queue, 1, &submit, f->done));
+  EK_VK_CHECK(vk->QueueSubmit2(gpu->queue, 1, &submit, f->done));
 
   u64 id = ++gpu->present_next;
   VkPresentIdKHR present_id = { .sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR, .swapchainCount = 1, .pPresentIds = &id };
@@ -2707,7 +2790,7 @@ void ek_gpu_frame_end(ek_gpu_t *gpu, ek_gpu_cmd_t *cmd) {
     .pSwapchains = &gpu->swapchain,
     .pImageIndices = &index,
   };
-  VkResult r = vkQueuePresentKHR(gpu->queue, &present);
+  VkResult r = vk->QueuePresentKHR(gpu->queue, &present);
   if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) gpu->present_last = id;
   if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) {
     gpu->swapchain_dirty = true;
@@ -2748,16 +2831,17 @@ ek_gpu_transient_t ek_gpu_transient_alloc(ek_gpu_cmd_t *cmd, u64 size) {
 }
 
 void ek_gpu_bind(ek_gpu_cmd_t *cmd, ek_gpu_transient_t uniform, ek_gpu_transient_t storage) {
+  const ek_vk_device_fns_t *vk = &cmd->gpu->vk;
   EK_ASSERT(uniform.size <= EK_GPU_UNIFORM_RANGE && storage.size <= EK_GPU_STORAGE_RANGE);
   u32 offsets[2] = { (u32)uniform.offset, (u32)storage.offset };
-  vkCmdBindDescriptorSets(cmd->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, cmd->gpu->pipeline_layout, 0, 1, &cmd->set, 2,
+  vk->CmdBindDescriptorSets(cmd->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, cmd->gpu->pipeline_layout, 0, 1, &cmd->set, 2,
                           offsets);
 }
 
 // Earlier frames' shader reads (and earlier uploads) finish before the copy;
 // the copy finishes before later shader reads. One memory barrier each way:
 // queue order makes the first one cover frames already submitted.
-static void ek_vk_upload_barrier(VkCommandBuffer cb, bool before) {
+static void ek_vk_upload_barrier(const ek_vk_device_fns_t *vk, VkCommandBuffer cb, bool before) {
   // Buffers are read by shaders and as indices.
   VkPipelineStageFlags2 readers = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
                                   VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT;
@@ -2770,11 +2854,12 @@ static void ek_vk_upload_barrier(VkCommandBuffer cb, bool before) {
                             : VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_INDEX_READ_BIT,
   };
   VkDependencyInfo dep = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &barrier };
-  vkCmdPipelineBarrier2(cb, &dep);
+  vk->CmdPipelineBarrier2(cb, &dep);
 }
 
 bool ek_gpu_texture_upload(ek_gpu_cmd_t *cmd, ek_gpu_texture_h texture, u32 x, u32 y, u32 width, u32 height,
                            ek_gpu_transient_t src) {
+  const ek_vk_device_fns_t *vk = &cmd->gpu->vk;
   ek_gpu_t *gpu = cmd->gpu;
   EK_ASSERT(!cmd->in_pass && gpu->in_frame);
   EK_ASSERT(ek_pool_alive(&gpu->texture_pool, texture.v));
@@ -2786,7 +2871,7 @@ bool ek_gpu_texture_upload(ek_gpu_cmd_t *cmd, ek_gpu_texture_h texture, u32 x, u
     return false;
   }
   // The layout transition's barrier waits for earlier frames' sampling.
-  ek_vk_transition(cmd->cb, tex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+  ek_vk_transition(&cmd->gpu->vk, cmd->cb, tex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
   VkBufferImageCopy region = {
     .bufferOffset = src.offset,
     .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
@@ -2794,12 +2879,13 @@ bool ek_gpu_texture_upload(ek_gpu_cmd_t *cmd, ek_gpu_texture_h texture, u32 x, u
     .imageExtent = { width, height, 1 },
   };
   ek_vk_frame_t *f = &gpu->frames[gpu->frame];
-  vkCmdCopyBufferToImage(cmd->cb, f->transient, tex->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-  ek_vk_transition(cmd->cb, tex, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+  vk->CmdCopyBufferToImage(cmd->cb, f->transient, tex->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+  ek_vk_transition(&cmd->gpu->vk, cmd->cb, tex, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
   return true;
 }
 
 bool ek_gpu_buffer_upload(ek_gpu_cmd_t *cmd, ek_gpu_buffer_h buffer, u64 offset, ek_gpu_transient_t src) {
+  const ek_vk_device_fns_t *vk = &cmd->gpu->vk;
   ek_gpu_t *gpu = cmd->gpu;
   EK_ASSERT(!cmd->in_pass && gpu->in_frame);
   EK_ASSERT(ek_pool_alive(&gpu->buffer_pool, buffer.v));
@@ -2808,14 +2894,15 @@ bool ek_gpu_buffer_upload(ek_gpu_cmd_t *cmd, ek_gpu_buffer_h buffer, u64 offset,
     return false;
   }
   ek_vk_frame_t *f = &gpu->frames[gpu->frame];
-  ek_vk_upload_barrier(cmd->cb, true);
+  ek_vk_upload_barrier(&cmd->gpu->vk, cmd->cb, true);
   VkBufferCopy region = { .srcOffset = src.offset, .dstOffset = offset, .size = src.size };
-  vkCmdCopyBuffer(cmd->cb, f->transient, b->buffer, 1, &region);
-  ek_vk_upload_barrier(cmd->cb, false);
+  vk->CmdCopyBuffer(cmd->cb, f->transient, b->buffer, 1, &region);
+  ek_vk_upload_barrier(&cmd->gpu->vk, cmd->cb, false);
   return true;
 }
 
 void ek_gpu_pass_begin(ek_gpu_cmd_t *cmd, const ek_gpu_pass_desc_t *desc) {
+  const ek_vk_device_fns_t *vk = &cmd->gpu->vk;
   EK_ASSERT(!cmd->in_pass);
   EK_ASSERT(desc->color_count <= EK_GPU_MAX_COLOR_TARGETS && (desc->color_count > 0 || desc->depth.texture.v));
 
@@ -2837,7 +2924,7 @@ void ek_gpu_pass_begin(ek_gpu_cmd_t *cmd, const ek_gpu_pass_desc_t *desc) {
     const ek_gpu_color_target_t *target = &desc->colors[i];
     ek_vk_texture_t *tex = ek_vk_texture(gpu, target->texture);
     EK_ASSERT(!tex->depth);
-    ek_vk_transition(cmd->cb, tex, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    ek_vk_transition(&cmd->gpu->vk, cmd->cb, tex, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     colors[i] = (VkRenderingAttachmentInfo){
       .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
       .imageView = tex->view,
@@ -2850,7 +2937,7 @@ void ek_gpu_pass_begin(ek_gpu_cmd_t *cmd, const ek_gpu_pass_desc_t *desc) {
       ek_vk_texture_t *res = ek_vk_texture(gpu, target->resolve);
       EK_ASSERT(tex->samples > 1 && res->samples <= 1 && !res->depth);
       EK_ASSERT(res->extent.width == tex->extent.width && res->extent.height == tex->extent.height);
-      ek_vk_transition(cmd->cb, res, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+      ek_vk_transition(&cmd->gpu->vk, cmd->cb, res, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
       colors[i].resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
       colors[i].resolveImageView = res->view;
       colors[i].resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -2864,7 +2951,7 @@ void ek_gpu_pass_begin(ek_gpu_cmd_t *cmd, const ek_gpu_pass_desc_t *desc) {
   if (desc->depth.texture.v) {
     ek_vk_texture_t *tex = ek_vk_texture(gpu, desc->depth.texture);
     EK_ASSERT(tex->depth);
-    ek_vk_transition(cmd->cb, tex, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL);
+    ek_vk_transition(&cmd->gpu->vk, cmd->cb, tex, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL);
     depth.imageView = tex->view;
     depth.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
     depth.loadOp = load_ops[desc->depth.load];
@@ -2885,7 +2972,7 @@ void ek_gpu_pass_begin(ek_gpu_cmd_t *cmd, const ek_gpu_pass_desc_t *desc) {
     .pColorAttachments = colors,
     .pDepthAttachment = desc->depth.texture.v ? &depth : NULL,
   };
-  vkCmdBeginRendering(cmd->cb, &info);
+  vk->CmdBeginRendering(cmd->cb, &info);
 
   // Vulkan's clip space is y-down; a negative-height viewport makes it y-up
   // like D3D, Metal and WebGPU, so shaders are the same on every backend.
@@ -2898,20 +2985,21 @@ void ek_gpu_pass_begin(ek_gpu_cmd_t *cmd, const ek_gpu_pass_desc_t *desc) {
     .maxDepth = 1.0f,
   };
   VkRect2D scissor = { { 0, 0 }, extent };
-  vkCmdSetViewport(cmd->cb, 0, 1, &viewport);
-  vkCmdSetScissor(cmd->cb, 0, 1, &scissor);
+  vk->CmdSetViewport(cmd->cb, 0, 1, &viewport);
+  vk->CmdSetScissor(cmd->cb, 0, 1, &scissor);
   cmd->in_pass = true;
 }
 
 void ek_gpu_pass_end(ek_gpu_cmd_t *cmd) {
+  const ek_vk_device_fns_t *vk = &cmd->gpu->vk;
   EK_ASSERT(cmd->in_pass);
-  vkCmdEndRendering(cmd->cb);
+  vk->CmdEndRendering(cmd->cb);
   cmd->in_pass = false;
   // Texture targets are left ready to sample (ek_gpu.h's promise); swapchain
   // images and multisampled targets stay as they are.
   for (u32 i = 0; i < cmd->target_count; i++) {
     ek_vk_texture_t *tex = ek_vk_texture(cmd->gpu, cmd->targets[i]);
-    if (!tex->swapchain && tex->samples <= 1) ek_vk_transition(cmd->cb, tex, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    if (!tex->swapchain && tex->samples <= 1) ek_vk_transition(&cmd->gpu->vk, cmd->cb, tex, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
   }
   cmd->target_count = 0;
 }
@@ -2925,6 +3013,7 @@ void ek_gpu_bind_textures(ek_gpu_cmd_t *cmd, const ek_gpu_texture_h textures[EK_
 }
 
 void ek_gpu_bind_textures_pro(ek_gpu_cmd_t *cmd, const ek_gpu_texture_bindings_t *bindings) {
+  const ek_vk_device_fns_t *vk = &cmd->gpu->vk;
   EK_ASSERT(cmd->in_pass);
   ek_gpu_t *gpu = cmd->gpu;
   u32 key[EK_VK_TEXTURE_BINDINGS];
@@ -2951,7 +3040,7 @@ void ek_gpu_bind_textures_pro(ek_gpu_cmd_t *cmd, const ek_gpu_texture_bindings_t
       .pSetLayouts = &gpu->texture_layout,
     };
     VkDescriptorSet set = VK_NULL_HANDLE;
-    if (vkAllocateDescriptorSets(gpu->device, &alloc, &set) != VK_SUCCESS) {
+    if (vk->AllocateDescriptorSets(gpu->device, &alloc, &set) != VK_SUCCESS) {
       if (!cmd->warned_sets) {
         cmd->warned_sets = true;
         EK_LOG(EK_LOG_ERROR, "gpu", "more than {} texture sets in a frame; later binds are dropped",
@@ -2979,12 +3068,12 @@ void ek_gpu_bind_textures_pro(ek_gpu_cmd_t *cmd, const ek_gpu_texture_bindings_t
         .pImageInfo = &infos[i],
       };
     }
-    vkUpdateDescriptorSets(gpu->device, EK_VK_TEXTURE_BINDINGS, writes, 0, NULL);
+    vk->UpdateDescriptorSets(gpu->device, EK_VK_TEXTURE_BINDINGS, writes, 0, NULL);
     c->set = set;
     EK_MEM_COPY(c->handles, key, sizeof(key));
   }
   if (c->set == cmd->bound_set) return;
-  vkCmdBindDescriptorSets(cmd->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gpu->pipeline_layout, 1, 1, &c->set, 0, NULL);
+  vk->CmdBindDescriptorSets(cmd->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gpu->pipeline_layout, 1, 1, &c->set, 0, NULL);
   cmd->bound_set = c->set;
 }
 
@@ -3004,43 +3093,49 @@ u32 ek_gpu_sampler_index(ek_gpu_t *gpu, ek_gpu_sampler_h sampler) {
 }
 
 void ek_gpu_bind_bindless(ek_gpu_cmd_t *cmd) {
+  const ek_vk_device_fns_t *vk = &cmd->gpu->vk;
   EK_ASSERT(cmd->in_pass && cmd->gpu->bindless);
   if (cmd->bound_set == cmd->gpu->bindless_set) return;
-  vkCmdBindDescriptorSets(cmd->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, cmd->gpu->bindless_pipeline_layout, 1, 1,
+  vk->CmdBindDescriptorSets(cmd->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, cmd->gpu->bindless_pipeline_layout, 1, 1,
                           &cmd->gpu->bindless_set, 0, NULL);
   cmd->bound_set = cmd->gpu->bindless_set;
 }
 
 void ek_gpu_set_viewport(ek_gpu_cmd_t *cmd, s32 x, s32 y, u32 width, u32 height) {
+  const ek_vk_device_fns_t *vk = &cmd->gpu->vk;
   EK_ASSERT(cmd->in_pass);
   // Flipped like the pass's (y-up clip space): its top edge at y.
   VkViewport v = { .x = (f32)x, .y = (f32)y + (f32)height, .width = (f32)width, .height = -(f32)height,
                    .minDepth = 0.0f, .maxDepth = 1.0f };
-  vkCmdSetViewport(cmd->cb, 0, 1, &v);
+  vk->CmdSetViewport(cmd->cb, 0, 1, &v);
 }
 
 void ek_gpu_set_scissor(ek_gpu_cmd_t *cmd, s32 x, s32 y, u32 width, u32 height) {
+  const ek_vk_device_fns_t *vk = &cmd->gpu->vk;
   EK_ASSERT(cmd->in_pass);
   // Clamped to the pass: Vulkan wants a non-negative offset.
   s64 x0 = EK_MAX((s64)x, 0), y0 = EK_MAX((s64)y, 0);
   s64 x1 = EK_MIN((s64)x + (s64)width, (s64)cmd->extent.width), y1 = EK_MIN((s64)y + (s64)height, (s64)cmd->extent.height);
   VkRect2D r = { { (s32)x0, (s32)y0 }, { (u32)EK_MAX(x1 - x0, 0), (u32)EK_MAX(y1 - y0, 0) } };
-  vkCmdSetScissor(cmd->cb, 0, 1, &r);
+  vk->CmdSetScissor(cmd->cb, 0, 1, &r);
 }
 
 void ek_gpu_set_pipeline(ek_gpu_cmd_t *cmd, ek_gpu_pipeline_h pipeline) {
+  const ek_vk_device_fns_t *vk = &cmd->gpu->vk;
   EK_ASSERT(cmd->in_pass);
   EK_ASSERT(ek_pool_alive(&cmd->gpu->pipeline_pool, pipeline.v));
-  vkCmdBindPipeline(cmd->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, cmd->gpu->pipelines[ek_handle_index(pipeline.v)].pipeline);
+  vk->CmdBindPipeline(cmd->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, cmd->gpu->pipelines[ek_handle_index(pipeline.v)].pipeline);
 }
 
 void ek_gpu_draw(ek_gpu_cmd_t *cmd, u32 vertex_count, u32 instance_count, u32 first_vertex, u32 first_instance) {
+  const ek_vk_device_fns_t *vk = &cmd->gpu->vk;
   EK_ASSERT(cmd->in_pass);
   EK_ASSERT(first_instance == 0);
-  vkCmdDraw(cmd->cb, vertex_count, instance_count, first_vertex, first_instance);
+  vk->CmdDraw(cmd->cb, vertex_count, instance_count, first_vertex, first_instance);
 }
 
 void ek_gpu_set_index_buffer(ek_gpu_cmd_t *cmd, ek_gpu_buffer_h buffer, u64 offset, ek_gpu_index_t type) {
+  const ek_vk_device_fns_t *vk = &cmd->gpu->vk;
   EK_ASSERT(cmd->in_pass && offset % 4u == 0);
   ek_gpu_t *gpu = cmd->gpu;
   VkBuffer b = gpu->frames[gpu->frame].transient;
@@ -3048,13 +3143,14 @@ void ek_gpu_set_index_buffer(ek_gpu_cmd_t *cmd, ek_gpu_buffer_h buffer, u64 offs
     EK_ASSERT(ek_pool_alive(&gpu->buffer_pool, buffer.v));
     b = gpu->buffers[ek_handle_index(buffer.v)].buffer;
   }
-  vkCmdBindIndexBuffer(cmd->cb, b, offset, type == EK_GPU_INDEX_U16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
+  vk->CmdBindIndexBuffer(cmd->cb, b, offset, type == EK_GPU_INDEX_U16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
 }
 
 void ek_gpu_draw_indexed(ek_gpu_cmd_t *cmd, u32 index_count, u32 instance_count, u32 first_index, s32 base_vertex) {
+  const ek_vk_device_fns_t *vk = &cmd->gpu->vk;
   EK_ASSERT(cmd->in_pass);
   EK_ASSERT(base_vertex == 0);
-  vkCmdDrawIndexed(cmd->cb, index_count, instance_count, first_index, base_vertex, 0);
+  vk->CmdDrawIndexed(cmd->cb, index_count, instance_count, first_index, base_vertex, 0);
 }
 
 #if !defined(EK_NO_VIDEO)

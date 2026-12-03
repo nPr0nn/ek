@@ -2998,8 +2998,130 @@ static void test_mixer(u32 *failures, ek_arena_t *arena) {
   CHECK(pushed == EK_MIXER_COMMANDS);
 }
 
+// A test signal for QOA: kind 0 music-like (sines, a chirp, noise), 1 full-scale
+// square waves (clipping, big residuals), 2 full-scale noise, 3 silence.
+static void qoa_signal(u32 kind, u64 n, u32 channels, s16 *out, u64 seed) {
+  ek_rng_t rng = ek_rng_seed(seed, 7);
+  for (u64 i = 0; i < n; i++) {
+    for (u32 c = 0; c < channels; c++) {
+      f32 t = (f32)i / 48000.0f;
+      f32 v = 0.0f;
+      if (kind == 0) {
+        v = 9000.0f * ek_sinf(t * (220.0f + 110.0f * (f32)c) * 6.2831853f) + 6000.0f * ek_sinf(t * t * 2000.0f * 6.2831853f) +
+            1500.0f * (ek_rng_f32(&rng) * 2.0f - 1.0f);
+      } else if (kind == 1) {
+        v = ((i / (37u + c * 11u)) & 1u) ? 32767.0f : -32768.0f;
+      } else if (kind == 2) {
+        v = (f32)ek_rng_range(&rng, -32768, 32767);
+      }
+      out[i * channels + c] = (s16)EK_CLAMP(v, -32768.0f, 32767.0f);
+    }
+  }
+}
+
+static void test_qoa(u32 *failures, ek_arena_t *arena) {
+  ek_temp_t temp = ek_temp_begin(arena);
+  // Every channel count, lengths around slice and frame edges, four kinds of signal.
+  static const u64 lengths[] = { 1, 19, 20, 21, EK_QOA_FRAME - 1, EK_QOA_FRAME, EK_QOA_FRAME + 1, EK_QOA_FRAME * 2 + 777 };
+  u32 crc = 0;
+  for (u32 kind = 0; kind < 4; kind++) {
+    for (u32 ch = 1; ch <= EK_QOA_MAX_CHANNELS; ch++) {
+      for (u32 li = 0; li < EK_ARRAY_COUNT(lengths); li++) {
+        u64 n = lengths[li];
+        ek_temp_t each = ek_temp_begin(arena);
+        s16 *src = ek_arena_push(arena, n * ch * sizeof(s16), 16);
+        qoa_signal(kind, n, ch, src, kind * 100u + ch * 10u + li);
+        sp_mem_slice_t file = ek_qoa_encode(arena, src, n, ch, 48000);
+        CHECK(file.len == EK_QOA_HEADER_SIZE + ((n + EK_QOA_FRAME - 1) / EK_QOA_FRAME) * (8u + 16u * ch) +
+                              ((n + EK_QOA_SLICE_LEN - 1) / EK_QOA_SLICE_LEN) * 8u * ch);
+        crc = ek_crc32(crc, file.data, file.len);
+        ek_qoa_desc_t desc;
+        s16 *dec = NULL;
+        CHECK(ek_qoa_decode(arena, file, &desc, &dec) == EK_OK);
+        CHECK(desc.channels == ch && desc.rate == 48000 && desc.samples == n);
+        if (dec) crc = ek_crc32(crc, dec, n * ch * sizeof(s16));
+        if (kind == 0 && dec) { // lossy, but close: better than 25 dB
+          f64 err = 0, sig = 0;
+          for (u64 i = 0; i < n * ch; i++) {
+            f64 d = (f64)dec[i] - (f64)src[i];
+            err += d * d;
+            sig += (f64)src[i] * (f64)src[i];
+          }
+          CHECK(n < 100 || sig > 300.0 * err);
+        }
+
+        ek_temp_end(each);
+      }
+    }
+  }
+  // The bytes and samples the reference (qoa.h) gave for all of the above, and
+  // ours matched before it was removed (2026-12-02), damaged frames included.
+  CHECK(crc == 3876028940u);
+
+  // Frames one at a time, as a stream (a file header of 0 samples) whose
+  // second half changes channels and rate: frame by frame it decodes, whole it
+  // doesn't (one buffer can't change channels), and as a sound it isn't one.
+  s16 src[EK_QOA_FRAME * 2 * 2];
+  qoa_signal(0, EK_QOA_FRAME * 2, 2, src, 5);
+  u8 *stream = ek_arena_push(arena, 4 * ek_qoa_max_frame_size(2) + 8, 16);
+  ek_qoa_desc_t enc = { .channels = 2, .rate = 44100, .samples = 0 };
+  ek_qoa_encode_start(&enc);
+  u64 p = ek_qoa_encode_header(&enc, stream, 8);
+  p += ek_qoa_encode_frame(&enc, src, EK_QOA_FRAME, stream + p, ek_qoa_max_frame_size(2));
+  p += ek_qoa_encode_frame(&enc, src + EK_QOA_FRAME * 2, 300, stream + p, ek_qoa_max_frame_size(2));
+  ek_audio_info_t info;
+  CHECK(ek_qoa_info((sp_mem_slice_t){ stream, p }, &info) == EK_OK && info.frames == EK_QOA_FRAME + 300 && info.channels == 2);
+  ek_qoa_desc_t desc;
+  s16 *dec = NULL;
+  CHECK(ek_qoa_decode(arena, (sp_mem_slice_t){ stream, p }, &desc, &dec) == EK_OK && desc.samples == EK_QOA_FRAME + 300);
+  u64 two = p;
+  enc.channels = 1, enc.rate = 22050;
+  p += ek_qoa_encode_frame(&enc, src, 100, stream + p, ek_qoa_max_frame_size(1));
+  CHECK(ek_qoa_decode(arena, (sp_mem_slice_t){ stream, p }, &desc, &dec) == EK_ERR_UNSUPPORTED);
+  CHECK(ek_qoa_info((sp_mem_slice_t){ stream, p }, &info) != EK_OK);
+  ek_qoa_desc_t sd = { 0 };
+  CHECK(ek_qoa_decode_header((sp_mem_slice_t){ stream, p }, &sd) == EK_OK && sd.samples == 0);
+  ek_qoa_frame_t f;
+  s16 *out = ek_arena_push(arena, (u64)EK_QOA_FRAME * 2 * sizeof(s16), 16);
+  CHECK(ek_qoa_decode_frame(&sd, (sp_mem_slice_t){ stream + 8, p - 8 }, out, (u64)EK_QOA_FRAME * 2, &f) == EK_OK);
+  CHECK(ek_qoa_decode_frame(&sd, (sp_mem_slice_t){ stream + two, p - two }, out, (u64)EK_QOA_FRAME * 2, &f) == EK_OK);
+  CHECK(f.channels == 1 && f.rate == 22050 && f.samples == 100 && sd.channels == 1 && sd.rate == 22050);
+
+  // Bad input: every error is a value, never a read out of bounds.
+  sp_mem_slice_t file = ek_qoa_encode(arena, src, EK_QOA_FRAME + 300, 2, 44100);
+  CHECK(ek_qoa_decode_header((sp_mem_slice_t){ file.data, 15 }, &desc) == EK_ERR_INVALID_DATA);
+  CHECK(ek_qoa_decode(arena, (sp_mem_slice_t){ file.data, file.len - 1 }, &desc, &dec) == EK_ERR_INVALID_DATA);
+  CHECK(dec && desc.samples == EK_QOA_FRAME); // the frames before the cut
+  CHECK(ek_qoa_decode_frame(&desc, (sp_mem_slice_t){ file.data + 8, file.len - 8 }, out, 100, &f) == EK_ERR_INVALID_ARGUMENT);
+  CHECK(ek_qoa_encode_frame(&enc, src, EK_QOA_FRAME + 1, stream, 1u << 20) == 0);
+  CHECK(ek_qoa_encode_frame(&enc, src, 10, stream, 10) == 0);
+  CHECK(ek_qoa_encode(arena, src, 10, 9, 44100).len == 0 && ek_qoa_encode(arena, src, 10, 2, 0).len == 0);
+  u8 *bad = ek_arena_push(arena, file.len, 16);
+  EK_MEM_COPY(bad, file.data, file.len);
+  bad[8] = 9; // 9 channels: allowed by the format, beyond what we decode
+  CHECK(ek_qoa_decode_header((sp_mem_slice_t){ bad, file.len }, &desc) == EK_ERR_UNSUPPORTED);
+  bad[8] = 2;
+  bad[15] ^= 1; // the frame size
+  CHECK(ek_qoa_read_frame_header((sp_mem_slice_t){ bad + 8, file.len - 8 }, &f) == EK_ERR_INVALID_DATA);
+  bad[15] ^= 1;
+  bad[0] = 'x';
+  CHECK(ek_qoa_decode_header((sp_mem_slice_t){ bad, file.len }, &desc) == EK_ERR_INVALID_DATA);
+  ek_rng_t rng = ek_rng_seed(11, 1);
+  for (u32 round = 0; round < 2000; round++) { // random damage and cuts
+    ek_temp_t each = ek_temp_begin(arena);
+    EK_MEM_COPY(bad, file.data, file.len);
+    for (u32 k = 0; k < 1 + round % 6; k++) bad[ek_rng_below(&rng, (u32)file.len)] = (u8)ek_rng_u32(&rng);
+    u64 len = round % 3 ? file.len : ek_rng_below(&rng, (u32)file.len + 1);
+    ek_qoa_decode(arena, (sp_mem_slice_t){ bad, len }, &desc, &dec);
+    ek_qoa_info((sp_mem_slice_t){ bad, len }, &info);
+    ek_temp_end(each);
+  }
+  ek_temp_end(temp);
+}
+
 static void test_audio(u32 *failures) {
   ek_arena_t *arena = ek_arena_create(EK_MB(64));
+  test_qoa(failures, arena);
   test_audio_codecs(failures, arena);
   test_mp3(failures);
   test_dsp(failures);
@@ -4671,6 +4793,99 @@ static void image_lanes_body(void *ctx) {
   ek_lane_sync();
 }
 
+// QOI test pictures: noise, gradients, flat blocks, small steps, wandering
+// colours, and scattered alpha.
+static void qoi_test_image(ek_rng_t *rng, u32 kind, u32 w, u32 h, u32 ch, u8 *px) {
+  for (u64 i = 0; i < (u64)w * h; i++) {
+    u32 x = (u32)(i % w), y = (u32)(i / w);
+    for (u32 c = 0; c < ch; c++) {
+      s32 v;
+      switch (kind) {
+        case 0: v = (s32)(ek_rng_u32(rng) & 255u); break;
+        case 1: v = (s32)((x * (c + 1u) + y * 3u) & 255u); break;
+        case 2: v = ((x / 7u + y / 5u) & 1u) ? 200 : 30; break;
+        case 3: v = (s32)((x + y + c * 40u + ek_rng_below(rng, 5)) & 255u); break;
+        case 4: v = i && ek_rng_below(rng, 3) ? px[(i - 1u) * ch + c] + ek_rng_range(rng, -40, 40) : (s32)(ek_rng_u32(rng) & 255u); break;
+        default: v = c == 3u ? (ek_rng_below(rng, 8) == 0 ? (s32)(ek_rng_u32(rng) & 255u) : 255) : (s32)((x * 5u + y) & 255u); break;
+      }
+      px[i * ch + c] = (u8)v;
+    }
+  }
+}
+
+static void test_qoi(u32 *failures) {
+  ek_arena_t *arena = ek_arena_create(EK_MB(256));
+  ek_rng_t rng = ek_rng_seed(42, 1);
+  for (u32 i = 0; i < 100000u; i++) { // the one-multiply hash is the formula
+    u32 px = ek_rng_u32(&rng);
+    CHECK(ek_qoi_hash(px) == ((px & 255u) * 3u + (px >> 8 & 255u) * 5u + (px >> 16 & 255u) * 7u + (px >> 24) * 11u) % 64u);
+  }
+  u32 crc = 0;
+  for (u32 kind = 0; kind < 6; kind++) {
+    for (u32 ch = 3; ch <= 4; ch++) {
+      for (u32 s = 0; s < 12; s++) {
+        ek_temp_t t = ek_temp_begin(arena);
+        u32 w = s < 4 ? s + 1u : 1u + ek_rng_below(&rng, 200), h = s < 4 ? 1u : 1u + ek_rng_below(&rng, 200);
+        u8 *px = ek_arena_push(arena, (u64)w * h * ch, 16);
+        qoi_test_image(&rng, kind, w, h, ch, px);
+        ek_qoi_desc_t desc = { w, h, ch, (ek_qoi_colorspace_t)(s & 1u) };
+        sp_mem_slice_t file = ek_qoi_encode(arena, px, &desc);
+        CHECK(file.len > EK_QOI_HEADER_SIZE + EK_QOI_END_SIZE && file.len <= ek_qoi_encode_max_bytes(&desc));
+        crc = ek_crc32(crc, file.data, file.len);
+        ek_qoi_desc_t got;
+        CHECK(ek_qoi_info(file, &got) == EK_OK && got.width == w && got.height == h && got.channels == ch && got.colorspace == desc.colorspace);
+        u8 *back = ek_arena_push(arena, (u64)w * h * 4u, 16);
+        CHECK(ek_qoi_decode(file, 0, back, (u64)w * h * ch, &got) == EK_OK && EK_MEM_EQ(back, px, (u64)w * h * ch));
+        CHECK(ek_qoi_decode(file, 7u - ch, back, (u64)w * h * 4u, &got) == EK_OK); // the other channel count
+        for (u64 i = 0; i < (u64)w * h; i++) {
+          u32 oc = 7u - ch;
+          CHECK(EK_MEM_EQ(back + i * oc, px + i * ch, 3) && (oc == 3u || back[i * oc + 3u] == 255u));
+          if (*failures) break;
+        }
+        ek_temp_end(t);
+      }
+    }
+  }
+  // The bytes the reference encoder (qoi.h) wrote for the same pictures, checked 2026-12-02.
+  CHECK(crc == 1896328986u);
+
+  // Bad input: every error is a value, never a read out of bounds.
+  u8 px[64 * 4];
+  qoi_test_image(&rng, 4, 8, 8, 4, px);
+  ek_qoi_desc_t desc = { 8, 8, 4, EK_QOI_SRGB }, got;
+  sp_mem_slice_t file = ek_qoi_encode(arena, px, &desc);
+  u8 out[64 * 4];
+  CHECK(ek_qoi_decode(file, 4, out, sizeof(out) - 1u, &got) == EK_ERR_INVALID_ARGUMENT);
+  CHECK(ek_qoi_decode(file, 2, out, sizeof(out), &got) == EK_ERR_INVALID_ARGUMENT);
+  CHECK(ek_qoi_decode((sp_mem_slice_t){ file.data, file.len - 1u }, 4, out, sizeof(out), &got) == EK_ERR_INVALID_DATA); // the marker cut
+  CHECK(ek_qoi_encode_into(px, &desc, out, ek_qoi_encode_max_bytes(&desc) - 1u) == 0);
+  CHECK(ek_qoi_encode_max_bytes(&(ek_qoi_desc_t){ 8, 8, 5, EK_QOI_SRGB }) == 0 && ek_qoi_encode_max_bytes(&(ek_qoi_desc_t){ 0, 8, 4, EK_QOI_SRGB }) == 0);
+  CHECK(ek_qoi_encode(arena, px, &(ek_qoi_desc_t){ 8, 8, 4, (ek_qoi_colorspace_t)2 }).len == 0);
+  u8 *bad = ek_arena_push(arena, file.len, 16);
+  static const struct { u32 at; u8 value; ek_err_t err; } breaks[] = {
+    { 0, 'x', EK_ERR_INVALID_DATA }, { 12, 5, EK_ERR_INVALID_DATA }, { 13, 2, EK_ERR_INVALID_DATA }, // magic, channels, colorspace
+    { 7, 0, EK_ERR_INVALID_DATA }, { 5, 1, EK_ERR_INVALID_DATA }, // no width; more pixels than the ops could make
+    { 4, 0x7F, EK_ERR_UNSUPPORTED }, // past the format's 400 million pixels
+  };
+  for (u32 i = 0; i < EK_ARRAY_COUNT(breaks); i++) {
+    EK_MEM_COPY(bad, file.data, file.len);
+    bad[breaks[i].at] = breaks[i].value;
+    CHECK(ek_qoi_info((sp_mem_slice_t){ bad, file.len }, &got) == breaks[i].err);
+  }
+  EK_MEM_COPY(bad, file.data, file.len);
+  bad[file.len - 1u] = 0; // the end marker
+  CHECK(ek_qoi_decode((sp_mem_slice_t){ bad, file.len }, 4, out, sizeof(out), &got) == EK_ERR_INVALID_DATA);
+  for (u32 round = 0; round < 3000u; round++) { // random damage and cuts
+    EK_MEM_COPY(bad, file.data, file.len);
+    for (u32 k = 0; k <= round % 5u; k++) bad[ek_rng_below(&rng, (u32)file.len)] = (u8)ek_rng_u32(&rng);
+    u64 len = round % 3u ? file.len : ek_rng_below(&rng, (u32)file.len + 1u);
+    if (ek_qoi_info((sp_mem_slice_t){ bad, len }, &got) == EK_OK && (u64)got.width * got.height * 4u <= sizeof(out)) {
+      ek_qoi_decode((sp_mem_slice_t){ bad, len }, 4, out, sizeof(out), &got);
+    }
+  }
+  ek_arena_destroy(arena);
+}
+
 static void test_images(u32 *failures) {
   ek_arena_t *arena = ek_arena_create(EK_MB(256)), *scratch = ek_arena_create(EK_MB(64)), *lanes = ek_arena_create(EK_MB(1));
   ek_lane_group_t *one = ek_lane_group_create(lanes, 1);
@@ -5146,6 +5361,7 @@ int main(void) {
   test_video(&failures);
   test_math_and_morph(&failures);
   test_color_noise(&failures);
+  test_qoi(&failures);
   test_images(&failures);
   test_image_filters(&failures);
   if (failures) {

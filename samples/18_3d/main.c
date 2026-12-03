@@ -174,7 +174,7 @@ void *ek_game_init(ek_t *e) {
   ek_material_t green = ek_material_create(e, &(ek_material_config_t){ .color = EK_COLOR(60, 190, 90, 255), .roughness = 0.6f });
   ek_material_t purple = ek_material_create(e, &(ek_material_config_t){ .color = EK_COLOR(150, 90, 220, 255), .roughness = 0.5f,
                                                                         .metallic = 0.5f });
-  ek_material_t sail = ek_material_create(e, &(ek_material_config_t){ .color = EK_COLOR(250, 160, 40, 255), .double_sided = true });
+  ek_material_t sail = ek_material_create(e, &(ek_material_config_t){ .color = EK_COLOR(150, 160, 40, 255), .double_sided = true });
 
   scene_shape_t shapes[SCENE_SHAPES] = {
     { ek_mesh_cube(e, 1.4f, 1.4f, 1.4f), red, { -4.5f, 0.7f, -1.5f }, 0.5f, "cube (plastic)" },
@@ -409,7 +409,7 @@ void ek_game_frame(ek_t *e, void *state) {
   const char *picked = s->picked >= 0 ? s->shapes[s->picked].name : "(point at a shape)";
   ek_draw_text(e, picked, (ek_vec2_t){ 16, 14 }, 16, s->picked >= 0 ? EK_YELLOW : EK_GRAY);
   ek_draw_text(e, "drag: orbit   right drag: pan   wheel: zoom   F: fly   1-9: shadows, spiral, debug, MSAA, sky, size, scale, mats, lights   "
-               "P: pause   H: panel", (ek_vec2_t){ 16, h - 30.0f }, 14, EK_COLOR(150, 155, 168, 255));
+               "P: pause   H: panel", (ek_vec2_t){ 16, h - 30.0f }, 14, EK_COLOR(250, 55, 68, 255));
   if (s->panel) {
     f32 width = 330.0f, right = (f32)ek_window(e).width / ek_ui_scale(ui);
     EK_UI_WINDOW(ui, "Scene", .pos = { right - width - 12.0f, 12.0f }, .width = width, .resizable = true, .open = &s->panel,

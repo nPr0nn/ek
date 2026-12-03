@@ -29,6 +29,14 @@
 #define EK_CTZ64(x) ((u32)__builtin_ctzll((unsigned long long)(x)))
 #define EK_CLZ64(x) ((u32)__builtin_clzll((unsigned long long)(x)))
 
+// Byte swaps (one instruction), for big-endian file formats: every ek target
+// (x86-64, ARM64, wasm32) is little-endian.
+#define EK_BSWAP32(x) ((u32)__builtin_bswap32((u32)(x)))
+#define EK_BSWAP64(x) ((u64)__builtin_bswap64((u64)(x)))
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+  #error "ek assumes a little-endian target"
+#endif
+
 #define EK_ARRAY_COUNT(a) (sizeof(a) / sizeof((a)[0]))
 #define EK_MIN(a, b) ((a) < (b) ? (a) : (b))
 #define EK_MAX(a, b) ((a) > (b) ? (a) : (b))

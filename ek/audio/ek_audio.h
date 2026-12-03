@@ -3,6 +3,7 @@
 
 #include "base/ek_base.h"
 #include "base/ek_arena.h"
+#include "audio/ek_qoa.h"
 
 // Audio (L2): the mixer, sounds and decoders. Pure: no OS calls, so tests mix
 // offline and replays mix the same samples.
@@ -22,7 +23,6 @@
 #define EK_MIXER_MAX_STEP     64.0f // pitch times rate ratio, at most
 #define EK_MIXER_DECLICK      0.005f // seconds: stops, pauses and parameter changes ramp over this
 #define EK_AUDIO_DECODER_MEMORY EK_KB(256) // a streamed Vorbis or MP3 voice's decoder memory
-#define EK_QOA_FRAME          5120u // samples per channel in a QOA frame
 
 // Every callback the audio thread runs: count stereo frames, interleaved, in
 // place (a generator gets zeros to fill). It runs on the audio thread: no
@@ -61,7 +61,7 @@ typedef struct {
 } ek_audio_sound_t;
 
 // ---------------------------------------------------------------------------
-// Decoders (ek_wav.c, ek_qoa.c, ek_vorbis.c: one per vendored library).
+// Decoders (ek_wav.c, ek_vorbis.c: one per vendored library; ek_qoa.c is ours).
 
 // WAV (dr_wav: integer and float PCM, ADPCM, mu-law, A-law), decoded whole
 // into arena as s16. scratch: dr_wav's own memory, during the call.
@@ -69,16 +69,14 @@ ek_err_t ek_wav_decode(ek_arena_t *arena, ek_arena_t *scratch, sp_mem_slice_t fi
 // A 16-bit PCM WAV file of frames (channels interleaved), for dumps and tests.
 sp_mem_slice_t ek_wav_encode(ek_arena_t *arena, const s16 *frames, u64 count, u32 channels, u32 rate);
 
-// QOA. Frames of EK_QOA_FRAME samples per channel decode independently, so a
-// range of them decodes on any lane. Up to 2 channels.
+// QOA as sounds (the codec: ek_qoa.h). Frames of EK_QOA_FRAME samples per
+// channel decode independently, so a range of them decodes on any lane. Up to
+// 2 channels (the mixer's); streaming files too.
 ek_err_t ek_qoa_info(sp_mem_slice_t file, ek_audio_info_t *info);
 u32      ek_qoa_frame_count(const ek_audio_info_t *info);
 // Decodes QOA frames [first, first + count) to out (info->channels samples
 // per frame, starting at frame first * EK_QOA_FRAME).
 ek_err_t ek_qoa_decode_frames(sp_mem_slice_t file, const ek_audio_info_t *info, u32 first, u32 count, s16 *out);
-// Encodes frames (channels interleaved, 1 or 2) as a QOA file in arena: for
-// tools, tests and ek_cook.
-sp_mem_slice_t ek_qoa_encode(ek_arena_t *arena, const s16 *frames, u64 count, u32 channels, u32 rate);
 
 // Ogg Vorbis (stb_vorbis). mem is the decoder's whole memory: no other
 // allocation. ek_vorbis_info says how much a decoder of this file needs.

@@ -47,7 +47,22 @@ ek_err_t ek_image_decode(ek_arena_t *arena, ek_arena_t *scratch, sp_mem_slice_t 
   *out = (ek_image_t){0};
   if (!file.len || file.len > 0x7FFFFFFFu) return EK_ERR_INVALID_DATA;
   if (ek_qoi_is(file)) {
-    ek_err_t err = ek_qoi_decode(arena, file, out);
+    ek_qoi_desc_t desc;
+    ek_err_t err = ek_qoi_info(file, &desc);
+    if (err == EK_OK && (desc.width > EK_IMAGE_MAX_SIDE || desc.height > EK_IMAGE_MAX_SIDE ||
+                         (u64)desc.width * desc.height > EK_IMAGE_MAX_PIXELS)) {
+      err = EK_ERR_INVALID_DATA;
+    }
+    if (err == EK_OK) {
+      ek_temp_t undo = ek_temp_begin(arena);
+      *out = ek_image_alloc(arena, desc.width, desc.height, false);
+      err = !out->rgba ? EK_ERR_OUT_OF_MEMORY
+                       : ek_qoi_decode(file, 4, out->rgba, (u64)desc.width * desc.height * 4u, &desc);
+      if (err != EK_OK) {
+        ek_temp_end(undo);
+        *out = (ek_image_t){0};
+      }
+    }
     if (err != EK_OK) EK_LOG(EK_LOG_WARN, "image", "can't decode {} bytes: corrupt QOI", sp_fmt_uint(file.len));
     return err;
   }
@@ -253,15 +268,15 @@ sp_mem_slice_t ek_image_encode(ek_arena_t *arena, ek_arena_t *scratch, ek_image_
   ek_temp_t temp = ek_temp_begin(scratch);
   const u8 *pixels = image.rgba;
   int channels = 4, w = (int)image.width, h = (int)image.height;
-  if (format == EK_IMAGE_QOI || format == EK_IMAGE_GIF) {
-    sp_mem_slice_t own = format == EK_IMAGE_GIF
-                           ? ek_image_encode_gif(arena, scratch, &(ek_image_frame_t){ .image = image }, 1, &(ek_gif_desc_t){ .dither = EK_DITHER_DIFFUSE })
-                           : ek_qoi_encode(scratch, image, opaque);
-    if (format == EK_IMAGE_QOI) { // the worst case was taken: keep what it came to
-      u8 *keep = ek_arena_push_no_zero(arena, own.len, 16);
-      EK_MEM_COPY(keep, own.data, own.len);
-      own.data = keep;
-    }
+  if (format == EK_IMAGE_QOI) {
+    ek_temp_end(temp);
+    // An opaque image's ops are the same with or without its alpha: only the header says 3 channels.
+    sp_mem_slice_t own = ek_qoi_encode(arena, image.rgba, &(ek_qoi_desc_t){ image.width, image.height, 4, EK_QOI_SRGB });
+    if (own.len && opaque) own.data[12] = 3;
+    return own;
+  }
+  if (format == EK_IMAGE_GIF) {
+    sp_mem_slice_t own = ek_image_encode_gif(arena, scratch, &(ek_image_frame_t){ .image = image }, 1, &(ek_gif_desc_t){ .dither = EK_DITHER_DIFFUSE });
     ek_temp_end(temp);
     return own;
   }

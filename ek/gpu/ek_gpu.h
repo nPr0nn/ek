@@ -38,6 +38,7 @@
 //   leaves its texture targets ready to sample (the backend handles layouts).
 
 typedef struct ek_gpu ek_gpu_t;
+typedef struct ek_gpu_loader ek_gpu_loader_t;
 typedef struct ek_gpu_cmd ek_gpu_cmd_t; // commands for one frame
 
 typedef struct { u32 v; } ek_gpu_shader_h;
@@ -141,6 +142,7 @@ typedef enum {
 } ek_gpu_present_t;
 
 typedef struct {
+  const ek_gpu_loader_t *loader; // from ek_gpu_loader_open
   ek_native_window_t window;
   bool validation; // debug layers, when they are installed
   // Which GPU: "discrete", "integrated", or part of the device name (any case).
@@ -294,12 +296,17 @@ typedef struct {
 
 #define EK_GPU_GLOBAL_BUFFERS 2u
 
+// The driver's loader (Vulkan: the loader library), opened once for the process and kept: ek_gpu_window_kinds and
+// ek_gpu_init take it, and it closes after ek_gpu_shutdown. Opening and closing it again would unload the drivers and
+// load them again. NULL (and an error log) when there is no driver.
+ek_gpu_loader_t *ek_gpu_loader_open(ek_arena_t *arena);
+void             ek_gpu_loader_close(ek_gpu_loader_t *loader);
 // scratch is only used during the call.
 ek_gpu_t *ek_gpu_init(ek_arena_t *arena, ek_arena_t *scratch, const ek_gpu_desc_t *desc);
 // The kinds of window this backend can draw to on this machine, bits 1 << ek_native_window_kind_t, before any window
 // opens (so the platform picks a window system the GPU can use: a Vulkan layer may hide VK_KHR_wayland_surface).
 // 0: unknown (no driver): any.
-u32 ek_gpu_window_kinds(ek_arena_t *scratch);
+u32 ek_gpu_window_kinds(const ek_gpu_loader_t *loader, ek_arena_t *scratch);
 void      ek_gpu_shutdown(ek_gpu_t *gpu); // waits for the GPU to finish first
 
 ek_gpu_shader_h   ek_gpu_shader_create(ek_gpu_t *gpu, const ek_gpu_shader_desc_t *desc);

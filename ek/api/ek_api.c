@@ -37,6 +37,7 @@ struct ek {
   ek_arena_t *arena;      // engine's permanent arena: lives as long as the process
   ek_arena_t *game_arena; // game's persistent arena (returned by ek_arena(e)): survives hot reload, reset on soft restart
   ek_lane_group_t *lanes;
+  ek_gpu_loader_t *gpu_loader; // opened once, closed after the GPU shuts down
   ek_gpu_t *gpu;
   ek_render_t *render;
   // Text (ek_text_api.c): fonts, shaping, the glyph atlas and its page textures.
@@ -478,6 +479,7 @@ int ek_engine_shutdown(ek_t *e) {
   int status = e->failed ? 1 : 0;
   if (e->render) ek_render_shutdown(e->render);
   if (e->gpu) ek_gpu_shutdown(e->gpu);
+  ek_gpu_loader_close(e->gpu_loader);
   ek_lane_group_destroy(e->lanes);
   ek_live_loop_shutdown(e);
   if (e->game_arena) ek_arena_destroy(e->game_arena);
@@ -553,9 +555,10 @@ bool ek_window_open_pro(ek_t *e, const ek_window_config_t *config) {
     .always_on_top = config->always_on_top,
     .hidden = e->automation.headless,
   };
+  if (!e->gpu_loader) e->gpu_loader = ek_gpu_loader_open(e->arena);
   if (!window.hidden) { // a window system the GPU can draw to (headless runs draw to no window)
     ek_temp_t scratch = ek_scratch_begin(e->arena);
-    window.native_kinds = ek_gpu_window_kinds(scratch.arena);
+    window.native_kinds = ek_gpu_window_kinds(e->gpu_loader, scratch.arena);
     ek_temp_end(scratch);
   }
   sp_str_t vsync = ek_platform_env(e->platform, "EK_VSYNC");
@@ -568,6 +571,7 @@ bool ek_window_open_pro(ek_t *e, const ek_window_config_t *config) {
     e->input.focused = opened.focused;
     e->monitor_count = ek_platform_monitors(e->platform, e->monitors);
     ek_gpu_desc_t gpu = {
+      .loader = e->gpu_loader,
       .window = ek_platform_native_window(e->platform),
       .device = ek_platform_env(e->platform, "EK_GPU"),
       // Only ask the GPU for alpha when the window system can show it.

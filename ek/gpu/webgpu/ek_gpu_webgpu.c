@@ -580,7 +580,21 @@ void ek_gpu_bind_bindless(ek_gpu_cmd_t *cmd) {
   ek_wg_warn_bindless(cmd->gpu, 1u << 3, "ek_gpu_bind_bindless");
 }
 
-u32 ek_gpu_window_kinds(ek_arena_t *scratch) {
+// The browser has WebGPU or not: nothing to load.
+struct ek_gpu_loader {
+  u8 unused;
+};
+
+ek_gpu_loader_t *ek_gpu_loader_open(ek_arena_t *arena) {
+  return EK_PUSH(arena, ek_gpu_loader_t);
+}
+
+void ek_gpu_loader_close(ek_gpu_loader_t *loader) {
+  (void)loader;
+}
+
+u32 ek_gpu_window_kinds(const ek_gpu_loader_t *loader, ek_arena_t *scratch) {
+  (void)loader;
   (void)scratch;
   return 1u << EK_NATIVE_WINDOW_WEB;
 }
