@@ -321,6 +321,8 @@ bool ek_gpu_texture_write_pro(ek_gpu_t *gpu, ek_gpu_texture_h texture, u32 level
                               const void *texels);
 // Frames still in flight may use it: the backend frees it once they finish.
 void ek_gpu_texture_destroy(ek_gpu_t *gpu, ek_gpu_texture_h texture);
+// Dev hot reload: swaps src's backing image into dst (keeping dst's handle alive) and destroys src.
+bool ek_gpu_texture_replace(ek_gpu_t *gpu, ek_gpu_texture_h dst, ek_gpu_texture_h src);
 void ek_gpu_texture_size(ek_gpu_t *gpu, ek_gpu_texture_h texture, u32 *width, u32 *height);
 
 ek_gpu_sampler_h ek_gpu_sampler_create(ek_gpu_t *gpu, const ek_gpu_sampler_desc_t *desc);

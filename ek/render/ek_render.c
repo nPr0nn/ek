@@ -243,6 +243,11 @@ struct ek_render {
   ek_gpu_t *gpu;
   struct ek_render3d *r3d;
   ek_gpu_pipeline_h pipelines[EK_RENDER_BLEND_COUNT][2];
+  c8 shader_path[64];
+  u32 shader_path_len;
+  s64 shader_mtime;
+  u32 shader_ns;
+  u64 shader_size;
   ek_gpu_sampler_h samplers[2][3];     // [filter][wrap]
   ek_gpu_sampler_h mip_samplers[2][3]; // the same, between mip levels, anisotropic
   ek_gpu_texture_h white;
@@ -396,6 +401,75 @@ static void ek_render_free_texture(ek_render_t *r, ek_gpu_texture_h t) {
   ek_gpu_texture_destroy(r->gpu, t);
 }
 
+static bool ek_render_build_pipelines(ek_render_t *r, ek_gpu_shader_h shader, ek_gpu_pipeline_h out[EK_RENDER_BLEND_COUNT][2]) {
+  ek_gpu_format_t formats[2] = { ek_gpu_swapchain_format(r->gpu), EK_GPU_FORMAT_RGBA8_SRGB };
+  for (u32 b = 0; b < EK_RENDER_BLEND_COUNT; b++) {
+    for (u32 f = 0; f < 2; f++) {
+      if (f == 1 && formats[1] == formats[0]) {
+        out[b][1] = out[b][0];
+        continue;
+      }
+      out[b][f] = ek_gpu_pipeline_create(r->gpu, &(ek_gpu_pipeline_desc_t){
+        .vertex = { shader, sp_str_lit("vertex_main") },
+        .fragment = { shader, sp_str_lit("fragment_main") },
+        .color_formats = { formats[f] },
+        .color_count = 1,
+        .blend = ek_render_gpu_blends[b],
+        .bindless = r->bindless,
+      });
+      if (!out[b][f].v) {
+        for (u32 db = 0; db <= b; db++) {
+          for (u32 df = 0; df < 2; df++) {
+            if (df == 1 && out[db][1].v == out[db][0].v) continue;
+            ek_gpu_pipeline_destroy(r->gpu, out[db][df]);
+          }
+        }
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+static bool ek_render3d_hot_reload_shaders(ek_render_t *r, ek_platform_t *platform);
+
+bool ek_render_hot_reload_shaders(ek_render_t *r, ek_platform_t *platform) {
+  EK_ASSERT(ek_lane_idx() == 0 && !r->cmd);
+  bool reloaded = false;
+  if (r->shader_path_len) {
+    sp_str_t path = { .data = r->shader_path, .len = r->shader_path_len };
+    ek_temp_t scratch = ek_scratch_begin(NULL);
+    ek_file_info_t info = {0};
+    if (ek_platform_data_info(platform, scratch.arena, path, &info) == EK_OK && info.size > 0 &&
+        (info.modified != r->shader_mtime || info.modified_ns != r->shader_ns || info.size != r->shader_size)) {
+      sp_mem_slice_t code = {0};
+      if (ek_platform_read_data(platform, scratch.arena, path, &code) == EK_OK && code.len > 0) {
+        r->shader_mtime = info.modified;
+        r->shader_ns = info.modified_ns;
+        r->shader_size = info.size;
+        ek_gpu_shader_h shader = ek_gpu_shader_create(r->gpu, &(ek_gpu_shader_desc_t){ .code = code });
+        ek_gpu_pipeline_h next[EK_RENDER_BLEND_COUNT][2] = {0};
+        if (shader.v && ek_render_build_pipelines(r, shader, next)) {
+          for (u32 b = 0; b < EK_RENDER_BLEND_COUNT; b++) {
+            if (r->pipelines[b][1].v != r->pipelines[b][0].v) ek_gpu_pipeline_destroy(r->gpu, r->pipelines[b][1]);
+            ek_gpu_pipeline_destroy(r->gpu, r->pipelines[b][0]);
+            r->pipelines[b][0] = next[b][0];
+            r->pipelines[b][1] = next[b][1];
+          }
+          EK_LOG(EK_LOG_INFO, "render", "reloaded {}", sp_fmt_str(path));
+          reloaded = true;
+        } else {
+          EK_LOG(EK_LOG_ERROR, "render", "failed to reload {} (keeping previous shader)", sp_fmt_str(path));
+        }
+        if (shader.v) ek_gpu_shader_destroy(r->gpu, shader);
+      }
+    }
+    ek_temp_end(scratch);
+  }
+  if (ek_render3d_hot_reload_shaders(r, platform)) reloaded = true;
+  return reloaded;
+}
+
 ek_render_t *ek_render_init(ek_arena_t *arena, ek_platform_t *platform, ek_gpu_t *gpu) {
   ek_temp_t undo = ek_temp_begin(arena);
   ek_render_t *r = EK_PUSH(arena, ek_render_t);
@@ -423,40 +497,28 @@ ek_render_t *ek_render_init(ek_arena_t *arena, ek_platform_t *platform, ek_gpu_t
   // shortcut: shaders are read from data/shaders/ until the asset system
   // hands out cooked shaders with reflection.
   ek_temp_t scratch = ek_scratch_begin(arena);
-  c8 path_buf[64];
   r->bindless = ek_gpu_bindless(gpu);
-  sp_str_r path = sp_fmt_buf(path_buf, sizeof(path_buf), "data/shaders/sprite{}{}", sp_fmt_cstr(r->bindless ? "_bindless" : ""),
-                             sp_fmt_str(ek_gpu_shader_extension(gpu)));
+  sp_str_r path = sp_fmt_buf(r->shader_path, sizeof(r->shader_path), "data/shaders/sprite{}{}",
+                             sp_fmt_cstr(r->bindless ? "_bindless" : ""), sp_fmt_str(ek_gpu_shader_extension(gpu)));
+  if (!path.err) r->shader_path_len = path.value.len;
   sp_mem_slice_t code = {0};
   ek_err_t err = path.err ? EK_ERR_NOT_FOUND : ek_platform_read_data(platform, scratch.arena, path.value, &code);
   ek_gpu_shader_h shader = {0};
   if (err) {
     EK_LOG(EK_LOG_ERROR, "render", "could not read {}: {}", sp_fmt_str(path.value), sp_fmt_cstr(ek_err_name(err)));
   } else {
+    ek_file_info_t info = {0};
+    if (ek_platform_data_info(platform, scratch.arena, path.value, &info) == EK_OK) {
+      r->shader_mtime = info.modified;
+      r->shader_ns = info.modified_ns;
+      r->shader_size = info.size;
+    }
     shader = ek_gpu_shader_create(gpu, &(ek_gpu_shader_desc_t){ .code = code });
   }
   ek_temp_end(scratch);
   if (!shader.v) goto fail;
 
-  ek_gpu_format_t formats[2] = { ek_gpu_swapchain_format(gpu), EK_GPU_FORMAT_RGBA8_SRGB };
-  bool ok = true;
-  for (u32 b = 0; b < EK_RENDER_BLEND_COUNT && ok; b++) {
-    for (u32 f = 0; f < 2 && ok; f++) {
-      if (f == 1 && formats[1] == formats[0]) {
-        r->pipelines[b][1] = r->pipelines[b][0];
-        continue;
-      }
-      r->pipelines[b][f] = ek_gpu_pipeline_create(gpu, &(ek_gpu_pipeline_desc_t){
-        .vertex = { shader, sp_str_lit("vertex_main") },
-        .fragment = { shader, sp_str_lit("fragment_main") },
-        .color_formats = { formats[f] },
-        .color_count = 1,
-        .blend = ek_render_gpu_blends[b],
-        .bindless = r->bindless,
-      });
-      ok = r->pipelines[b][f].v != 0;
-    }
-  }
+  bool ok = ek_render_build_pipelines(r, shader, r->pipelines);
   ek_gpu_shader_destroy(gpu, shader);
   if (!ok) goto fail;
   for (u32 f = 0; f < 2; f++) {
@@ -600,6 +662,31 @@ ek_gpu_texture_h ek_render_texture_create_pro(ek_render_t *r, u32 width, u32 hei
     return (ek_gpu_texture_h){0};
   }
   return t;
+}
+
+bool ek_render_texture_replace(ek_render_t *r, ek_gpu_texture_h dst, u32 width, u32 height, const u8 *texels, u32 flags) {
+  EK_ASSERT(ek_lane_idx() == 0 && !r->cmd);
+  if (!dst.v || !texels || !width || !height) return false;
+  u32 idx = ek_handle_index(dst.v);
+  ek_render_texture_attr_t *a = &r->attrs[idx];
+  if (a->handle != dst.v) return false;
+  bool mips = (flags & EK_RENDER_TEXTURE_MIPMAPS) != 0;
+  bool linear = (flags & EK_RENDER_TEXTURE_LINEAR) != 0;
+  if (a->width == width && a->height == height && (a->mips != 0) == mips && (a->linear != 0) == linear) {
+    return ek_render_write(r, dst, texels);
+  }
+  ek_gpu_texture_h fresh = ek_render_texture_create_pro(r, width, height, texels, flags);
+  if (!fresh.v) return false;
+  if (!ek_gpu_texture_replace(r->gpu, dst, fresh)) {
+    ek_render_free_texture(r, fresh);
+    return false;
+  }
+  r->attrs[ek_handle_index(fresh.v)] = (ek_render_texture_attr_t){0};
+  a->width = width;
+  a->height = height;
+  a->mips = mips ? 1u : 0u;
+  a->linear = linear ? 1u : 0u;
+  return true;
 }
 
 ek_gpu_sampler_h ek_render_sampler(const ek_render_t *r, ek_gpu_texture_h texture) {

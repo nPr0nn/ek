@@ -516,6 +516,14 @@ ek_err_t ek_platform_file_info(ek_platform_t *p, ek_arena_t *arena, sp_str_t pat
   return EK_ERR_UNSUPPORTED;
 }
 
+ek_err_t ek_platform_data_info(ek_platform_t *p, ek_arena_t *arena, sp_str_t path, ek_file_info_t *out) {
+  (void)p;
+  (void)arena;
+  (void)path;
+  *out = (ek_file_info_t){0};
+  return EK_ERR_UNSUPPORTED;
+}
+
 ek_err_t ek_platform_file_write_atomic(ek_platform_t *p, ek_arena_t *arena, sp_str_t path, sp_mem_slice_t data) {
   (void)p;
   (void)arena;

@@ -32,6 +32,10 @@ typedef struct ek ek_t;
 // code needs no locks. To spread work across cores, hand it to those lanes
 // with ek_lane_assist(fn, ctx, count) (ek_lane.h); draw calls, once they
 // exist, record from any lane.
+//
+// In desktop hot-reload builds (-hot), a game may also export two optional
+// hooks: ek_game_before_reload(ek_t *e, void *state) and
+// ek_game_after_reload(ek_t *e, void *state).
 void *ek_game_init(ek_t *e);
 void  ek_game_frame(ek_t *e, void *state);
 void  ek_game_shutdown(ek_t *e, void *state);
@@ -100,8 +104,12 @@ f32  ek_frame_dt(ek_t *e);    // seconds since the previous frame, at most 0.25 
 f64  ek_time(ek_t *e);        // seconds of game time since the first frame
 u64  ek_frame_index(ek_t *e); // 0 for the first ek_game_frame
 f32  ek_fps(ek_t *e);         // frames per second over the last 64 frames (frames that waited for input don't count)
-ek_arena_t *ek_arena(ek_t *e); // permanent memory, for the game too: lives as long as the process
+ek_arena_t *ek_arena(ek_t *e); // the game's persistent arena (survives hot reloads; reset on soft restart)
 void ek_quit(ek_t *e);        // stop after this frame
+
+// Hot reload queries (desktop -hot builds; always false / 0 in static builds).
+bool ek_hot_reloaded(ek_t *e);     // true on the first frame after a code reload
+u32  ek_hot_reload_count(ek_t *e); // number of code reloads since launch
 
 // Frame pacing: at most hz frames a second (0: no limit, the default; vsync
 // still paces a window). Desktop sleeps the rest of each frame; the web

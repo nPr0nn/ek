@@ -403,6 +403,13 @@ void ek_gpu_texture_destroy(ek_gpu_t *gpu, ek_gpu_texture_h texture) {
   ek_wg_texture_release(gpu, texture);
 }
 
+bool ek_gpu_texture_replace(ek_gpu_t *gpu, ek_gpu_texture_h dst, ek_gpu_texture_h src) {
+  (void)gpu;
+  (void)dst;
+  (void)src;
+  return false;
+}
+
 void ek_gpu_texture_size(ek_gpu_t *gpu, ek_gpu_texture_h texture, u32 *width, u32 *height) {
   *width = *height = 0;
   if (!ek_pool_alive(&gpu->texture_pool, texture.v)) return;

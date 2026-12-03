@@ -470,4 +470,9 @@ ek_render_stats_t ek_render_stats(ek_render_t *r);
 // (zero size, minimized, compositor stalled); the recording is dropped.
 void ek_render_frame(ek_render_t *r, u32 window_width, u32 window_height);
 
+// Dev hot reload (lane 0, outside ek_render_frame): reloads modified 2D/3D shader binaries in place
+// and replaces a texture's backing image while keeping its handle alive.
+bool ek_render_hot_reload_shaders(ek_render_t *r, ek_platform_t *platform);
+bool ek_render_texture_replace(ek_render_t *r, ek_gpu_texture_h dst, u32 width, u32 height, const u8 *texels, u32 flags);
+
 #endif

@@ -566,11 +566,14 @@ void     ek_platform_file_close(ek_file_t *file);
 typedef struct {
   sp_str_t name; // listings: the entry's name; ek_platform_file_info: the path's last part
   bool is_dir;
-  u64 size;      // bytes; 0 for directories
-  s64 modified;  // seconds since 1970-01-01 UTC
+  u64 size;        // bytes; 0 for directories
+  s64 modified;    // seconds since 1970-01-01 UTC
+  u32 modified_ns; // sub-second nanoseconds (0..999999999)
 } ek_file_info_t;
 
 ek_err_t ek_platform_file_info(ek_platform_t *p, ek_arena_t *arena, sp_str_t path, ek_file_info_t *out);
+// File info for packaged data (relative to the executable, like ek_platform_read_data); desktop dev hot reload.
+ek_err_t ek_platform_data_info(ek_platform_t *p, ek_arena_t *arena, sp_str_t path, ek_file_info_t *out);
 // Atomic replace: the data goes to a temporary file next to path, is flushed
 // to the disk, then renamed over path. A crash leaves the old file or the
 // new one, never half of either.

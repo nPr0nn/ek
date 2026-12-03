@@ -53,6 +53,9 @@ u64   ek_arena_pos(ek_arena_t *arena);
 void *ek_arena_try_push(ek_arena_t *arena, u64 size, u64 align, bool zero);
 void  ek_arena_pop_to(ek_arena_t *arena, u64 pos);
 void  ek_arena_clear(ek_arena_t *arena);
+// Single-block arena snapshot & in-place restore (live loop in desktop dev builds; preserves pointers).
+bool  ek_arena_snapshot(ek_arena_t *arena, ek_arena_t *dst, u64 *out_pos, u8 **out_bytes, u64 *out_len);
+bool  ek_arena_restore(ek_arena_t *arena, u64 pos, const u8 *bytes, u64 len);
 
 // A null-terminated copy of s, for the OS calls that need one.
 c8 *ek_arena_cstr(ek_arena_t *arena, sp_str_t s);

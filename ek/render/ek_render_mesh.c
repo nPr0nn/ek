@@ -298,6 +298,11 @@ typedef struct ek_render3d {
   u32 material_high;                    // table entries in use (the default included)
   bool ok;                              // pipelines made: 3D works
   bool bindless;                        // mesh_bindless.spv: materials carry texture words, draws batch across materials
+  c8 shader_path[64];
+  u32 shader_path_len;
+  s64 shader_mtime;
+  u32 shader_ns;
+  u64 shader_size;
 
   ek_gpu_pipeline_h mesh_pipelines[2][2][2]; // [samples 1, 4][opaque, blended][cull back, none]
   ek_gpu_pipeline_h shadow_pipeline;
@@ -385,6 +390,119 @@ static ek_gpu_pipeline_h ek_render3d_pipeline(ek_gpu_t *gpu, ek_gpu_shader_h sha
 static void ek_render3d_material_record(ek_render_t *r, const ek_render_material_t *m, ek_render_material_slot_t *slot);
 static bool ek_render3d_targets(ek_render_t *r, ek_render_scene_targets_t *t, u32 w, u32 h, u32 samples);
 
+typedef struct {
+  ek_gpu_pipeline_h mesh[2][2][2];
+  ek_gpu_pipeline_h line[2][2];
+  ek_gpu_pipeline_h sky[2];
+  ek_gpu_pipeline_h copy;
+  ek_gpu_pipeline_h shadow;
+} ek_render3d_pipes_t;
+
+static void ek_render3d_destroy_pipes(ek_gpu_t *gpu, const ek_render3d_pipes_t *p) {
+  for (u32 s = 0; s < 2; s++) {
+    for (u32 b = 0; b < 2; b++) {
+      for (u32 c = 0; c < 2; c++) ek_gpu_pipeline_destroy(gpu, p->mesh[s][b][c]);
+      ek_gpu_pipeline_destroy(gpu, p->line[s][b]);
+    }
+    ek_gpu_pipeline_destroy(gpu, p->sky[s]);
+  }
+  ek_gpu_pipeline_destroy(gpu, p->copy);
+  ek_gpu_pipeline_destroy(gpu, p->shadow);
+}
+
+static bool ek_render3d_build_pipes(ek_gpu_t *gpu, ek_gpu_shader_h shader, bool bindless, ek_render3d_pipes_t *out) {
+  *out = (ek_render3d_pipes_t){0};
+  bool ok = true;
+  const ek_gpu_format_t hdr = EK_GPU_FORMAT_RGBA16_FLOAT, depth = EK_GPU_FORMAT_DEPTH32_FLOAT;
+  for (u32 s = 0; s < 2 && ok; s++) {
+    for (u32 b = 0; b < 2 && ok; b++) {
+      for (u32 c = 0; c < 2 && ok; c++) {
+        out->mesh[s][b][c] = ek_render3d_pipeline(gpu, shader, "mesh_vs", "mesh_fs", (ek_gpu_pipeline_desc_t){
+          .color_formats = { hdr }, .color_count = 1,
+          .blend = b ? EK_GPU_BLEND_PREMULTIPLIED : EK_GPU_BLEND_NONE,
+          .depth_format = depth, .depth_compare = EK_GPU_COMPARE_GREATER, .depth_write = b == 0,
+          .cull = c ? EK_GPU_CULL_NONE : EK_GPU_CULL_BACK, .samples = s ? 4u : 1u, .bindless = bindless,
+        });
+        ok = out->mesh[s][b][c].v != 0;
+      }
+    }
+    for (u32 top = 0; top < 2 && ok; top++) {
+      out->line[s][top] = ek_render3d_pipeline(gpu, shader, "line_vs", "line_fs", (ek_gpu_pipeline_desc_t){
+        .color_formats = { hdr }, .color_count = 1, .blend = EK_GPU_BLEND_PREMULTIPLIED,
+        .depth_format = depth, .depth_compare = top ? EK_GPU_COMPARE_NONE : EK_GPU_COMPARE_GREATER_EQUAL,
+        .samples = s ? 4u : 1u, .bindless = bindless,
+      });
+      ok = out->line[s][top].v != 0;
+    }
+    // Behind everything: drawn after the opaque meshes at the far plane (reverse-Z: 0).
+    out->sky[s] = ek_render3d_pipeline(gpu, shader, "sky_vs", "sky_fs", (ek_gpu_pipeline_desc_t){
+      .color_formats = { hdr }, .color_count = 1, .depth_format = depth, .depth_compare = EK_GPU_COMPARE_GREATER_EQUAL,
+      .samples = s ? 4u : 1u, .bindless = bindless,
+    });
+    ok = ok && out->sky[s].v != 0;
+  }
+  if (ok) {
+    out->copy = ek_render3d_pipeline(gpu, shader, "copy_vs", "copy_fs", (ek_gpu_pipeline_desc_t){
+      .color_formats = { hdr }, .color_count = 1, .samples = 1u, .bindless = bindless,
+    });
+    ok = out->copy.v != 0;
+  }
+  if (ok) {
+    out->shadow = ek_render3d_pipeline(gpu, shader, "shadow_vs", NULL, (ek_gpu_pipeline_desc_t){
+      .depth_format = depth, .depth_compare = EK_GPU_COMPARE_GREATER, .depth_write = true,
+      .depth_bias = -2.0f, .depth_bias_slope = -2.0f,
+    });
+    ok = out->shadow.v != 0;
+  }
+  if (!ok) ek_render3d_destroy_pipes(gpu, out);
+  return ok;
+}
+
+static void ek_render3d_apply_pipes(ek_render3d_t *d, const ek_render3d_pipes_t *p) {
+  EK_MEM_COPY(d->mesh_pipelines, p->mesh, sizeof(d->mesh_pipelines));
+  EK_MEM_COPY(d->line_pipelines, p->line, sizeof(d->line_pipelines));
+  EK_MEM_COPY(d->sky_pipelines, p->sky, sizeof(d->sky_pipelines));
+  d->copy_pipeline = p->copy;
+  d->shadow_pipeline = p->shadow;
+}
+
+static bool ek_render3d_hot_reload_shaders(ek_render_t *r, ek_platform_t *platform) {
+  ek_render3d_t *d = r->r3d;
+  if (!d || !d->ok || !d->shader_path_len) return false;
+  sp_str_t path = { .data = d->shader_path, .len = d->shader_path_len };
+  ek_temp_t scratch = ek_scratch_begin(NULL);
+  ek_file_info_t info = {0};
+  bool reloaded = false;
+  if (ek_platform_data_info(platform, scratch.arena, path, &info) == EK_OK && info.size > 0 &&
+      (info.modified != d->shader_mtime || info.modified_ns != d->shader_ns || info.size != d->shader_size)) {
+    sp_mem_slice_t code = {0};
+    if (ek_platform_read_data(platform, scratch.arena, path, &code) == EK_OK && code.len > 0) {
+      d->shader_mtime = info.modified;
+      d->shader_ns = info.modified_ns;
+      d->shader_size = info.size;
+      ek_gpu_shader_h shader = ek_gpu_shader_create(r->gpu, &(ek_gpu_shader_desc_t){ .code = code });
+      ek_render3d_pipes_t next = {0};
+      if (shader.v && ek_render3d_build_pipes(r->gpu, shader, d->bindless, &next)) {
+        ek_render3d_pipes_t old = {0};
+        EK_MEM_COPY(old.mesh, d->mesh_pipelines, sizeof(old.mesh));
+        EK_MEM_COPY(old.line, d->line_pipelines, sizeof(old.line));
+        EK_MEM_COPY(old.sky, d->sky_pipelines, sizeof(old.sky));
+        old.copy = d->copy_pipeline;
+        old.shadow = d->shadow_pipeline;
+        ek_render3d_destroy_pipes(r->gpu, &old);
+        ek_render3d_apply_pipes(d, &next);
+        EK_LOG(EK_LOG_INFO, "render", "reloaded {}", sp_fmt_str(path));
+        reloaded = true;
+      } else {
+        EK_LOG(EK_LOG_ERROR, "render", "failed to reload {} (keeping previous shader)", sp_fmt_str(path));
+      }
+      if (shader.v) ek_gpu_shader_destroy(r->gpu, shader);
+    }
+  }
+  ek_temp_end(scratch);
+  return reloaded;
+}
+
 // Lane 0, from ek_render_init. Failing leaves 3D off (with a log); 2D works.
 static ek_render3d_t *ek_render3d_init(ek_render_t *r, ek_arena_t *arena, ek_platform_t *platform) {
   ek_render3d_t *d = EK_PUSH(arena, ek_render3d_t);
@@ -413,68 +531,31 @@ static ek_render3d_t *ek_render3d_init(ek_render_t *r, ek_arena_t *arena, ek_pla
   d->free_count = 1;
 
   ek_temp_t scratch = ek_scratch_begin(arena);
-  c8 path_buf[64];
-  sp_str_r path = sp_fmt_buf(path_buf, sizeof(path_buf), "data/shaders/mesh{}{}",
+  sp_str_r path = sp_fmt_buf(d->shader_path, sizeof(d->shader_path), "data/shaders/mesh{}{}",
                              sp_fmt_cstr(d->bindless ? "_bindless" : ""), sp_fmt_str(ek_gpu_shader_extension(gpu)));
+  if (!path.err) d->shader_path_len = path.value.len;
   sp_mem_slice_t code = {0};
   ek_err_t err = path.err ? EK_ERR_NOT_FOUND : ek_platform_read_data(platform, scratch.arena, path.value, &code);
   ek_gpu_shader_h shader = {0};
   if (err) {
     EK_LOG(EK_LOG_ERROR, "render", "3D is off: could not read {}: {}", sp_fmt_str(path.value), sp_fmt_cstr(ek_err_name(err)));
   } else {
+    ek_file_info_t info = {0};
+    if (ek_platform_data_info(platform, scratch.arena, path.value, &info) == EK_OK) {
+      d->shader_mtime = info.modified;
+      d->shader_ns = info.modified_ns;
+      d->shader_size = info.size;
+    }
     shader = ek_gpu_shader_create(gpu, &(ek_gpu_shader_desc_t){ .code = code });
   }
   ek_temp_end(scratch);
   if (!shader.v) return d;
 
-  bool ok = true;
-  const ek_gpu_format_t hdr = EK_GPU_FORMAT_RGBA16_FLOAT, depth = EK_GPU_FORMAT_DEPTH32_FLOAT;
-  for (u32 s = 0; s < 2 && ok; s++) {
-    for (u32 b = 0; b < 2 && ok; b++) {
-      for (u32 c = 0; c < 2 && ok; c++) {
-        d->mesh_pipelines[s][b][c] = ek_render3d_pipeline(gpu, shader, "mesh_vs", "mesh_fs", (ek_gpu_pipeline_desc_t){
-          .color_formats = { hdr }, .color_count = 1,
-          .blend = b ? EK_GPU_BLEND_PREMULTIPLIED : EK_GPU_BLEND_NONE,
-          .depth_format = depth, .depth_compare = EK_GPU_COMPARE_GREATER, .depth_write = b == 0,
-          .cull = c ? EK_GPU_CULL_NONE : EK_GPU_CULL_BACK, .samples = s ? 4u : 1u, .bindless = d->bindless,
-        });
-        ok = d->mesh_pipelines[s][b][c].v != 0;
-      }
-    }
-    for (u32 top = 0; top < 2 && ok; top++) {
-      d->line_pipelines[s][top] = ek_render3d_pipeline(gpu, shader, "line_vs", "line_fs", (ek_gpu_pipeline_desc_t){
-        .color_formats = { hdr }, .color_count = 1, .blend = EK_GPU_BLEND_PREMULTIPLIED,
-        .depth_format = depth, .depth_compare = top ? EK_GPU_COMPARE_NONE : EK_GPU_COMPARE_GREATER_EQUAL,
-        .samples = s ? 4u : 1u, .bindless = d->bindless,
-      });
-      ok = d->line_pipelines[s][top].v != 0;
-    }
-  }
-  for (u32 s = 0; s < 2 && ok; s++) {
-    // Behind everything: drawn after the opaque meshes at the far plane (reverse-Z: 0), where the depth is
-    // still the clear's, so only the pixels nothing covers run its shader; it writes no depth.
-    d->sky_pipelines[s] = ek_render3d_pipeline(gpu, shader, "sky_vs", "sky_fs", (ek_gpu_pipeline_desc_t){
-      .color_formats = { hdr }, .color_count = 1, .depth_format = depth, .depth_compare = EK_GPU_COMPARE_GREATER_EQUAL,
-      .samples = s ? 4u : 1u, .bindless = d->bindless,
-    });
-    ok = d->sky_pipelines[s].v != 0;
-  }
-  if (ok) {
-    d->copy_pipeline = ek_render3d_pipeline(gpu, shader, "copy_vs", "copy_fs", (ek_gpu_pipeline_desc_t){
-      .color_formats = { hdr }, .color_count = 1, .samples = 1u, .bindless = d->bindless,
-    });
-    ok = d->copy_pipeline.v != 0;
-  }
-  if (ok) {
-    // Reverse-Z: the bias pushes stored depths away from the light (smaller).
-    d->shadow_pipeline = ek_render3d_pipeline(gpu, shader, "shadow_vs", NULL, (ek_gpu_pipeline_desc_t){
-      .depth_format = depth, .depth_compare = EK_GPU_COMPARE_GREATER, .depth_write = true,
-      .depth_bias = -2.0f, .depth_bias_slope = -2.0f,
-    });
-    ok = d->shadow_pipeline.v != 0;
-  }
+  ek_render3d_pipes_t pipes = {0};
+  bool ok = ek_render3d_build_pipes(gpu, shader, d->bindless, &pipes);
   ek_gpu_shader_destroy(gpu, shader);
   if (!ok) return d;
+  ek_render3d_apply_pipes(d, &pipes);
   d->shadow_sampler = ek_gpu_sampler_create(gpu, &(ek_gpu_sampler_desc_t){ .compare = EK_GPU_COMPARE_GREATER_EQUAL });
   d->environment_sampler = ek_gpu_sampler_create(gpu, &(ek_gpu_sampler_desc_t){
     .filter = EK_GPU_FILTER_LINEAR, .wrap = EK_GPU_WRAP_REPEAT, .mipmaps = true });

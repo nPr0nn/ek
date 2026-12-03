@@ -414,6 +414,16 @@ void ek_ui_set_theme(ek_ui_t *ui, const ek_ui_theme_t *theme) {
   if (ui->themes) ui->themes[0] = ui->base;
 }
 
+void ek_ui_clear_base_skin(ek_ui_t *ui) {
+  if (!ui) return;
+  ui->base.skin = NULL;
+  ui->base.skin_user = NULL;
+  if (ui->themes) {
+    ui->themes[0].skin = NULL;
+    ui->themes[0].skin_user = NULL;
+  }
+}
+
 const ek_ui_theme_t *ek_ui_theme(ek_ui_t *ui) {
   return ui->themes ? &ui->themes[ui->theme_top] : &ui->base;
 }

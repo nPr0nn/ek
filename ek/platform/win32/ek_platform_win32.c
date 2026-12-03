@@ -333,8 +333,14 @@ void ek_platform_vm_release(void *ptr, u64 size) {
 // executable's directory, System32 and directories added on purpose only.
 void *ek_platform_library_open(const c8 *name) {
   wchar_t wide[MAX_PATH];
-  if (!ek_win32_wide_buf(wide, MAX_PATH, sp_cstr_as_str(name))) return NULL;
-  return (void *)LoadLibraryExW(wide, NULL, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+  sp_str_t s = sp_cstr_as_str(name);
+  if (!ek_win32_wide_buf(wide, MAX_PATH, s)) return NULL;
+  bool is_path = false;
+  for (u32 i = 0; i < MAX_PATH && wide[i]; i++) {
+    if (wide[i] == L'/') { wide[i] = L'\\'; is_path = true; }
+    else if (wide[i] == L'\\' || wide[i] == L':') is_path = true;
+  }
+  return (void *)LoadLibraryExW(wide, NULL, is_path ? 0u : LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
 }
 
 void *ek_platform_library_symbol(void *library, const c8 *name) {
@@ -503,10 +509,15 @@ static ek_err_t ek_win32_error(DWORD e) {
   }
 }
 
-// FILETIME (100 ns since 1601) as seconds since 1970.
+// FILETIME (100 ns since 1601) as seconds since 1970, and sub-second nanoseconds.
 static s64 ek_win32_unix_time(FILETIME t) {
   u64 ticks = (u64)t.dwHighDateTime << 32 | t.dwLowDateTime;
   return (s64)(ticks / 10000000ull) - 11644473600ll;
+}
+
+static u32 ek_win32_unix_ns(FILETIME t) {
+  u64 ticks = (u64)t.dwHighDateTime << 32 | t.dwLowDateTime;
+  return (u32)((ticks % 10000000ull) * 100ull);
 }
 
 ek_err_t ek_platform_file_info(ek_platform_t *p, ek_arena_t *arena, sp_str_t path, ek_file_info_t *out) {
@@ -522,8 +533,22 @@ ek_err_t ek_platform_file_info(ek_platform_t *p, ek_arena_t *arena, sp_str_t pat
   bool dir = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
   *out = (ek_file_info_t){ .name = ek_path_name(path), .is_dir = dir,
                            .size = dir ? 0u : (u64)data.nFileSizeHigh << 32 | data.nFileSizeLow,
-                           .modified = ek_win32_unix_time(data.ftLastWriteTime) };
+                           .modified = ek_win32_unix_time(data.ftLastWriteTime),
+                           .modified_ns = ek_win32_unix_ns(data.ftLastWriteTime) };
   return EK_OK;
+}
+
+ek_err_t ek_platform_data_info(ek_platform_t *p, ek_arena_t *arena, sp_str_t path, ek_file_info_t *out) {
+  *out = (ek_file_info_t){0};
+  if (!p || !path.len || (u64)p->exe_dir.len + 1 + path.len > EK_WIN32_PATH_MAX - 8) return EK_ERR_NOT_FOUND;
+  ek_temp_t t = ek_temp_begin(arena);
+  c8 *joined = ek_arena_push(arena, (u64)p->exe_dir.len + 1 + path.len, 1);
+  sp_mem_copy(joined, p->exe_dir.data, p->exe_dir.len);
+  joined[p->exe_dir.len] = '\\';
+  for (u32 i = 0; i < path.len; i++) joined[p->exe_dir.len + 1 + i] = path.data[i] == '/' ? '\\' : path.data[i];
+  ek_err_t err = ek_platform_file_info(p, arena, (sp_str_t){ .data = joined, .len = p->exe_dir.len + 1 + path.len }, out);
+  ek_temp_end(t);
+  return err;
 }
 
 ek_err_t ek_platform_file_write_atomic(ek_platform_t *p, ek_arena_t *arena, sp_str_t path, sp_mem_slice_t data) {

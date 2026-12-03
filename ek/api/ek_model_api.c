@@ -83,7 +83,7 @@ static ek_gpu_texture_h ek_model_texture(ek_t *e, ek_model_slot_t *m, const ek_m
   return *t;
 }
 
-ek_model_t ek_model_load(ek_t *e, const char *path) {
+static ek_model_t ek_model_load_raw(ek_t *e, const char *path) {
   EK_ASSERT(ek_lane_idx() == 0 && !e->drawing && "models load on lane 0, outside ek_draw_begin/end");
   if (!e->render) return (ek_model_t){0};
   ek_3d_api(e);
@@ -174,6 +174,12 @@ ek_model_t ek_model_load(ek_t *e, const char *path) {
   return (ek_model_t){ handle };
 }
 
+ek_model_t ek_model_load(ek_t *e, const char *path) {
+  ek_model_t model = ek_model_load_raw(e, path);
+  if (model.v && path) ek_reload_watch_model(e, model.v, sp_cstr_as_str(path));
+  return model;
+}
+
 static const ek_model_slot_t *ek_model_get(ek_t *e, ek_model_t model) {
   ek_model_api_t *api = e->models;
   if (!api || !model.v || !ek_pool_alive(&api->pool, model.v)) return NULL;
@@ -204,6 +210,7 @@ ek_aabb_t ek_model_bounds(ek_t *e, ek_model_t model) {
 
 void ek_model_unload(ek_t *e, ek_model_t model) {
   EK_ASSERT(ek_lane_idx() == 0);
+  ek_reload_unwatch_model(e, model.v);
   ek_model_api_t *api = e->models;
   if (!api || !model.v || !ek_pool_alive(&api->pool, model.v)) return;
   ek_model_free(e, &api->slots[ek_handle_index(model.v)]);

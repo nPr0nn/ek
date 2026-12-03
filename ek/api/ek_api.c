@@ -29,10 +29,13 @@ typedef struct ek_3d_api ek_3d_api_t;       // ek_3d_api.c
 typedef struct ek_model_api ek_model_api_t; // ek_model_api.c
 typedef struct ek_capture_state ek_capture_state_t; // ek_capture_api.c
 typedef struct ek_video_api ek_video_api_t;         // ek_video_api.c
+typedef struct ek_reload_assets ek_reload_assets_t; // ek_reload_assets.c
+typedef struct ek_live_loop ek_live_loop_t;         // ek_reload_assets.c
 
 struct ek {
   ek_platform_t *platform;
-  ek_arena_t *arena; // permanent: lives as long as the process
+  ek_arena_t *arena;      // engine's permanent arena: lives as long as the process
+  ek_arena_t *game_arena; // game's persistent arena (returned by ek_arena(e)): survives hot reload, reset on soft restart
   ek_lane_group_t *lanes;
   ek_gpu_t *gpu;
   ek_render_t *render;
@@ -113,11 +116,34 @@ struct ek {
   bool drew;      // ek_draw_begin ran this frame: render it
   bool quit;
   bool failed;  // exit with an error status
+  // Hot reload host hooks (NULL / 0 in static builds; ek_hot_host.c registers them).
+  ek_hot_tick_fn *hot_tick;
+  void *hot_user;
+  bool hot_reloaded;
+  u32 hot_reload_count;
+  bool restarting; // soft restart in progress: ek_window_open_pro reuses the open window
+  ek_reload_assets_t *reload_assets; // dev shader/asset hot reload (ek_reload_assets.c)
+  ek_live_loop_t *live_loop;         // F9 arena snapshot + replay loop in -hot builds
+  u64 reload_last_poll_ns;
 };
+
+// Dev asset/shader reload & live loop (ek_reload_assets.c, after all API fragments).
+static void ek_reload_watch_texture(ek_t *e, u32 h, sp_str_t p, const ek_texture_config_t *c);
+static void ek_reload_unwatch_texture(ek_t *e, u32 h);
+static void ek_reload_watch_model(ek_t *e, u32 h, sp_str_t p);
+static void ek_reload_unwatch_model(ek_t *e, u32 h);
+static void ek_reload_watch_svg(ek_t *e, u32 h, sp_str_t p);
+static void ek_reload_unwatch_svg(ek_t *e, u32 h);
+static void ek_reload_watch_sound(ek_t *e, u32 h, sp_str_t p, const ek_sound_desc_t *d);
+static void ek_reload_unwatch_sound(ek_t *e, u32 h);
+static void ek_reload_assets_tick(ek_t *e);
+static void ek_live_loop_begin(ek_t *e);
+static void ek_live_loop_shutdown(ek_t *e);
 
 // Audio (ek_audio_api.c, after this file).
 static void ek_audio_begin(ek_t *e);
 static void ek_audio_end(ek_t *e);
+static void ek_audio_detach_game_callbacks(ek_t *e);
 static void ek_audio_shutdown(ek_t *e);
 // Video capture (ek_capture_api.c, after this file).
 static void ek_capture_init(ek_t *e);
@@ -247,8 +273,14 @@ ek_t *ek_engine_init(ek_platform_t *platform) {
   ek_t *e = EK_PUSH(arena, ek_t);
   e->platform = platform;
   e->arena = arena;
+  e->game_arena = ek_arena_create(EK_GB(1));
+  if (!e->game_arena) {
+    ek_arena_destroy(arena);
+    return NULL;
+  }
   e->lanes = ek_lane_group_create(arena, ek_engine_lane_count(platform));
   if (!e->lanes) {
+    ek_arena_destroy(e->game_arena);
     ek_arena_destroy(arena);
     return NULL;
   }
@@ -319,6 +351,7 @@ bool ek_engine_frame(ek_t *e) {
     ek_platform_poll_events(e->platform);
     ek_automation_begin(&e->automation, e->platform, e->gpu, &e->input, e->frame_index, live_dt, &e->events,
                         &e->frame_dt);
+    ek_live_loop_begin(e);
     ek_input_update(&e->input, e->events);
     ek_capture_apply_size(e);
     if (e->input.monitors_changed) e->monitor_count = ek_platform_monitors(e->platform, e->monitors);
@@ -326,6 +359,8 @@ bool ek_engine_frame(ek_t *e) {
     ek_files_begin(e);
     ek_audio_begin(e);
     ek_capture_frame_begin(e);
+    if (e->hot_tick) e->hot_tick(e, e->hot_user);
+    ek_reload_assets_tick(e);
     e->time += (f64)e->frame_dt;
     // ek_fps is the rate frames are made at: a frame that slept waiting for
     // input (ek_frame_wait_events) is a pause, not a slow frame; counting it
@@ -444,6 +479,8 @@ int ek_engine_shutdown(ek_t *e) {
   if (e->render) ek_render_shutdown(e->render);
   if (e->gpu) ek_gpu_shutdown(e->gpu);
   ek_lane_group_destroy(e->lanes);
+  ek_live_loop_shutdown(e);
+  if (e->game_arena) ek_arena_destroy(e->game_arena);
   ek_arena_destroy(e->arena); // e lives in here: touch nothing after
   return status;
 }
@@ -481,6 +518,10 @@ static bool ek_canvas_resolve(ek_t *e, u32 *width, u32 *height, ek_canvas_scale_
 }
 
 bool ek_window_open_pro(ek_t *e, const ek_window_config_t *config) {
+  if (e->restarting && e->gpu && e->render) {
+    if (config->title) ek_window_set_title(e, config->title);
+    return true;
+  }
   EK_ASSERT(!e->gpu);
   // Options that contradict each other: say so, and keep the one that wins.
   bool positioned = config->positioned || config->x || config->y;
@@ -564,8 +605,49 @@ bool ek_window_open_pro(ek_t *e, const ek_window_config_t *config) {
 }
 
 ek_arena_t *ek_arena(ek_t *e) {
-  return e->arena;
+  return e->game_arena;
 }
+
+bool ek_hot_reloaded(ek_t *e) {
+  return e->hot_reloaded;
+}
+
+u32 ek_hot_reload_count(ek_t *e) {
+  return e->hot_reload_count;
+}
+
+void ek_hot_host_set_tick(ek_t *e, ek_hot_tick_fn *fn, void *user) {
+  e->hot_tick = fn;
+  e->hot_user = user;
+}
+
+void ek_hot_host_prepare_unload(ek_t *e) {
+  ek_audio_detach_game_callbacks(e);
+  ek_ui_clear_base_skin(e->ui);
+}
+
+void ek_hot_host_mark_reloaded(ek_t *e, bool reloaded, u32 count) {
+  e->hot_reloaded = reloaded;
+  e->hot_reload_count = count;
+}
+
+void *ek_hot_host_soft_restart(ek_t *e, void *old_state, ek_hot_init_fn *init_fn, ek_hot_shutdown_fn *shutdown_fn) {
+  if (shutdown_fn) shutdown_fn(e, old_state);
+  ek_audio_detach_game_callbacks(e);
+  ek_ui_clear_base_skin(e->ui);
+  ek_arena_clear(e->game_arena);
+  e->restarting = true;
+  void *state = init_fn ? init_fn(e) : NULL;
+  e->restarting = false;
+  ek_audio_end(e);
+  return state;
+}
+
+ek_platform_t *ek_hot_host_platform(ek_t *e) { return e->platform; }
+ek_arena_t    *ek_hot_host_arena(ek_t *e)    { return e->arena; }
+bool           ek_hot_host_is_headless(ek_t *e)  { return e->automation.headless; }
+bool           ek_hot_host_is_replaying(ek_t *e) { return e->automation.replaying; }
+void           ek_hot_host_fail(ek_t *e)         { e->quit = true; e->failed = true; }
 
 f32 ek_frame_dt(ek_t *e) {
   return e->frame_dt;
@@ -1171,6 +1253,7 @@ ek_texture_t ek_texture_load_pro(ek_t *e, const char *path, const ek_texture_con
   if (err == EK_OK) {
     t = ek_texture_made(e, ek_render_texture_create_pro(e->render, image.width, image.height, image.rgba,
                                                          ek_texture_flags(config)), config);
+    if (t.v) ek_reload_watch_texture(e, t.v, name, config);
   } else {
     EK_LOG(EK_LOG_ERROR, "texture", "{}: {}", sp_fmt_str(name), sp_fmt_cstr(ek_err_name(err)));
   }
@@ -1227,6 +1310,7 @@ u32 ek_texture_height(ek_t *e, ek_texture_t texture) {
 
 void ek_texture_unload(ek_t *e, ek_texture_t texture) {
   EK_ASSERT(ek_lane_idx() == 0 && !e->drawing);
+  ek_reload_unwatch_texture(e, texture.v);
   if (e->render) ek_render_texture_destroy(e->render, ek_tex(texture));
 }
 

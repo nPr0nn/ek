@@ -160,6 +160,7 @@ typedef enum {
   EK_MIX_BUS_REMOVE,   // its voices move to the master; its children too
   EK_MIX_STREAM,       // a pushed stream's ring: slot, data, capacity, channels, rate
   EK_MIX_RELEASE,      // sound or stream gone: voices playing it end now, no fade
+  EK_MIX_DETACH_GAME_CBS, // hot reload: stop game-supplied fn voices and clear game bus effects
 } ek_mix_op_t;
 
 typedef enum {
@@ -196,11 +197,13 @@ typedef struct {
       u32 stream;                  // EK_MIX_SOURCE_STREAM
       ek_audio_fn_t *fn;           // EK_MIX_SOURCE_FN
       void *user;
+      bool game_cb;
       ek_mix_play_t params;
     } play;
     struct {
       ek_audio_fn_t *fn;
       void *user;
+      bool game_cb;
     } effect;
     struct {
       f32 *data;

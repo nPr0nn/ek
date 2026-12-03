@@ -41,6 +41,7 @@ int main(int argc, char **argv) {
 
 ```sh
 ./build run                 # -O0: quick to compile (the engine takes about 5 s, once)
+./build run -hot            # hot-reloadable game module: watches sources, shaders, assets and data on save
 ./build run -verification   # -O1, AddressSanitizer, UBSan: finds hidden bugs
 ./build run -web            # builds for the web, serves it, opens the browser
 ./build run -windows        # Wine, on Linux

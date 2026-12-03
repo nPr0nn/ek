@@ -196,6 +196,7 @@
 
   // L4 API
   #include "ek.h"
+  #include "api/ek_hot.h"
   #include "api/ek_automation.c"
   #include "api/ek_api.c"
   #include "api/ek_text_api.c"
@@ -218,6 +219,7 @@
     #include "api/ek_latex_api.c"
   #endif
   #include "api/ek_model_api.c"
+  #include "api/ek_reload_assets.c"
 
 #endif
 

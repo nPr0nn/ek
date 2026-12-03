@@ -175,6 +175,41 @@ void ek_arena_clear(ek_arena_t *arena) {
   ek_arena_pop_to(arena, 0);
 }
 
+bool ek_arena_snapshot(ek_arena_t *arena, ek_arena_t *dst, u64 *out_pos, u8 **out_bytes, u64 *out_len) {
+  if (!arena || !dst || arena->current != arena || arena->block_size != 0) return false;
+  u64 pos = arena->pos;
+  if (pos < EK_ARENA_HEADER) return false;
+  u64 len = pos - EK_ARENA_HEADER;
+  u8 *copy = len ? ek_arena_push_no_zero(dst, len, 16) : NULL;
+  if (len) {
+    // Unpoison alignment padding inside [EK_ARENA_HEADER, pos) so ASan allows copying the whole range.
+    EK_ASAN_UNPOISON((u8 *)arena + EK_ARENA_HEADER, len);
+    EK_MEM_COPY(copy, (u8 *)arena + EK_ARENA_HEADER, len);
+  }
+  *out_pos = pos;
+  *out_bytes = copy;
+  *out_len = len;
+  return true;
+}
+
+bool ek_arena_restore(ek_arena_t *arena, u64 pos, const u8 *bytes, u64 len) {
+  if (!arena || arena->current != arena || arena->block_size != 0) return false;
+  if (pos < EK_ARENA_HEADER || pos - EK_ARENA_HEADER != len || pos > arena->reserved) return false;
+  u8 *base = (u8 *)arena;
+  if (pos > arena->committed) {
+    u64 commit_end = EK_MIN(ek_align_up(pos, EK_ARENA_COMMIT_STEP), arena->reserved);
+    if (!ek_platform_vm_commit(base + arena->committed, commit_end - arena->committed)) return false;
+    arena->committed = commit_end;
+  }
+  if (len) {
+    EK_ASAN_UNPOISON(base + EK_ARENA_HEADER, len);
+    EK_MEM_COPY(base + EK_ARENA_HEADER, bytes, len);
+  }
+  arena->pos = pos;
+  EK_ASAN_POISON(base + pos, arena->committed - pos);
+  return true;
+}
+
 c8 *ek_arena_cstr(ek_arena_t *arena, sp_str_t s) {
   c8 *out = ek_arena_push(arena, (u64)s.len + 1, 1);
   if (s.len) sp_mem_copy(out, s.data, s.len);

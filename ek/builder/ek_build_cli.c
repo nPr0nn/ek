@@ -263,7 +263,7 @@ static s32 ek_build_cmd_help(ek_build_t *b) {
   ek_build_help_row("test [NAME...]", "build and run the tests");
   ek_build_help_row("list", "what there is to build");
   ek_build_help_row("clean [all]", "remove this target and mode's build, or every one");
-  sp_da_for(b->commands, i) ek_build_help_row(b->commands[i].name, b->commands[i].help);
+  sp_da_for(b->commands, i) if (b->commands[i].help) ek_build_help_row(b->commands[i].name, b->commands[i].help);
   ek_build_help_row("help", "this");
   sp_log("\nHow");
   ek_build_help_row("(nothing)", "quick to compile: -O0");

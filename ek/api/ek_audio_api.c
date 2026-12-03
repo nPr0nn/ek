@@ -199,6 +199,22 @@ static void ek_audio_end(ek_t *e) {
   }
 }
 
+static void ek_audio_detach_game_callbacks(ek_t *e) {
+  ek_audio_api_t *a = e->audio;
+  if (!a) return;
+  ek_audio_send(a, &(ek_mix_cmd_t){ .op = EK_MIX_DETACH_GAME_CBS });
+  u32 target = ek_mixer_pushed(a->mixer);
+  ek_mixer_publish(a->mixer);
+  if (!a->device) {
+    // Offline or no audio device: apply immediately if offline, nothing async running.
+    return;
+  }
+  u64 deadline = ek_platform_time_ns() + 200000000ull;
+  while ((s32)(ek_mixer_applied(a->mixer) - target) < 0 && ek_platform_time_ns() < deadline) {
+    ek_platform_sleep_ns(1000000ull);
+  }
+}
+
 static void ek_audio_shutdown(ek_t *e) {
   ek_audio_api_t *a = e->audio;
   if (!a) return;
@@ -434,7 +450,7 @@ ek_sound_t ek_sound_load(ek_t *e, const char *path) {
   return ek_sound_load_pro(e, path, NULL);
 }
 
-ek_sound_t ek_sound_load_pro(ek_t *e, const char *path, const ek_sound_desc_t *desc) {
+static ek_sound_t ek_sound_load_raw(ek_t *e, const char *path, const ek_sound_desc_t *desc) {
   EK_ASSERT(ek_lane_idx() == 0);
   sp_str_t name = sp_cstr_as_str(path ? path : "");
   ek_temp_t file_scope = ek_scratch_begin(NULL);
@@ -447,6 +463,12 @@ ek_sound_t ek_sound_load_pro(ek_t *e, const char *path, const ek_sound_desc_t *d
     EK_LOG(EK_LOG_WARN, "audio", "{}: {}", sp_fmt_str(name), sp_fmt_cstr(ek_err_name(err)));
   }
   ek_temp_end(file_scope);
+  return sound;
+}
+
+ek_sound_t ek_sound_load_pro(ek_t *e, const char *path, const ek_sound_desc_t *desc) {
+  ek_sound_t sound = ek_sound_load_raw(e, path, desc);
+  if (sound.v && path) ek_reload_watch_sound(e, sound.v, sp_cstr_as_str(path), desc);
   return sound;
 }
 
@@ -517,6 +539,7 @@ sp_mem_slice_t ek_sound_encode(ek_t *e, ek_arena_t *arena, ek_sound_t sound, con
 }
 
 void ek_sound_unload(ek_t *e, ek_sound_t sound) {
+  ek_reload_unwatch_sound(e, sound.v);
   ek_audio_api_t *a = ek_audio(e);
   ek_audio_sound_slot_t *s = a ? ek_audio_sound(a, sound) : NULL;
   if (!s) return;
@@ -768,7 +791,8 @@ void ek_bus_set_lowpass(ek_t *e, ek_bus_t bus, f32 hz) {
 }
 
 void ek_bus_set_effect(ek_t *e, ek_bus_t bus, ek_audio_fn_t *fn, void *user) {
-  ek_audio_bus_cmd(e, bus, (ek_mix_cmd_t){ .op = EK_MIX_BUS_EFFECT, .effect = { fn, user } });
+  bool game_cb = fn != NULL && fn != ek_fx_process;
+  ek_audio_bus_cmd(e, bus, (ek_mix_cmd_t){ .op = EK_MIX_BUS_EFFECT, .effect = { fn, user, game_cb } });
 }
 
 void ek_bus_set_fx(ek_t *e, ek_bus_t bus, ek_fx_t *fx) {
@@ -793,8 +817,9 @@ f32 ek_audio_volume(ek_t *e) {
 ek_voice_t ek_audio_play_fn(ek_t *e, ek_audio_fn_t *fn, void *user, const ek_play_t *play) {
   ek_audio_api_t *a = ek_audio(e);
   if (!a || !fn) return (ek_voice_t){0};
+  bool game_cb = fn != ek_synth_process;
   ek_mix_cmd_t cmd = { .source = EK_MIX_SOURCE_FN,
-                       .play = { .fn = fn, .user = user, .params = ek_audio_params(a, play, EK_AUDIO_RATE) } };
+                       .play = { .fn = fn, .user = user, .game_cb = game_cb, .params = ek_audio_params(a, play, EK_AUDIO_RATE) } };
   return ek_audio_voice_start(e, a, cmd, UINT32_MAX, EK_AUDIO_RATE, -1);
 }
 

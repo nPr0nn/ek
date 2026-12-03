@@ -18,6 +18,7 @@ typedef struct {
   ek_mix_stream_t *stream;
   ek_audio_fn_t *fn;
   void *user;
+  bool game_cb;
   u32 src_rate;
   u64 src_frames; // the source's length (sounds)
   u64 src_next;   // the source frame the next fill reads
@@ -44,6 +45,7 @@ typedef struct {
   f32 lp_y[2];
   ek_audio_fn_t *effect;
   void *user;
+  bool game_cb;
   f32 buf[EK_MIXER_BLOCK * 2];
 } ek_mix_bus_t;
 
@@ -522,6 +524,7 @@ static void ek_mix_apply(ek_mixer_t *m, const ek_mix_cmd_t *c) {
       } else {
         v->fn = c->play.fn;
         v->user = c->play.user;
+        v->game_cb = c->play.game_cb;
         v->channels = 2;
         v->src_rate = m->rate;
       }
@@ -599,6 +602,7 @@ static void ek_mix_apply(ek_mixer_t *m, const ek_mix_cmd_t *c) {
       if (!b || !b->alive) break;
       b->effect = c->effect.fn;
       b->user = c->effect.user;
+      b->game_cb = c->effect.game_cb;
       break;
     case EK_MIX_BUS_REMOVE:
       if (!b || c->slot == 0 || !b->alive) break;
@@ -629,6 +633,24 @@ static void ek_mix_apply(ek_mixer_t *m, const ek_mix_cmd_t *c) {
       if (c->source == EK_MIX_SOURCE_STREAM) {
         for (u32 i = 0; i < EK_MIXER_STREAMS; i++) {
           if ((const void *)m->streams[i].data == c->release) m->streams[i].data = NULL;
+        }
+      }
+      break;
+    case EK_MIX_DETACH_GAME_CBS:
+      for (u32 i = 0; i < EK_MIXER_VOICES; i++) {
+        ek_mix_voice_t *w = &m->voices[i];
+        if (w->handle && w->source == EK_MIX_SOURCE_FN && w->game_cb) {
+          w->fn = NULL;
+          w->user = NULL;
+          w->game_cb = false;
+          ek_mix_end(m, i);
+        }
+      }
+      for (u32 i = 0; i < EK_MIXER_BUSES; i++) {
+        if (m->buses[i].game_cb) {
+          m->buses[i].effect = NULL;
+          m->buses[i].user = NULL;
+          m->buses[i].game_cb = false;
         }
       }
       break;

@@ -2048,6 +2048,18 @@ void ek_gpu_texture_destroy(ek_gpu_t *gpu, ek_gpu_texture_h texture) {
   ek_pool_free(&gpu->texture_pool, texture.v);
 }
 
+bool ek_gpu_texture_replace(ek_gpu_t *gpu, ek_gpu_texture_h dst, ek_gpu_texture_h src) {
+  if (!dst.v || !src.v || !ek_pool_alive(&gpu->texture_pool, dst.v) || !ek_pool_alive(&gpu->texture_pool, src.v)) return false;
+  ek_vk_texture_t *a = ek_vk_texture(gpu, dst), *b = ek_vk_texture(gpu, src);
+  if (a->swapchain || b->swapchain) return false;
+  EK_VK_CHECK(vkDeviceWaitIdle(gpu->device));
+  ek_vk_texture_t tmp = *a;
+  *a = *b;
+  *b = tmp;
+  ek_gpu_texture_destroy(gpu, src);
+  return true;
+}
+
 void ek_gpu_texture_size(ek_gpu_t *gpu, ek_gpu_texture_h texture, u32 *width, u32 *height) {
   bool alive = ek_pool_alive(&gpu->texture_pool, texture.v);
   *width = alive ? ek_vk_texture(gpu, texture)->extent.width : 0;

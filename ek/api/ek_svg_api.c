@@ -78,7 +78,7 @@ ek_svg_t ek_svg_load_memory(ek_t *e, sp_str_t text) {
   return (ek_svg_t){ handle };
 }
 
-ek_svg_t ek_svg_load(ek_t *e, const char *path) {
+static ek_svg_t ek_svg_load_raw(ek_t *e, const char *path) {
   EK_ASSERT(ek_lane_idx() == 0 && !e->drawing);
   ek_temp_t scratch = ek_scratch_begin(NULL);
   sp_mem_slice_t file = {0};
@@ -92,8 +92,15 @@ ek_svg_t ek_svg_load(ek_t *e, const char *path) {
   return svg;
 }
 
+ek_svg_t ek_svg_load(ek_t *e, const char *path) {
+  ek_svg_t svg = ek_svg_load_raw(e, path);
+  if (svg.v && path) ek_reload_watch_svg(e, svg.v, sp_cstr_as_str(path));
+  return svg;
+}
+
 void ek_svg_unload(ek_t *e, ek_svg_t svg) {
   EK_ASSERT(ek_lane_idx() == 0 && !e->drawing);
+  ek_reload_unwatch_svg(e, svg.v);
   ek_svg_asset_t *a = ek_svg_asset(e, svg);
   if (!a) return;
   ek_arena_destroy(a->arena);

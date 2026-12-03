@@ -560,7 +560,7 @@ static ek_err_t ek_linux_errno(int e) {
 static ek_file_info_t ek_linux_info(sp_str_t name, const struct stat *st) {
   bool dir = S_ISDIR(st->st_mode);
   return (ek_file_info_t){ .name = name, .is_dir = dir, .size = dir ? 0u : (u64)st->st_size,
-                           .modified = (s64)st->st_mtim.tv_sec };
+                           .modified = (s64)st->st_mtim.tv_sec, .modified_ns = (u32)st->st_mtim.tv_nsec };
 }
 
 ek_err_t ek_platform_file_info(ek_platform_t *p, ek_arena_t *arena, sp_str_t path, ek_file_info_t *out) {
@@ -571,6 +571,22 @@ ek_err_t ek_platform_file_info(ek_platform_t *p, ek_arena_t *arena, sp_str_t pat
   if (!ek_linux_path(path, buf, sizeof(buf))) return EK_ERR_INVALID_ARGUMENT;
   struct stat st;
   if (stat(buf, &st) != 0) return ek_linux_errno(errno);
+  *out = ek_linux_info(ek_path_name(path), &st);
+  return EK_OK;
+}
+
+ek_err_t ek_platform_data_info(ek_platform_t *p, ek_arena_t *arena, sp_str_t path, ek_file_info_t *out) {
+  (void)arena;
+  *out = (ek_file_info_t){0};
+  if (!p) return EK_ERR_INVALID_ARGUMENT;
+  c8 full[EK_LINUX_PATH_MAX];
+  if ((u64)p->exe_dir_len + 1 + path.len + 1 > sizeof(full)) return EK_ERR_NOT_FOUND;
+  sp_mem_copy(full, p->exe_dir, p->exe_dir_len);
+  full[p->exe_dir_len] = '/';
+  sp_mem_copy(full + p->exe_dir_len + 1, path.data, path.len);
+  full[p->exe_dir_len + 1 + path.len] = '\0';
+  struct stat st;
+  if (stat(full, &st) != 0) return ek_linux_errno(errno);
   *out = ek_linux_info(ek_path_name(path), &st);
   return EK_OK;
 }

@@ -9,6 +9,13 @@
 #include "ek_build_engine.h"
 #include "../net/ek_serve.c"
 
+typedef struct ek_build_hot_game {
+  const ek_build_program_t *program;
+  const ek_build_game_t *game;
+  ek_build_strs_t objects; // game's own .o/.obj files
+  sp_str_t staged;         // Linux: <out>/obj/<name>_hot.so
+} ek_build_hot_game_t;
+
 typedef struct {
   sp_str_t dir; // the engine's, from build.c's folder: "ek"
   ek_build_strs_t flags;
@@ -21,6 +28,9 @@ typedef struct {
   sp_str_t wine_lib;
   sp_str_t import_dir; // ARM64 import libraries made from Wine's x64 ones (cross builds); empty: Wine's or the SDK's
   bool ready;
+  bool hot; // -hot: hot-reloadable game modules + ek_host
+  sp_str_t host_exe, host_lib, hot_dll_stub;
+  sp_da(ek_build_hot_game_t) hot_games;
 } ek_build_engine_t;
 
 // The DLLs every Windows program links (all of Windows 10 and later).
@@ -33,9 +43,10 @@ static const c8 *const ek_build_windows_libs[] = { "kernel32", "kernelbase", "us
 
 static bool ek_build_plan_game(ek_build_t *b, const ek_build_program_t *p);
 static s32  ek_build_run_game(ek_build_t *b, const ek_build_program_t *p, ek_build_strs_t args);
-static bool ek_build_web_after(ek_build_t *b);
+static bool ek_build_engine_after(ek_build_t *b);
 static const ek_build_program_t *ek_build_find_game(ek_build_t *b, sp_str_t name);
 static s32  ek_build_cmd_serve(ek_build_t *b, ek_build_strs_t args);
+static s32  ek_build_cmd_hot_def(ek_build_t *b, ek_build_strs_t args);
 
 static ek_build_engine_t *ek_build_engine(ek_build_t *b) {
   if (b->engine) return b->engine;
@@ -47,8 +58,10 @@ static ek_build_engine_t *ek_build_engine(ek_build_t *b) {
   if (!e->dir.len) e->dir = EK_S(".");
   b->engine = e;
   b->find = ek_build_find_game;
-  b->after = ek_build_web_after;
+  b->after = ek_build_engine_after;
+  e->hot = ek_build_flag(b, "-hot", "hot-reloadable game module (run watches and rebuilds on save)");
   ek_build_command(b, "serve", "serve the web build (-port N, -no-open)", ek_build_cmd_serve);
+  ek_build_command(b, "_ek_hot_def", SP_NULLPTR, ek_build_cmd_hot_def);
   return e;
 }
 
@@ -322,6 +335,7 @@ static bool ek_build_engine_tools(ek_build_t *b) {
   if (b->target == EK_BUILD_WINDOWS) {
     ok = ek_build_need(b, "lld-link", "it comes with LLVM's lld (often a package called lld)") && ok;
     ok = ek_build_need(b, "llvm-rc", "it comes with LLVM") && ok;
+    if (ek_build_engine(b)->hot) ok = ek_build_need(b, "llvm-nm", "it comes with LLVM") && ok;
   }
   return ok;
 }
@@ -331,6 +345,13 @@ static bool ek_build_plan_engine(ek_build_t *b, ek_build_engine_t *e) {
   if (e->planned == b->builds) return e->ready;
   e->planned = b->builds;
   e->object = e->object_st = e->vendors = e->vendors_st = (sp_str_t){0};
+  e->host_exe = e->host_lib = e->hot_dll_stub = (sp_str_t){0};
+  e->hot_games = sp_da_new(b->mem, ek_build_hot_game_t);
+  if (e->hot && b->target == EK_BUILD_WEB) {
+    EK_ERROR(b, "-hot (hot reload) is for Linux and Windows desktop builds only");
+    e->ready = false;
+    return false;
+  }
   e->compile = ek_build_words(b, EK_BUILD_WARNINGS);
   e->compile_st = ek_build_words(b, EK_BUILD_WARNINGS);
   e->ready = b->target == EK_BUILD_LINUX ? ek_build_plan_linux(b, e) : b->target == EK_BUILD_WINDOWS ? ek_build_plan_windows(b, e)
@@ -596,6 +617,8 @@ static void ek_build_cook_assets(ek_build_t *b, ek_build_engine_t *e, const ek_b
   }
 }
 
+#include "ek_build_hot.c"
+
 static bool ek_build_plan_game(ek_build_t *b, const ek_build_program_t *p) {
   ek_build_engine_t *e = ek_build_engine(b);
   const ek_build_game_t *g = p->user;
@@ -604,15 +627,19 @@ static bool ek_build_plan_game(ek_build_t *b, const ek_build_program_t *p) {
     EK_ERROR(b, "{}: {} isn't there", EK_CSTR(p->name), EK_CSTR(g->source));
     return false;
   }
-  ek_build_strs_t objects = ek_build_game_objects(b, e, g, false);
-  switch (b->target) {
-    case EK_BUILD_LINUX: ek_build_link_linux(b, p, g, objects); break;
-    case EK_BUILD_WINDOWS: ek_build_link_windows(b, e, p, g, objects); break;
-    default:
-      ek_build_link_web(b, p, g, objects, false);
-      // A test runs threaded, in Node.
-      if (!p->test) ek_build_link_web(b, p, g, ek_build_game_objects(b, e, g, true), true);
-      break;
+  if (e->hot && !p->test && !ek_build_is_unity(b, sp_cstr_as_str(g->source))) {
+    ek_build_hot_plan_game(b, e, p, g);
+  } else {
+    ek_build_strs_t objects = ek_build_game_objects(b, e, g, false);
+    switch (b->target) {
+      case EK_BUILD_LINUX: ek_build_link_linux(b, p, g, objects); break;
+      case EK_BUILD_WINDOWS: ek_build_link_windows(b, e, p, g, objects); break;
+      default:
+        ek_build_link_web(b, p, g, objects, false);
+        // A test runs threaded, in Node.
+        if (!p->test) ek_build_link_web(b, p, g, ek_build_game_objects(b, e, g, true), true);
+        break;
+    }
   }
   if (g->dir) ek_build_add_shaders(b, sp_cstr_as_str(g->dir), EK_F(b, "{}/data", EK_STR(b->out)));
   if (g->data && ek_build_is_dir(g->data)) ek_build_add_copy_dir(b, sp_cstr_as_str(g->data), EK_F(b, "{}/data/{}", EK_STR(b->out), EK_CSTR(p->name)));
@@ -621,8 +648,9 @@ static bool ek_build_plan_game(ek_build_t *b, const ek_build_program_t *p) {
 }
 
 // The page reads these: the games there are, the files to preload, and what the wasm files were linked with.
-static bool ek_build_web_after(ek_build_t *b) {
+static bool ek_build_engine_after(ek_build_t *b) {
   ek_build_engine_t *e = ek_build_engine(b);
+  if (!ek_build_hot_publish(b, e)) return false;
   if (b->target != EK_BUILD_WEB || e->planned != b->builds) return true;
   sp_io_dyn_mem_writer_t samples, manifest;
   sp_io_dyn_mem_writer_init(b->mem, &samples);
@@ -694,6 +722,8 @@ static s32 ek_build_run_wine(ek_build_t *b, ek_build_strs_t args) {
 }
 
 static s32 ek_build_run_game(ek_build_t *b, const ek_build_program_t *p, ek_build_strs_t args) {
+  ek_build_engine_t *e = ek_build_engine(b);
+  const ek_build_game_t *g = p->user;
   if (b->target == EK_BUILD_WEB) {
     // Arguments (EK_PERF=1) become the page's query: there they are its environment variables.
     sp_str_t query = EK_F(b, "?sample={}", EK_CSTR(p->name));
@@ -704,6 +734,13 @@ static s32 ek_build_run_game(ek_build_t *b, const ek_build_program_t *p, ek_buil
     EK_ERROR(b, "{} is built for {} Windows, and this machine can't run it: copy {} to such a PC", EK_CSTR(p->name),
              EK_CSTR(b->arch == EK_BUILD_ARM64 ? "ARM64" : "x64"), EK_STR(b->out));
     return 1;
+  }
+  if (e->hot) {
+    if (p->test || ek_build_is_unity(b, sp_cstr_as_str(g->source))) {
+      EK_ERROR(b, "{} includes ek_engine.c directly and can't be hot-reloaded", EK_CSTR(p->name));
+      return 1;
+    }
+    return ek_build_run_hot(b, e, p, g, args);
   }
   ek_build_strs_t command = ek_build_list(b);
   sp_da_push(command, EK_F(b, "{}/{}", EK_STR(b->root), EK_STR(ek_build_program_path(b, p))));

@@ -301,6 +301,7 @@ void     ek_ui_draw_default(ek_t *e, const ek_ui_draw_item_t *item);
 // Themes and scopes
 
 void                 ek_ui_set_theme(ek_ui_t *ui, const ek_ui_theme_t *theme); // the base theme
+void                 ek_ui_clear_base_skin(ek_ui_t *ui); // hot reload: clear persistent game skin pointer
 const ek_ui_theme_t *ek_ui_theme(ek_ui_t *ui);                                 // the current one (scopes included)
 void                 ek_ui_theme_push(ek_ui_t *ui, const ek_ui_theme_t *theme);
 void                 ek_ui_theme_pop(ek_ui_t *ui);

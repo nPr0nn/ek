@@ -54,6 +54,30 @@ static void test_arena(u32 *failures) {
   CHECK(ek_arena_pos(a) == floor);
   CHECK(ek_arena_push(a, 1, 1) == bytes);
 
+  // Snapshot and restore (live loop): preserves aligned structs across mutations and later pushes.
+  ek_arena_clear(a);
+  u8 *b1 = ek_arena_push(a, 3, 1);
+  b1[0] = 0x11; b1[1] = 0x22; b1[2] = 0x33;
+  u64 *v1 = EK_PUSH(a, u64); // leaves alignment padding between b1 and v1 (tests ASan unpoison)
+  *v1 = 0xCAFEBABE12345678ull;
+  ek_arena_t *snap = ek_arena_create(EK_MB(1));
+  CHECK(snap != NULL);
+  u64 snap_pos = 0, snap_len = 0;
+  u8 *snap_bytes = NULL;
+  if (snap) {
+    CHECK(ek_arena_snapshot(a, snap, &snap_pos, &snap_bytes, &snap_len));
+    b1[0] = 0x99;
+    *v1 = 0;
+    u8 *extra = ek_arena_push(a, EK_KB(128), 64);
+    extra[0] = 0xFF;
+    CHECK(ek_arena_pos(a) > snap_pos);
+    CHECK(ek_arena_restore(a, snap_pos, snap_bytes, snap_len));
+    CHECK(ek_arena_pos(a) == snap_pos);
+    CHECK(b1[0] == 0x11 && b1[1] == 0x22 && b1[2] == 0x33);
+    CHECK(*v1 == 0xCAFEBABE12345678ull);
+    ek_arena_destroy(snap);
+  }
+
   ek_arena_destroy(a);
 }
 
