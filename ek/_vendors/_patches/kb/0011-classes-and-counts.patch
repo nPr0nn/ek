@@ -1,0 +1,27 @@
+--- a/kb_text_shape.h
++++ b/kb_text_shape.h
+@@ -16772,6 +16772,13 @@
+       {
+         kbts__feature_variation_record *Records = KBTS__POINTER_AFTER(kbts__feature_variation_record, FeatureVariations);
+ 
++        // ek patch 0011: the count is 32-bit; the records must fit in the table (the loop ran 4 billion times).
++        if((kbts_un)(Context->BoundsEnd - (char *)Records) / sizeof(kbts__feature_variation_record) < FeatureVariations_RecordCount)
++        {
++          Context->Error = 1;
++          FeatureVariations_RecordCount = 0;
++        }
++
+         KBTS__FOR(VariationIndex, 0, FeatureVariations_RecordCount)
+         {
+           kbts__feature_variation_record *Record = &Records[VariationIndex];
+@@ -18599,6 +18606,10 @@
+     {
+       kbts_u16 *ClassDefBase = KBTS__POINTER_OFFSET(kbts_u16, Gdef, Gdef_ClassDefinitionOffset);
+       Result.Class = kbts__GlyphClassFromTable(ClassDefBase, Id).Class;
++      if(Result.Class > KBTS__GLYPH_CLASS_COMPONENT) // ek patch 0011: GDEF defines classes 1..4; others are none
++      {
++        Result.Class = 0;
++      }
+     }
+ 
+     if(Gdef_MarkAttachmentClassDefinitionOffset &&

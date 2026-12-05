@@ -1,0 +1,29 @@
+--- a/kb_text_shape.h
++++ b/kb_text_shape.h
+@@ -17207,7 +17207,8 @@
+             if(kbts__ByteSwapArray16Context(Context, Backtrack, BacktrackCount))
+             {
+               kbts_un InputCount;
+-              if(kbts__ByteSwap16InPlaceContext(Context, &Backtrack[BacktrackCount], &InputCount))
++              if(kbts__ByteSwap16InPlaceContext(Context, &Backtrack[BacktrackCount], &InputCount) &&
++                 (InputCount || (Context->Error = 1, 0))) // ek patch 0010: the input counts its first glyph: >= 1
+               {
+                 kbts_u16 *Input = Backtrack + BacktrackCount + 1;
+                 if(kbts__ByteSwapArray16Context(Context, Input, InputCount))
+@@ -18568,9 +18569,14 @@
+       Result = KBTS__POINTER_OFFSET(void, Header, Table->OffsetFromStartOfFile);
+       *TableEnd = KBTS__POINTER_OFFSET(char, Result, TableLength);
+     }
+-    else if(Error)
++    else
+     {
+-      *Error = KBTS_LOAD_FONT_ERROR_INVALID_FONT;
++      // ek patch 0010: shorter than its header: dropped, or the shaper reads the header anyway (GSUB, GPOS).
++      Table->Length = 0;
++      if(Error)
++      {
++        *Error = KBTS_LOAD_FONT_ERROR_INVALID_FONT;
++      }
+     }
+   }
+ 

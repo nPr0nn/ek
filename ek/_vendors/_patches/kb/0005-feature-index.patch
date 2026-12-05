@@ -1,0 +1,18 @@
+--- a/kb_text_shape.h
++++ b/kb_text_shape.h
+@@ -15975,6 +15975,15 @@
+   kbts__feature_record *Record = &Records[Index];
+ 
+   kbts__feature_pointer Result;
++  // ek patch 0005: langsys tables name features by index, never checked against the list: past its end, an empty
++  // feature (tag 0, no lookups).
++  if(Index >= kbts__ReadU16Unaligned(&List->Count))
++  {
++    static const kbts_u16 EmptyFeature[2] = {0, 0};
++    Result.Tag = 0;
++    Result.Feature = (kbts__feature *)(void *)EmptyFeature;
++    return Result;
++  }
+   Result.Tag = kbts__ReadU32Unaligned(&Record->Tag);
+   Result.Feature = KBTS__POINTER_OFFSET(kbts__feature, List, kbts__ReadU16Unaligned(&Record->Offset));
+   return Result;

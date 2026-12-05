@@ -1,0 +1,212 @@
+--- a/kb_text_shape.h
++++ b/kb_text_shape.h
+@@ -15557,7 +15557,11 @@
+ {
+   kbts_s32 Result;
+ 
+-  if(X <= -1.0f)
++  if(X != X) // ek patch 0001: NaN (a zero-length avar segment) maps to the default
++  {
++    Result = 0;
++  }
++  else if(X <= -1.0f)
+   {
+     Result = 0xC000;
+   }
+@@ -15595,28 +15599,49 @@
+     kbts__region_axis_coordinates *RegionAxisCoordinates = KBTS__POINTER_AFTER(kbts__region_axis_coordinates, VariationRegionList);
+     kbts_un AxisCount = kbts__ReadU16Unaligned(&VariationRegionList->AxisCount);
+ 
+-    kbts__item_variation_data *ItemVariationData = KBTS__POINTER_OFFSET(kbts__item_variation_data, Store, kbts__ReadU32Unaligned(&Store_ItemVariationDataOffsets[DeltaSetOuterIndex]));
++    // ek patch 0001: the indices come from other tables (device tables, HVAR, MVAR), so check them against the store
++    // before following them; rows with LONG_WORDS (0x8000 in WordDeltaCount) hold 32-bit and 16-bit deltas.
++    kbts_un RegionCount = kbts__ReadU16Unaligned(&VariationRegionList->RegionCount);
++    kbts_un ItemVariationDataCount = kbts__ReadU16Unaligned(kbts__item_variation_store_ItemVariationDataCount(Store));
++    kbts_un ItemVariationDataOffset = (DeltaSetOuterIndex < ItemVariationDataCount) ? kbts__ReadU32Unaligned(&Store_ItemVariationDataOffsets[DeltaSetOuterIndex]) : 0;
++    if(!ItemVariationDataOffset)
++    {
++      return 0;
++    }
++
++    kbts__item_variation_data *ItemVariationData = KBTS__POINTER_OFFSET(kbts__item_variation_data, Store, ItemVariationDataOffset);
+     kbts_un RegionIndexCount = kbts__ReadU16Unaligned(&ItemVariationData->RegionIndexCount);
+-    kbts_un WordDeltaCount = kbts__ReadU16Unaligned(&ItemVariationData->WordDeltaCount);
++    kbts_un RawWordDeltaCount = kbts__ReadU16Unaligned(&ItemVariationData->WordDeltaCount);
++    kbts_un LongWords = RawWordDeltaCount & 0x8000;
++    kbts_un WordDeltaCount = RawWordDeltaCount & 0x7FFF;
++    if((DeltaSetInnerIndex >= kbts__ReadU16Unaligned(&ItemVariationData->ItemCount)) || (WordDeltaCount > RegionIndexCount))
++    {
++      return 0;
++    }
+ 
+     kbts_u16 *RegionIndices = KBTS__POINTER_AFTER(kbts_u16, ItemVariationData);
+     char *Deltas = (char *)(RegionIndices + RegionIndexCount);
+-    kbts_s16 *WordDeltas = (kbts_s16 *)(Deltas + DeltaSetInnerIndex * (WordDeltaCount + RegionIndexCount));
+-    kbts_s8 *HalfWordDeltas = (kbts_s8 *)(WordDeltas + WordDeltaCount);
++    kbts_un RowSize = LongWords ? 2 * (WordDeltaCount + RegionIndexCount) : (WordDeltaCount + RegionIndexCount);
++    char *Row = Deltas + DeltaSetInnerIndex * RowSize;
+ 
+     KBTS__FOR(RegionIndexIndex, 0, RegionIndexCount)
+     {
+       kbts_un RegionIndex = kbts__ReadU16Unaligned(&RegionIndices[RegionIndexIndex]);
++      if(RegionIndex >= RegionCount)
++      {
++        continue;
++      }
+       kbts__region_axis_coordinates *RegionCoords = &RegionAxisCoordinates[RegionIndex * AxisCount];
+ 
+       float RegionDelta = 0;
+       if(RegionIndexIndex < WordDeltaCount)
+       {
+-        RegionDelta = (float)kbts__ReadS16Unaligned(&WordDeltas[RegionIndexIndex]);
++        RegionDelta = LongWords ? (float)(kbts_s32)kbts__ReadU32Unaligned((kbts_u32 *)Row + RegionIndexIndex) : (float)kbts__ReadS16Unaligned((kbts_s16 *)Row + RegionIndexIndex);
+       }
+       else
+       {
+-        RegionDelta = (float)HalfWordDeltas[RegionIndexIndex - WordDeltaCount];
++        kbts_un HalfIndex = RegionIndexIndex - WordDeltaCount;
++        RegionDelta = LongWords ? (float)kbts__ReadS16Unaligned((kbts_s16 *)(Row + 4 * WordDeltaCount) + HalfIndex) : (float)(kbts_s8)Row[2 * WordDeltaCount + HalfIndex];
+       }
+ 
+       float RegionFactor = 1;
+@@ -16177,6 +16202,10 @@
+   char *BoundsEnd;
+ 
+   int Error;
++
++  // ek patch 0001: the item variation stores read (GDEF, HVAR, VVAR, MVAR).
++  struct kbts__item_variation_store *VariationStores[4];
++  kbts_un VariationStoreCount;
+ } kbts__byteswap_context;
+ 
+ typedef struct kbts__bounds
+@@ -16961,6 +16990,16 @@
+ {
+   if(!kbts__AddressIsMarked(Context, Store))
+   {
++    // ek patch 0001: remembered, to check its regions' axes against fvar once every table is read.
++    if(Context->VariationStoreCount < KBTS__ARRAY_LENGTH(Context->VariationStores))
++    {
++      Context->VariationStores[Context->VariationStoreCount++] = Store;
++    }
++    else
++    {
++      Context->Error = 1;
++    }
++
+     kbts_u32 *Store_VariationRegionListOffset = kbts__item_variation_store_VariationRegionListOffset(Store);
+     kbts_u16 *Store_ItemVariationDataCount = kbts__item_variation_store_ItemVariationDataCount(Store);
+     kbts_u32 *Store_ItemVariationDataOffsets = kbts__item_variation_store_ItemVariationDataOffsets(Store);
+@@ -17000,19 +17039,38 @@
+                 kbts_un Data_RegionIndexCount = kbts__ReadU16Unaligned(&Data->RegionIndexCount);
+                 if(kbts__ByteSwapArray16Context(Context, RegionIndices, Data_RegionIndexCount))
+                 {
+-                  // From the Microsoft docs:
+-                  //   The LONG_WORDS flag should only be used in top-level tables that include
+-                  //   32-bit values that can be variable - currently, only the COLR table.
+-                  // As such, we do not care about (Data->WordDeltaCount & 0x8000).
+-
+-                  kbts_un WordDeltaCount = kbts__ReadU16Unaligned(&Data->WordDeltaCount) & 0x7FFF;
++                  // ek patch 0001: LONG_WORDS (0x8000) rows hold 32-bit words and 16-bit half words (fonts use it in
++                  // HVAR too), the half words are checked as well as the words, and there are never more words than
++                  // regions.
++                  kbts_un RawWordDeltaCount = kbts__ReadU16Unaligned(&Data->WordDeltaCount);
++                  kbts_un LongWords = RawWordDeltaCount & 0x8000;
++                  kbts_un WordDeltaCount = RawWordDeltaCount & 0x7FFF;
++                  if(WordDeltaCount > Data_RegionIndexCount)
++                  {
++                    Context->Error = 1;
++                    break;
++                  }
++                  kbts_un HalfWordCount = Data_RegionIndexCount - WordDeltaCount;
+ 
+                   char *DeltaRow = (char *)(RegionIndices + Data_RegionIndexCount);
+-                  kbts_un DeltaRowSize = Data_RegionIndexCount + WordDeltaCount;
++                  kbts_un DeltaRowSize = LongWords ? 2 * (Data_RegionIndexCount + WordDeltaCount) : (Data_RegionIndexCount + WordDeltaCount);
+                   kbts_un Data_ItemCount = kbts__ReadU16Unaligned(&Data->ItemCount);
+                   KBTS__FOR(DataItemIndex, 0, Data_ItemCount)
+                   {
+-                    if(!kbts__ByteSwapArray16Context(Context, (kbts_u16 *)DeltaRow, WordDeltaCount))
++                    if(LongWords)
++                    {
++                      kbts__ByteSwapArray32Context(Context, (kbts_u32 *)DeltaRow, WordDeltaCount);
++                      kbts__ByteSwapArray16Context(Context, (kbts_u16 *)(DeltaRow + 4 * WordDeltaCount), HalfWordCount);
++                    }
++                    else
++                    {
++                      kbts__ByteSwapArray16Context(Context, (kbts_u16 *)DeltaRow, WordDeltaCount);
++                      if(HalfWordCount)
++                      {
++                        kbts__MarkOkToReadContext(Context, DeltaRow + 2 * WordDeltaCount, HalfWordCount);
++                      }
++                    }
++                    if(Context->Error)
+                     {
+                       break;
+                     }
+@@ -29356,6 +29414,16 @@
+             goto InvalidFont;
+           }
+ 
++          // ek patch 0001: kb keeps normalized coordinates in arrays of KBTS__MAX_VARIATION_AXIS_COUNT, and reads axis
++          // records as 20 bytes and instances as at least 4 + 4 * AxisCount: a font that doesn't fit isn't variable.
++          if((AxisCount > KBTS__MAX_VARIATION_AXIS_COUNT) ||
++             (kbts__ReadU16Unaligned(&Fvar->AxisSize) != sizeof(kbts__variation_axis_record)) ||
++             (InstanceSize < (sizeof(kbts__instance_record) + sizeof(kbts__fixed16_16) * AxisCount)))
++          {
++            Header->Tables[KBTS_BLOB_TABLE_ID_FVAR].Length = 0;
++            AxisCount = InstanceCount = 0;
++          }
++
+           KBTS__FOR(AxisIndex, 0, AxisCount)
+           {
+             kbts__variation_axis_record *Axis = &Axes[AxisIndex];
+@@ -29399,11 +29467,23 @@
+           char *At = KBTS__POINTER_AFTER(char, Avar);
+           kbts_un Avar_AxisCount = kbts__ReadU16Unaligned(&Avar->AxisCount);
+ 
++          // ek patch 0001: kb reads one segment map per fvar axis, so avar must have that many, all in the table.
++          kbts__fvar *Fvar = kbts__BlobTableDataType(Header, KBTS_BLOB_TABLE_ID_FVAR, kbts__fvar);
++          if(!Fvar || (Avar_AxisCount != kbts__ReadU16Unaligned(&Fvar->AxisCount)))
++          {
++            Header->Tables[KBTS_BLOB_TABLE_ID_AVAR].Length = 0;
++            Avar_AxisCount = 0;
++          }
++
+           KBTS__FOR(AxisIndex, 0, Avar_AxisCount)
+           {
+             kbts__segment_maps *SegmentMaps = (kbts__segment_maps *)At;
+ 
+-            if((char *)(SegmentMaps + 1) <= TableEnd)
++            if((char *)(SegmentMaps + 1) > TableEnd)
++            {
++              goto InvalidFont;
++            }
++            else
+             {
+               kbts_un SegmentMaps_PositionMapCount;
+               if(kbts__ByteSwap16InPlaceContext(&ByteSwapContext, &SegmentMaps->PositionMapCount, &SegmentMaps_PositionMapCount))
+@@ -29641,6 +29721,23 @@
+       goto InvalidFont;
+     }
+ 
++    // ek patch 0001: a variation store whose regions name more axes than fvar has (or any, without fvar) would read
++    // past the normalized coordinates: its regions are dropped, so its deltas are 0.
++    if(!Result && !ByteSwapContext.Error)
++    {
++      kbts__fvar *Fvar = kbts__BlobTableDataType(Header, KBTS_BLOB_TABLE_ID_FVAR, kbts__fvar);
++      kbts_un FvarAxisCount = Fvar ? kbts__ReadU16Unaligned(&Fvar->AxisCount) : 0;
++      KBTS__FOR(StoreIndex, 0, ByteSwapContext.VariationStoreCount)
++      {
++        kbts__item_variation_store *Store = ByteSwapContext.VariationStores[StoreIndex];
++        kbts__variation_region_list *VariationRegionList = KBTS__POINTER_OFFSET(kbts__variation_region_list, Store, kbts__ReadU32Unaligned(kbts__item_variation_store_VariationRegionListOffset(Store)));
++        if(kbts__ReadU16Unaligned(&VariationRegionList->AxisCount) > FvarAxisCount)
++        {
++          kbts__WriteU16Unaligned(&VariationRegionList->RegionCount, 0);
++        }
++      }
++    }
++
+     // At this point, we are done byteswapping the file, so we can start reusing scratch memory.
+ 
+     // Bake our own data.

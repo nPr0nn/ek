@@ -1,0 +1,25 @@
+--- a/kb_text_shape.h
++++ b/kb_text_shape.h
+@@ -29472,6 +29472,22 @@
+             kbts__ByteSwapArray16Context(&ByteSwapContext, &Axis->Flags, 2);
+           }
+ 
++          // ek patch 0003: normalizing divides by (default - min) and (max - default): every axis must have
++          // min <= default <= max, or the font isn't variable.
++          KBTS__FOR(AxisIndex, 0, AxisCount)
++          {
++            kbts__variation_axis_record *Axis = &Axes[AxisIndex];
++            kbts_s32 Min = (kbts_s32)kbts__ReadU32Unaligned((kbts_u32 *)&Axis->MinValue);
++            kbts_s32 Default = (kbts_s32)kbts__ReadU32Unaligned((kbts_u32 *)&Axis->DefaultValue);
++            kbts_s32 Max = (kbts_s32)kbts__ReadU32Unaligned((kbts_u32 *)&Axis->MaxValue);
++            if(!ByteSwapContext.Error && ((Min > Default) || (Default > Max)))
++            {
++              Header->Tables[KBTS_BLOB_TABLE_ID_FVAR].Length = 0;
++              InstanceCount = 0;
++              break;
++            }
++          }
++
+           kbts_b32 InstancesContainPostscriptNameId = (InstanceSize >= (sizeof(kbts__instance_record) + sizeof(kbts__fixed16_16) * AxisCount + sizeof(kbts_u16)));
+ 
+           KBTS__FOR(InstanceIndex, 0, InstanceCount)

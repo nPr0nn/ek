@@ -1,0 +1,29 @@
+--- a/kb_text_shape.h
++++ b/kb_text_shape.h
+@@ -15924,11 +15924,14 @@
+   {
+     kbts_u16 MarkFilteringSetIndex = kbts__ReadU16Unaligned(&Result.SubtableOffsets[Result.SubtableCount]);
+ 
+-    if(Gdef && kbts__ReadU16Unaligned(&Gdef->MarkGlyphSetsDefinitionOffset))
++    // ek patch 0015: GDEF before 1.2 has no mark glyph sets (the field was read past the header), and only format 1's
++    // coverage offsets were checked.
++    if(Gdef && (kbts__ReadU16Unaligned(&Gdef->Minor) >= 2) && kbts__ReadU16Unaligned(&Gdef->MarkGlyphSetsDefinitionOffset))
+     {
+       kbts__mark_glyph_sets *MarkGlyphSets = KBTS__POINTER_OFFSET(kbts__mark_glyph_sets, Gdef, kbts__ReadU16Unaligned(&Gdef->MarkGlyphSetsDefinitionOffset));
+ 
+-      if(kbts__ReadU16Unaligned(&MarkGlyphSets->MarkGlyphSetCount) > MarkFilteringSetIndex)
++      if((kbts__ReadU16Unaligned(&MarkGlyphSets->Format) == 1) &&
++         (kbts__ReadU16Unaligned(&MarkGlyphSets->MarkGlyphSetCount) > MarkFilteringSetIndex))
+       {
+         kbts_u32 *CoverageOffsets = KBTS__POINTER_AFTER(kbts_u32, MarkGlyphSets);
+         kbts_un CoverageOffset = kbts__ReadU32Unaligned(&CoverageOffsets[MarkFilteringSetIndex]);
+@@ -24218,7 +24221,8 @@
+         // However, the PREF flag is also used to find the syllable base again in EndCluster,
+         // so we have to be precise with it.
+         Scratch[1] = *Glyph;
+-        if(kbts__WouldSubstitute(Scratchpad, Config, Storage, LookupList, Frames, Pref, 0, Scratch, 2))
++        if(LastGlyph && // ek patch 0015: a font whose pref matches after the empty first slot attached it to no glyph
++           kbts__WouldSubstitute(Scratchpad, Config, Storage, LookupList, Frames, Pref, 0, Scratch, 2))
+         {
+           LastGlyph->Flags |= KBTS_GLYPH_FLAG_PREF;
+           Glyph->Flags |= KBTS_GLYPH_FLAG_PREF;

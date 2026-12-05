@@ -1,0 +1,21 @@
+--- a/kb_text_shape.h
++++ b/kb_text_shape.h
+@@ -17647,7 +17647,7 @@
+   kbts_b32 Result = 1;
+   kbts_u16 Class = Glyph->Classes.Class;
+ 
+-  if(Class && (Lookup->Flags & (1 << Class)))
++  if(Class && (Class < 16) && (Lookup->Flags & (1u << Class))) // ek patch 0008: GDEF classes are any u16
+   {
+     Result = 0;
+   }
+@@ -28916,7 +28916,8 @@
+         kbts_un GlyphId = ClassDef_StartGlyphId + GlyphIndex;
+         kbts_un GlyphClass = kbts__ReadU16Unaligned(&GlyphClasses[GlyphIndex]);
+ 
+-        if((GlyphId >= (ClassesIncludedLength * 64)) ||
++        // ek patch 0008: the class's range is tested, as for format 2 (GlyphId was tested: a class past the array read past it).
++        if((GlyphClass >= (ClassesIncludedLength * 64)) ||
+            (ClassesIncluded[GlyphClass / 64] & (1ull << (GlyphClass % 64))))
+         {
+           if(GlyphId < GlyphCount)

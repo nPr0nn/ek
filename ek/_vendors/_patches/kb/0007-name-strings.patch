@@ -1,0 +1,21 @@
+--- a/kb_text_shape.h
++++ b/kb_text_shape.h
+@@ -29478,6 +29478,18 @@
+           if(kbts__ByteSwapArray16Context(&ByteSwapContext, &NameRecords->PlatformId, Name_Count * 6))
+           {
+             kbts__MarkOkToReadContext(&ByteSwapContext, NameRecords + Name_Count, TableEnd - (char *)(NameRecords + Name_Count));
++
++            // ek patch 0007: a string that isn't inside the table is read as empty.
++            kbts_un TableLength = (kbts_un)(TableEnd - (char *)Name);
++            kbts_un StringStorageOffset = kbts__ReadU16Unaligned(&Name->StringStorageOffset);
++            KBTS__FOR(RecordIndex, 0, Name_Count)
++            {
++              kbts__name_record *Record = &NameRecords[RecordIndex];
++              if((StringStorageOffset + kbts__ReadU16Unaligned(&Record->StringOffset) + kbts__ReadU16Unaligned(&Record->Length)) > TableLength)
++              {
++                kbts__WriteU16Unaligned(&Record->Length, 0);
++              }
++            }
+           }
+         }
+ 

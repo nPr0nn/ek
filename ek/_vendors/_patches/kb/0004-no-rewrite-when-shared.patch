@@ -1,0 +1,184 @@
+--- a/kb_text_shape.h
++++ b/kb_text_shape.h
+@@ -705,9 +705,9 @@
+                                              kbts_direction RunDirection, kbts_s16 *VariationVectorNormalized, kbts_glyph_iterator *Output)
+             [RunDirection] is the direction of the specific run being shaped.
+ 
+-            [VariationVectorNormalized], if it exists, is at least as big as the number
+-            of variation axes in [Scratchpad]'s font. You can get a normalized variation
+-            vector from kbts_NormalizeVariationVector.
++            [VariationVectorNormalized], if it exists, holds KBTS__MAX_VARIATION_AXIS_COUNT
++            coordinates, 0 past the variation axes in [Scratchpad]'s font (ek patch 0004).
++            You can get a normalized variation vector from kbts_NormalizeVariationVector.
+ 
+             If the [return value] is KBTS_SHAPE_ERROR_NONE, then the shaping operation
+             completed successfully.
+@@ -15602,6 +15602,11 @@
+     // ek patch 0001: the indices come from other tables (device tables, HVAR, MVAR), so check them against the store
+     // before following them; rows with LONG_WORDS (0x8000 in WordDeltaCount) hold 32-bit and 16-bit deltas.
+     kbts_un RegionCount = kbts__ReadU16Unaligned(&VariationRegionList->RegionCount);
++    // ek patch 0004: normalized vectors hold KBTS__MAX_VARIATION_AXIS_COUNT coordinates (0 past the font's axes).
++    if(AxisCount > KBTS__MAX_VARIATION_AXIS_COUNT)
++    {
++      return 0;
++    }
+     kbts_un ItemVariationDataCount = kbts__ReadU16Unaligned(kbts__item_variation_store_ItemVariationDataCount(Store));
+     kbts_un ItemVariationDataOffset = (DeltaSetOuterIndex < ItemVariationDataCount) ? kbts__ReadU32Unaligned(&Store_ItemVariationDataOffsets[DeltaSetOuterIndex]) : 0;
+     if(!ItemVariationDataOffset)
+@@ -16206,9 +16211,6 @@
+ 
+   int Error;
+ 
+-  // ek patch 0001: the item variation stores read (GDEF, HVAR, VVAR, MVAR).
+-  struct kbts__item_variation_store *VariationStores[4];
+-  kbts_un VariationStoreCount;
+ } kbts__byteswap_context;
+ 
+ typedef struct kbts__bounds
+@@ -16301,6 +16303,18 @@
+   return Result;
+ }
+ 
++// ek patch 0004: whether the byte at Pointer (in bounds) has been checked.
++static kbts_b32 kbts__AddressBitIsMarked(kbts__byteswap_context *Context, void *Pointer)
++{
++  kbts_b32 Result = 0;
++  if(((char *)Pointer >= Context->BoundsStart) && ((char *)Pointer < Context->BoundsEnd))
++  {
++    kbts_un Offset = (kbts_un)((char *)Pointer - (Context->FileBase + sizeof(kbts_blob_header)));
++    Result = (Context->MarkedBytesBitfield[Offset / 32] >> (Offset % 32)) & 1;
++  }
++  return Result;
++}
++
+ static kbts_b32 kbts__SpanIsInBounds(kbts__byteswap_context *Context, void *Start, void *End)
+ {
+   kbts_b32 Result = (Start <= End) &&
+@@ -16554,12 +16568,31 @@
+ static void kbts__ByteSwapFeature(kbts__byteswap_context *Context, kbts_un OnePastLastLookupIndex, kbts__feature *Feature)
+ {
+   kbts_u16 *LookupIndices = KBTS__POINTER_AFTER(kbts_u16, Feature);
++  // ek patch 0004: a feature checked again over bytes already checked as something else (kbts__AddressIsMarked) may
++  // not rewrite them, which belong to that too: there, it must already be clipped and sorted, or the font is broken.
++  kbts_b32 HeaderChecked = kbts__AddressBitIsMarked(Context, &Feature->LookupIndexCount);
+   if(!kbts__AddressIsMarked(Context, Feature, KBTS__MARK(KBTS__MARK_FEATURE, OnePastLastLookupIndex)) &&
+      kbts__ByteSwapArray16Context(Context, &Feature->FeatureParamsOffset, 2))
+   {
+     kbts_un Feature_LookupIndexCount = kbts__ReadU16Unaligned(&Feature->LookupIndexCount);
++    kbts_b32 IndicesChecked = Feature_LookupIndexCount && kbts__AddressBitIsMarked(Context, LookupIndices);
+     if(kbts__ByteSwapArray16Context(Context, LookupIndices, Feature_LookupIndexCount))
+     {
++      if(IndicesChecked)
++      {
++        KBTS__FOR(LookupIndexIndex, 0, Feature_LookupIndexCount)
++        {
++          kbts_un LookupIndex = kbts__ReadU16Unaligned(&LookupIndices[LookupIndexIndex]);
++          if((LookupIndex >= OnePastLastLookupIndex) ||
++             (LookupIndexIndex && (kbts__ReadU16Unaligned(&LookupIndices[LookupIndexIndex - 1]) > LookupIndex)))
++          {
++            Context->Error = 1;
++          }
++        }
++
++        return;
++      }
++
+       // Clip out-of-bounds lookup indices.
+       kbts_un ValidLookupIndexCount = 0;
+       KBTS__FOR(LookupIndexIndex, 0, Feature_LookupIndexCount)
+@@ -16596,7 +16629,17 @@
+       }
+       #endif
+ 
+-      kbts__WriteU16Unaligned_(&Feature->LookupIndexCount, (kbts_u16)ValidLookupIndexCount);
++      if(ValidLookupIndexCount != Feature_LookupIndexCount)
++      {
++        if(HeaderChecked)
++        {
++          Context->Error = 1;
++        }
++        else
++        {
++          kbts__WriteU16Unaligned_(&Feature->LookupIndexCount, (kbts_u16)ValidLookupIndexCount);
++        }
++      }
+     }
+   }
+ }
+@@ -17025,15 +17068,6 @@
+ {
+   if(!kbts__AddressIsMarked(Context, Store, KBTS__MARK_ITEM_VARIATION_STORE))
+   {
+-    // ek patch 0001: remembered, to check its regions' axes against fvar once every table is read.
+-    if(Context->VariationStoreCount < KBTS__ARRAY_LENGTH(Context->VariationStores))
+-    {
+-      Context->VariationStores[Context->VariationStoreCount++] = Store;
+-    }
+-    else
+-    {
+-      Context->Error = 1;
+-    }
+ 
+     kbts_u32 *Store_VariationRegionListOffset = kbts__item_variation_store_VariationRegionListOffset(Store);
+     kbts_u16 *Store_ItemVariationDataCount = kbts__item_variation_store_ItemVariationDataCount(Store);
+@@ -25123,7 +25157,7 @@
+       AxisCount = (kbts_un)AxisCountS;
+     }
+ 
+-    kbts_s16 VariationVectorNormalized[KBTS__MAX_VARIATION_AXIS_COUNT];
++    kbts_s16 VariationVectorNormalized[KBTS__MAX_VARIATION_AXIS_COUNT] = {0}; // ek patch 0004: 0 past the font's axes
+     kbts_NormalizeVariationVector(Font, VariationVector, VariationVectorNormalized);
+ 
+     kbts__murmur_state Murmur;
+@@ -26160,7 +26194,7 @@
+           // @Hardcoded
+           if(kbts__ReadU16Unaligned(&VariationRegionList->AxisCount) <= 64)
+           {
+-            kbts_s16 VariationVectorNormalized[64];
++            kbts_s16 VariationVectorNormalized[64] = {0}; // ek patch 0004: 0 past the font's axes
+             kbts_NormalizeVariationVector(Font, VariationVector, (kbts_s16 *)VariationVectorNormalized);
+ 
+             Result = kbts__ItemVariationStoreDelta(Store, kbts__ReadU16Unaligned(&FoundValueRecord->DeltaSetOuterIndex), kbts__ReadU16Unaligned(&FoundValueRecord->DeltaSetInnerIndex), VariationVectorNormalized);
+@@ -28297,13 +28331,17 @@
+         {
+           int AxisCount;
+           kbts_GetVariationInfo(RunFontInfo->Font, &AxisCount, 0);
+-          RunFontInfo->VariationVectorNormalized = kbts__PushArray(&Context->ScratchArena, kbts_s16, AxisCount);
++          // ek patch 0004: KBTS__MAX_VARIATION_AXIS_COUNT coordinates, 0 past the font's axes (variation stores may
++          // name more axes than fvar).
++          (void)AxisCount;
++          RunFontInfo->VariationVectorNormalized = kbts__PushArray(&Context->ScratchArena, kbts_s16, KBTS__MAX_VARIATION_AXIS_COUNT);
+           if(!RunFontInfo->VariationVectorNormalized)
+           {
+             Context->Error |= KBTS_SHAPE_ERROR_OUT_OF_MEMORY;
+ 
+             return 0;
+           }
++          KBTS_MEMSET(RunFontInfo->VariationVectorNormalized, 0, sizeof(kbts_s16) * KBTS__MAX_VARIATION_AXIS_COUNT);
+ 
+           kbts_NormalizeVariationVector(RunFontInfo->Font, RunFontInfo->VariationVector, RunFontInfo->VariationVectorNormalized);
+         }
+@@ -29776,23 +29814,6 @@
+       goto InvalidFont;
+     }
+ 
+-    // ek patch 0001: a variation store whose regions name more axes than fvar has (or any, without fvar) would read
+-    // past the normalized coordinates: its regions are dropped, so its deltas are 0.
+-    if(!Result && !ByteSwapContext.Error)
+-    {
+-      kbts__fvar *Fvar = kbts__BlobTableDataType(Header, KBTS_BLOB_TABLE_ID_FVAR, kbts__fvar);
+-      kbts_un FvarAxisCount = Fvar ? kbts__ReadU16Unaligned(&Fvar->AxisCount) : 0;
+-      KBTS__FOR(StoreIndex, 0, ByteSwapContext.VariationStoreCount)
+-      {
+-        kbts__item_variation_store *Store = ByteSwapContext.VariationStores[StoreIndex];
+-        kbts__variation_region_list *VariationRegionList = KBTS__POINTER_OFFSET(kbts__variation_region_list, Store, kbts__ReadU32Unaligned(kbts__item_variation_store_VariationRegionListOffset(Store)));
+-        if(kbts__ReadU16Unaligned(&VariationRegionList->AxisCount) > FvarAxisCount)
+-        {
+-          kbts__WriteU16Unaligned(&VariationRegionList->RegionCount, 0);
+-        }
+-      }
+-    }
+-
+     // At this point, we are done byteswapping the file, so we can start reusing scratch memory.
+ 
+     // Bake our own data.

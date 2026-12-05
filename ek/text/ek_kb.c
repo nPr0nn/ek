@@ -22,11 +22,27 @@ typedef struct {
   kbts_font font;
 } ek_kb_font_t;
 
+// kb checks the font as it copies the tables it uses into its blob (on arena); its scratch memory (5 bytes per byte of
+// the blob) comes from a scratch arena.
 static ek_kb_font_t *ek_kb_font_open(ek_arena_t *arena, u8 *data, u64 size) {
   if (size > 0x7FFFFFFFu) return NULL;
   ek_kb_font_t *f = EK_PUSH(arena, ek_kb_font_t);
-  f->font = kbts_FontFromMemory(data, (int)size, 0, ek_kb_arena_allocator, arena);
-  return kbts_FontIsValid(&f->font) ? f : NULL;
+  kbts_load_font_state state = {0};
+  int scratch_size = 0, output_size = 0;
+  if (kbts_LoadFont(&f->font, &state, data, (int)size, 0, &scratch_size, &output_size) !=
+      KBTS_LOAD_FONT_ERROR_NEED_TO_CREATE_BLOB) {
+    return NULL;
+  }
+  ek_temp_t t = ek_scratch_begin(arena);
+  void *scratch = ek_arena_try_push(t.arena, (u64)scratch_size, 16, false);
+  void *output = ek_arena_try_push(arena, (u64)output_size, 16, false);
+  kbts_load_font_error error = scratch && output ? kbts_PlaceBlob(&f->font, &state, scratch, output)
+                                                 : KBTS_LOAD_FONT_ERROR_OUT_OF_MEMORY;
+  ek_temp_end(t);
+  if (error != KBTS_LOAD_FONT_ERROR_NONE || !kbts_FontIsValid(&f->font)) return NULL;
+  f->font.Allocator = ek_kb_arena_allocator; // as kbts_FontFromMemory leaves it (kbts_FreeFont frees through it)
+  f->font.AllocatorData = arena;
+  return f;
 }
 
 typedef struct {

@@ -1,0 +1,195 @@
+--- a/kb_text_shape.h
++++ b/kb_text_shape.h
+@@ -16070,6 +16070,10 @@
+ 
+ static kbts__chained_sequence_rule_set *kbts__GetChainedClassSequenceRuleSet(kbts__chained_sequence_context_2 *Context, kbts_un Index)
+ {
++  if(Index >= kbts__ReadU16Unaligned(&Context->ChainedClassSequenceRuleSetCount)) // ek patch 0014: classes are any u16
++  {
++    return 0;
++  }
+   kbts_u16 *Offsets = (kbts_u16 *)(Context + 1);
+   kbts_u16 Offset = kbts__ReadU16Unaligned(&Offsets[Index]);
+   kbts__chained_sequence_rule_set *Result = Offset ? KBTS__POINTER_OFFSET(kbts__chained_sequence_rule_set, Context, Offset) : 0;
+@@ -16143,6 +16147,10 @@
+ {
+   kbts_u16 *Offsets = KBTS__POINTER_AFTER(kbts_u16, Attach);
+   kbts_un Adjust_MarkClassCount = kbts__ReadU16Unaligned(&Adjust->MarkClassCount);
++  if((ComponentIndex >= kbts__ReadU16Unaligned(&Attach->Count)) || (MarkClass >= Adjust_MarkClassCount)) // ek patch 0014
++  {
++    return 0;
++  }
+   kbts_u16 Offset = kbts__ReadU16Unaligned(&Offsets[ComponentIndex * Adjust_MarkClassCount + MarkClass]);
+ 
+   kbts__anchor *Result = 0;
+@@ -18035,6 +18043,55 @@
+   }
+ }
+ 
++// ek patch 0014: the shaper indexes arrays (substitutes, sequences, sets, value records, entry/exit records, mark and
++// base arrays) with a glyph's coverage index, unchecked. The specification asks for counts equal to the coverage's;
++// where a font's array is shorter, a glyph past it is not covered (as in HarfBuzz) instead of reading past the array.
++// Base is the subtable (extensions resolved), whose counts were checked with it. Lookups without a coverage-indexed
++// array: no limit.
++static kbts_un kbts__CoverageIndexLimit(kbts_shaping_table ShapingTable, kbts_un LookupType, kbts_u16 *Base)
++{
++  kbts_un Result = 0x10000;
++  kbts_un Format = kbts__ReadU16Unaligned(&Base[0]);
++  if(ShapingTable == KBTS_SHAPING_TABLE_GSUB)
++  {
++    if(((LookupType == 1) && (Format == 2)) || (LookupType == 2) || (LookupType == 3) || (LookupType == 4) ||
++       (((LookupType == 5) || (LookupType == 6)) && (Format == 1)))
++    {
++      Result = kbts__ReadU16Unaligned(&Base[2]);
++    }
++  }
++  else
++  {
++    if((LookupType == 1) && (Format == 2))
++    {
++      Result = kbts__ReadU16Unaligned(&Base[3]);
++    }
++    else if((LookupType == 2) && (Format == 1))
++    {
++      Result = kbts__ReadU16Unaligned(&Base[4]);
++    }
++    else if((LookupType == 3) || (((LookupType == 7) || (LookupType == 8)) && (Format == 1)))
++    {
++      Result = kbts__ReadU16Unaligned(&Base[2]);
++    }
++    else if((LookupType >= 4) && (LookupType <= 6))
++    {
++      // Mark-to-base, mark-to-ligature and mark-to-mark: the mark coverage indexes the mark array.
++      Result = kbts__ReadU16Unaligned(KBTS__POINTER_OFFSET(kbts_u16, Base, kbts__ReadU16Unaligned(&Base[4])));
++    }
++  }
++  return Result;
++}
++
++// ek patch 0014: the base (ligature, mark 2) coverage of a mark attachment indexes its base array, which starts with
++// its count.
++static kbts_b32 kbts__BaseCoverageInArray(kbts__cover_glyph_result Cover, kbts_u16 *Base)
++{
++  kbts_b32 Result = Cover.Valid &&
++                    (Cover.Index < kbts__ReadU16Unaligned(KBTS__POINTER_OFFSET(kbts_u16, Base, kbts__ReadU16Unaligned(&Base[5]))));
++  return Result;
++}
++
+ static void kbts__ByteSwapGsubLookupSubtable(kbts__byteswap_context *Context, kbts_un LookupType, kbts_u16 *Base)
+ {
+   if(!kbts__AddressIsMarked(Context, Base, KBTS__MARK(KBTS__MARK_GSUB_SUBTABLE, LookupType)))
+@@ -18057,6 +18114,12 @@
+         Base = KBTS__POINTER_OFFSET(kbts_u16, Subst, Subst_Offset);
+         LookupType = Subst_LookupType;
+       }
++      // ek patch 0014: an extension of an extension, or one out of bounds, looped forever.
++      if(Context->Error || (LookupType == 7))
++      {
++        Context->Error = 1;
++        return;
++      }
+     }
+ 
+     kbts_un LookupFormat;
+@@ -18317,6 +18380,7 @@
+       }
+       break;
+       }
++
+     }
+   }
+ }
+@@ -18560,10 +18624,18 @@
+           if(kbts__ByteSwap16InPlaceContext(Context, &Adjust->LookupType, &Adjust_LookupType) &&
+              kbts__ByteSwap32InPlaceContext(Context, &Adjust->Offset, &Adjust_Offset))
+           {
+-            kbts__ByteSwapGposLookupSubtable(Context, LookupList, (kbts_u16)Adjust_LookupType, KBTS__POINTER_OFFSET(kbts_u16, Adjust, Adjust_Offset));
++            if(Adjust_LookupType == 9) // ek patch 0014: extensions of extensions recursed as deep as the table allows
++            {
++              Context->Error = 1;
++            }
++            else
++            {
++              kbts__ByteSwapGposLookupSubtable(Context, LookupList, (kbts_u16)Adjust_LookupType, KBTS__POINTER_OFFSET(kbts_u16, Adjust, Adjust_Offset));
++            }
+           }
+         } break;
+         }
++
+       }
+     }
+   }
+@@ -20579,6 +20651,7 @@
+       kbts_un CoverageOffset = kbts__ReadU16Unaligned(&Base[1]);
+       Coverage = KBTS__POINTER_OFFSET(kbts__coverage, Base, CoverageOffset);
+       Cover = kbts__CoverGlyph(Coverage, CurrentGlyph->Id);
++      Cover.Valid = Cover.Valid && (Cover.Index < kbts__CoverageIndexLimit(KBTS_SHAPING_TABLE_GPOS, Lookup.Type, Base)); // ek patch 0014
+     }
+ 
+     if(Cover.Valid)
+@@ -20797,6 +20870,7 @@
+         {
+           // For two cursive glyphs to be aligned, they both need to be defined by the same cursive attachment table.
+           kbts__cover_glyph_result PrevCover = kbts__CoverGlyph(Coverage, Prev->Id);
++          PrevCover.Valid = PrevCover.Valid && (PrevCover.Index < kbts__CoverageIndexLimit(KBTS_SHAPING_TABLE_GPOS, Lookup.Type, Base)); // ek patch 0014
+ 
+           if(PrevCover.Valid)
+           {
+@@ -21015,7 +21089,7 @@
+                 kbts_b32 ValidBase = 0;
+ 
+                 kbts__cover_glyph_result BaseCover = kbts__CoverGlyph(BaseCoverage, PrevGlyph->Id);
+-                ValidBase = BaseCover.Valid;
++                ValidBase = kbts__BaseCoverageInArray(BaseCover, Base); // ek patch 0014
+ 
+                 if(ValidBase)
+                 {
+@@ -21047,7 +21121,7 @@
+             // @Speed: This is duplicating work in the :MultipleSubstSadness case.
+             kbts__cover_glyph_result BaseCover = kbts__CoverGlyph(BaseCoverage, BaseGlyph->Id);
+             kbts_un BaseIndex = BaseCover.Index;
+-            kbts_b32 ValidBase = BaseCover.Valid;
++            kbts_b32 ValidBase = kbts__BaseCoverageInArray(BaseCover, Base); // ek patch 0014
+ 
+             if(ValidBase)
+             {
+@@ -21055,7 +21129,8 @@
+               kbts_u16 *BaseAnchorOffsets = KBTS__POINTER_AFTER(kbts_u16, BaseArray) + BaseIndex * MarkClassCount;
+               kbts__mark_info MarkInfo = kbts__GetMarkInfo(Adjust, kbts__ReadU16Unaligned(&Adjust->MarkArrayOffset), Cover.Index);
+ 
+-              kbts_u16 BaseAnchorOffset = kbts__ReadU16Unaligned(&BaseAnchorOffsets[kbts__ReadU16Unaligned(&MarkInfo.Record->Class)]);
++              kbts_un MarkClass = kbts__ReadU16Unaligned(&MarkInfo.Record->Class);
++              kbts_u16 BaseAnchorOffset = (MarkClass < MarkClassCount) ? kbts__ReadU16Unaligned(&BaseAnchorOffsets[MarkClass]) : 0; // ek patch 0014
+               if(BaseAnchorOffset)
+               {
+                 kbts__anchor *BaseAnchor = KBTS__POINTER_OFFSET(kbts__anchor, BaseArray, BaseAnchorOffset);
+@@ -21113,7 +21188,7 @@
+                                                                     LigatureGlyph->Id);
+ 
+           kbts_un LigatureIndex = LigatureCover.Index;
+-          kbts_b32 ValidLigature = LigatureCover.Valid;
++          kbts_b32 ValidLigature = kbts__BaseCoverageInArray(LigatureCover, Base); // ek patch 0014
+ 
+           if(ValidLigature)
+           {
+@@ -21129,7 +21204,11 @@
+               LigatureComponentIndexPlusOne = LigatureAttach_Count;
+             }
+ 
+-            if(LigatureComponentIndexPlusOne <= LigatureAttach_Count)
++            // ek patch 0014: a component without an anchor for the mark's class (offset 0, or none) takes no mark: the
++            // anchor was read through a null pointer.
++            kbts_un CheckedAnchorIndex = LigatureComponentIndexPlusOne ? (LigatureComponentIndexPlusOne - 1) : (LigatureAttach_Count - 1);
++            if(LigatureAttach_Count && (LigatureComponentIndexPlusOne <= LigatureAttach_Count) &&
++               kbts__GetLigatureAttachAnchor(Adjust, LigatureAttach, kbts__ReadU16Unaligned(&MarkInfo.Record->Class), CheckedAnchorIndex))
+             {
+               kbts_un AnchorIndex = LigatureComponentIndexPlusOne;
+               if(AnchorIndex)
+@@ -21426,6 +21505,7 @@
+         {
+           kbts__coverage *Coverage = KBTS__POINTER_OFFSET(kbts__coverage, Subtable, kbts__ReadU16Unaligned(&Subtable[1]));
+           Cover = kbts__CoverGlyph(Coverage, CurrentGlyph->Id);
++          Cover.Valid = Cover.Valid && (Cover.Index < kbts__CoverageIndexLimit(KBTS_SHAPING_TABLE_GSUB, Lookup.Type, Subtable)); // ek patch 0014
+         }
+ 
+         if(Cover.Valid)

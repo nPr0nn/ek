@@ -1,0 +1,233 @@
+--- a/kb_text_shape.h
++++ b/kb_text_shape.h
+@@ -16197,6 +16197,9 @@
+   char *FileEnd;
+ 
+   kbts_u32 *MarkedBytesBitfield; // [IDIV_ROUND_UP(FileEnd - FileBase, 32) * sizeof(kbts_u32)]
++  // ek patch 0002: for each byte, the kind of object first checked starting there (kbts__MARK_*, with its parameter
++  // in the high 24 bits; 0: none). [FileEnd - FileBase - sizeof(kbts_blob_header)]
++  kbts_u32 *MarkedTypes;
+ 
+   char *BoundsStart;
+   char *BoundsEnd;
+@@ -16240,7 +16243,29 @@
+   KBTS__CHECK_AND_MARK_REGION_RESULT_FLAG_NEEDS_BYTESWAP = 2,
+ };
+ 
+-static kbts_b32 kbts__AddressIsMarked(kbts__byteswap_context *Context, void *Pointer)
++// ek patch 0002: objects are skipped only where an object of the same kind (and parameter) was checked at the same
++// address. An offset into bytes checked as something else (another kind of subtable, a header, an offset of 0) gets
++// checked again as what it is read as: the bytes are already swapped, so that is only the bounds checks.
++enum kbts__mark_enum
++{
++  KBTS__MARK_FEATURE = 1,
++  KBTS__MARK_LOOKUP,
++  KBTS__MARK_COVERAGE,
++  KBTS__MARK_DEVICE,
++  KBTS__MARK_ANCHOR,
++  KBTS__MARK_BASE_ARRAY,
++  KBTS__MARK_DELTA_SET_INDEX_MAP,
++  KBTS__MARK_ITEM_VARIATION_STORE,
++  KBTS__MARK_MARK_ARRAY,
++  KBTS__MARK_CHAINED_SEQUENCE_RULE_SET,
++  KBTS__MARK_CHAINED_SEQUENCE_RULE,
++  KBTS__MARK_CLASS_DEFINITION,
++  KBTS__MARK_GSUB_SUBTABLE,
++  KBTS__MARK_GPOS_SUBTABLE,
++};
++#define KBTS__MARK(Kind, Parameter) ((kbts_u32)(Kind) | ((kbts_u32)(Parameter) << 8))
++
++static kbts_b32 kbts__AddressIsMarked(kbts__byteswap_context *Context, void *Pointer, kbts_u32 Mark)
+ {
+   kbts_b32 Result = 1;
+ 
+@@ -16256,6 +16281,16 @@
+       kbts_un BitOffset = Offset % 32;
+ 
+       Result = Context->MarkedBytesBitfield[WordOffset] & (1u << BitOffset);
++
++      if(!Context->MarkedTypes[Offset])
++      {
++        Context->MarkedTypes[Offset] = Mark;
++        Result = 0;
++      }
++      else if(Context->MarkedTypes[Offset] != Mark)
++      {
++        Result = 0;
++      }
+     }
+     else
+     {
+@@ -16519,7 +16554,7 @@
+ static void kbts__ByteSwapFeature(kbts__byteswap_context *Context, kbts_un OnePastLastLookupIndex, kbts__feature *Feature)
+ {
+   kbts_u16 *LookupIndices = KBTS__POINTER_AFTER(kbts_u16, Feature);
+-  if(!kbts__AddressIsMarked(Context, Feature) &&
++  if(!kbts__AddressIsMarked(Context, Feature, KBTS__MARK(KBTS__MARK_FEATURE, OnePastLastLookupIndex)) &&
+      kbts__ByteSwapArray16Context(Context, &Feature->FeatureParamsOffset, 2))
+   {
+     kbts_un Feature_LookupIndexCount = kbts__ReadU16Unaligned(&Feature->LookupIndexCount);
+@@ -16761,7 +16796,7 @@
+ {
+   kbts_b32 Result = 0;
+ 
+-  if(!kbts__AddressIsMarked(Context, Lookup))
++  if(!kbts__AddressIsMarked(Context, Lookup, KBTS__MARK_LOOKUP))
+   {
+     Result = 1;
+ 
+@@ -16787,7 +16822,7 @@
+ 
+ static void kbts__ByteSwapCoverage(kbts__byteswap_context *Context, kbts__coverage *Coverage)
+ {
+-  if(!kbts__AddressIsMarked(Context, Coverage))
++  if(!kbts__AddressIsMarked(Context, Coverage, KBTS__MARK_COVERAGE))
+   {
+     kbts__ByteSwapArray16Context(Context, &Coverage->Format, 2);
+ 
+@@ -16810,7 +16845,7 @@
+ 
+ static void kbts__ByteSwapDevice(kbts__byteswap_context *Context, kbts__device *Device)
+ {
+-  if(!kbts__AddressIsMarked(Context, Device))
++  if(!kbts__AddressIsMarked(Context, Device, KBTS__MARK_DEVICE))
+   {
+ 
+     if(kbts__ByteSwapArray16Context(Context, &Device->U.Device.StartSize, 3))
+@@ -16827,7 +16862,7 @@
+ static void kbts__ByteSwapAnchor(kbts__byteswap_context *Context, kbts__anchor *Anchor)
+ {
+   kbts_un Anchor_Format;
+-  if(!kbts__AddressIsMarked(Context, Anchor) &&
++  if(!kbts__AddressIsMarked(Context, Anchor, KBTS__MARK_ANCHOR) &&
+      kbts__ByteSwap16InPlaceContext(Context, &Anchor->Format, &Anchor_Format))
+   {
+     kbts_un U16Count = 2;
+@@ -16855,7 +16890,7 @@
+ 
+ static void kbts__ByteSwapBaseArray(kbts__byteswap_context *Context, kbts_u16 MarkClassCount, kbts__base_array *Array)
+ {
+-  if(!kbts__AddressIsMarked(Context, Array))
++  if(!kbts__AddressIsMarked(Context, Array, KBTS__MARK(KBTS__MARK_BASE_ARRAY, MarkClassCount)))
+   {
+     kbts_un Array_BaseCount;
+     if(kbts__ByteSwap16InPlaceContext(Context, &Array->BaseCount, &Array_BaseCount))
+@@ -16881,19 +16916,19 @@
+ {
+   kbts__unpacked_value_record Result = KBTS__ZERO;
+ 
+-  if(ValueFormat &&
+-     !kbts__AddressIsMarked(Context, Record))
++  if(ValueFormat) // ek patch 0002: checked every time (cheap): its device offsets are from Parent, which varies
+   {
+     kbts_un U16Count = kbts__PopCount32(ValueFormat);
+ 
+-    kbts__ByteSwapArray16Context(Context, Record, U16Count);
+-
+-    Result = kbts__UnpackValueRecord(Parent, ValueFormat, Record);
++    if(kbts__ByteSwapArray16Context(Context, Record, U16Count)) // ek patch 0002: not unpacked when out of bounds
++    {
++      Result = kbts__UnpackValueRecord(Parent, ValueFormat, Record);
+ 
+-    kbts__ByteSwapDevice(Context, Result.PlacementXDevice);
+-    kbts__ByteSwapDevice(Context, Result.PlacementYDevice);
+-    kbts__ByteSwapDevice(Context, Result.AdvanceXDevice);
+-    kbts__ByteSwapDevice(Context, Result.AdvanceYDevice);
++      kbts__ByteSwapDevice(Context, Result.PlacementXDevice);
++      kbts__ByteSwapDevice(Context, Result.PlacementYDevice);
++      kbts__ByteSwapDevice(Context, Result.AdvanceXDevice);
++      kbts__ByteSwapDevice(Context, Result.AdvanceYDevice);
++    }
+   }
+ 
+   return Result;
+@@ -16913,7 +16948,7 @@
+ 
+ static void kbts__ByteSwapDeltaSetIndexMap(kbts__byteswap_context *Context, kbts__delta_set_index_map *Map)
+ {
+-  if(!kbts__AddressIsMarked(Context, Map) &&
++  if(!kbts__AddressIsMarked(Context, Map, KBTS__MARK_DELTA_SET_INDEX_MAP) &&
+      kbts__MarkOkToReadContext(Context, Map, 2))
+   {
+     kbts_un MinimumSize = sizeof(*Map) + ((Map->Format == 0) ? sizeof(kbts_u16) : sizeof(kbts_u32));
+@@ -16988,7 +17023,7 @@
+ 
+ static void kbts__ByteSwapItemVariationStore(kbts__byteswap_context *Context, kbts__item_variation_store *Store)
+ {
+-  if(!kbts__AddressIsMarked(Context, Store))
++  if(!kbts__AddressIsMarked(Context, Store, KBTS__MARK_ITEM_VARIATION_STORE))
+   {
+     // ek patch 0001: remembered, to check its regions' axes against fvar once every table is read.
+     if(Context->VariationStoreCount < KBTS__ARRAY_LENGTH(Context->VariationStores))
+@@ -17090,7 +17125,7 @@
+ static void kbts__ByteSwapMarkArray(kbts__byteswap_context *Context, kbts__mark_array *MarkArray)
+ {
+   kbts_un MarkArray_Count;
+-  if(!kbts__AddressIsMarked(Context, MarkArray) &&
++  if(!kbts__AddressIsMarked(Context, MarkArray, KBTS__MARK_MARK_ARRAY) &&
+      kbts__ByteSwap16InPlaceContext(Context, &MarkArray->Count, &MarkArray_Count) &&
+      kbts__ByteSwapArray16Context(Context, KBTS__POINTER_AFTER(kbts_u16, MarkArray), MarkArray_Count * 2))
+   {
+@@ -17107,7 +17142,7 @@
+ 
+ static void kbts__ByteSwapChainedSequenceRuleSet(kbts__byteswap_context *Context, kbts__chained_sequence_rule_set *Set)
+ {
+-  if(!kbts__AddressIsMarked(Context, Set))
++  if(!kbts__AddressIsMarked(Context, Set, KBTS__MARK_CHAINED_SEQUENCE_RULE_SET))
+   {
+     kbts_un Set_Count;
+     if(kbts__ByteSwap16InPlaceContext(Context, &Set->Count, &Set_Count) &&
+@@ -17117,7 +17152,7 @@
+       {
+         kbts__chained_sequence_rule *Rule = kbts__GetChainedSequenceRule(Set, RuleIndex);
+ 
+-        if(!kbts__AddressIsMarked(Context, Rule))
++        if(!kbts__AddressIsMarked(Context, Rule, KBTS__MARK_CHAINED_SEQUENCE_RULE))
+         {
+           kbts_un BacktrackCount;
+           if(kbts__ByteSwap16InPlaceContext(Context, &Rule->BacktrackGlyphCount, &BacktrackCount))
+@@ -17187,7 +17222,7 @@
+ 
+ static void kbts__ByteSwapClassDefinition(kbts__byteswap_context *Context, kbts_u16 *Base)
+ {
+-  if(!kbts__AddressIsMarked(Context, Base))
++  if(!kbts__AddressIsMarked(Context, Base, KBTS__MARK_CLASS_DEFINITION))
+   {
+     kbts_un Format;
+     if(kbts__ByteSwap16InPlaceContext(Context, Base, &Format))
+@@ -17913,7 +17948,7 @@
+ 
+ static void kbts__ByteSwapGsubLookupSubtable(kbts__byteswap_context *Context, kbts_un LookupType, kbts_u16 *Base)
+ {
+-  if(!kbts__AddressIsMarked(Context, Base))
++  if(!kbts__AddressIsMarked(Context, Base, KBTS__MARK(KBTS__MARK_GSUB_SUBTABLE, LookupType)))
+   {
+     while(LookupType == 7)
+     {
+@@ -18182,7 +18217,7 @@
+ 
+ static void kbts__ByteSwapGposLookupSubtable(kbts__byteswap_context *Context, kbts__lookup_list *LookupList, kbts_u16 LookupType, kbts_u16 *Base)
+ {
+-  if(!kbts__AddressIsMarked(Context, Base))
++  if(!kbts__AddressIsMarked(Context, Base, KBTS__MARK(KBTS__MARK_GPOS_SUBTABLE, LookupType)))
+   {
+     kbts_un LookupFormat;
+     if(kbts__ByteSwap16InPlaceContext(Context, Base, &LookupFormat))
+@@ -28673,6 +28708,7 @@
+ 
+       kbts_un BlobSizeExcludingHeader = OutputSize - sizeof(kbts_blob_header);
+       kbts_un ScratchSize = (kbts_un)KBTS__IDIV_ROUND_UP(BlobSizeExcludingHeader, 32) * sizeof(kbts_u32);
++      ScratchSize += BlobSizeExcludingHeader * sizeof(kbts_u32); // ek patch 0002: MarkedTypes
+ 
+       if((ScratchSize > 0x7FFFFFFF) ||
+          (OutputSize > 0x7FFFFFFF))
+@@ -28926,6 +28962,9 @@
+     kbts_un MarkedBytesBitfieldSize = KBTS__IDIV_ROUND_UP(FileSizeExcludingHeader, 32) * sizeof(kbts_u32);
+     ByteSwapContext.MarkedBytesBitfield = (kbts_u32 *)ScratchMemory;
+     KBTS_MEMSET(ByteSwapContext.MarkedBytesBitfield, 0, MarkedBytesBitfieldSize);
++    // ek patch 0002
++    ByteSwapContext.MarkedTypes = (kbts_u32 *)((char *)ScratchMemory + MarkedBytesBitfieldSize);
++    KBTS_MEMSET(ByteSwapContext.MarkedTypes, 0, FileSizeExcludingHeader * sizeof(kbts_u32));
+ 
+     kbts__BeginBounds(&ByteSwapContext, ByteSwapContext.FileBase, ByteSwapContext.FileEnd);
+ 

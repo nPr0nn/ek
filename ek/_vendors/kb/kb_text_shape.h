@@ -705,9 +705,9 @@
                                              kbts_direction RunDirection, kbts_s16 *VariationVectorNormalized, kbts_glyph_iterator *Output)
             [RunDirection] is the direction of the specific run being shaped.
 
-            [VariationVectorNormalized], if it exists, is at least as big as the number
-            of variation axes in [Scratchpad]'s font. You can get a normalized variation
-            vector from kbts_NormalizeVariationVector.
+            [VariationVectorNormalized], if it exists, holds KBTS__MAX_VARIATION_AXIS_COUNT
+            coordinates, 0 past the variation axes in [Scratchpad]'s font (ek patch 0004).
+            You can get a normalized variation vector from kbts_NormalizeVariationVector.
 
             If the [return value] is KBTS_SHAPE_ERROR_NONE, then the shaping operation
             completed successfully.
@@ -15557,7 +15557,11 @@ static kbts_s16 kbts__FloatToFixed2_14(float X)
 {
   kbts_s32 Result;
 
-  if(X <= -1.0f)
+  if(X != X) // ek patch 0001: NaN (a zero-length avar segment) maps to the default
+  {
+    Result = 0;
+  }
+  else if(X <= -1.0f)
   {
     Result = 0xC000;
   }
@@ -15595,28 +15599,54 @@ static float kbts__ItemVariationStoreDelta(kbts__item_variation_store *Store, kb
     kbts__region_axis_coordinates *RegionAxisCoordinates = KBTS__POINTER_AFTER(kbts__region_axis_coordinates, VariationRegionList);
     kbts_un AxisCount = kbts__ReadU16Unaligned(&VariationRegionList->AxisCount);
 
-    kbts__item_variation_data *ItemVariationData = KBTS__POINTER_OFFSET(kbts__item_variation_data, Store, kbts__ReadU32Unaligned(&Store_ItemVariationDataOffsets[DeltaSetOuterIndex]));
+    // ek patch 0001: the indices come from other tables (device tables, HVAR, MVAR), so check them against the store
+    // before following them; rows with LONG_WORDS (0x8000 in WordDeltaCount) hold 32-bit and 16-bit deltas.
+    kbts_un RegionCount = kbts__ReadU16Unaligned(&VariationRegionList->RegionCount);
+    // ek patch 0004: normalized vectors hold KBTS__MAX_VARIATION_AXIS_COUNT coordinates (0 past the font's axes).
+    if(AxisCount > KBTS__MAX_VARIATION_AXIS_COUNT)
+    {
+      return 0;
+    }
+    kbts_un ItemVariationDataCount = kbts__ReadU16Unaligned(kbts__item_variation_store_ItemVariationDataCount(Store));
+    kbts_un ItemVariationDataOffset = (DeltaSetOuterIndex < ItemVariationDataCount) ? kbts__ReadU32Unaligned(&Store_ItemVariationDataOffsets[DeltaSetOuterIndex]) : 0;
+    if(!ItemVariationDataOffset)
+    {
+      return 0;
+    }
+
+    kbts__item_variation_data *ItemVariationData = KBTS__POINTER_OFFSET(kbts__item_variation_data, Store, ItemVariationDataOffset);
     kbts_un RegionIndexCount = kbts__ReadU16Unaligned(&ItemVariationData->RegionIndexCount);
-    kbts_un WordDeltaCount = kbts__ReadU16Unaligned(&ItemVariationData->WordDeltaCount);
+    kbts_un RawWordDeltaCount = kbts__ReadU16Unaligned(&ItemVariationData->WordDeltaCount);
+    kbts_un LongWords = RawWordDeltaCount & 0x8000;
+    kbts_un WordDeltaCount = RawWordDeltaCount & 0x7FFF;
+    if((DeltaSetInnerIndex >= kbts__ReadU16Unaligned(&ItemVariationData->ItemCount)) || (WordDeltaCount > RegionIndexCount))
+    {
+      return 0;
+    }
 
     kbts_u16 *RegionIndices = KBTS__POINTER_AFTER(kbts_u16, ItemVariationData);
     char *Deltas = (char *)(RegionIndices + RegionIndexCount);
-    kbts_s16 *WordDeltas = (kbts_s16 *)(Deltas + DeltaSetInnerIndex * (WordDeltaCount + RegionIndexCount));
-    kbts_s8 *HalfWordDeltas = (kbts_s8 *)(WordDeltas + WordDeltaCount);
+    kbts_un RowSize = LongWords ? 2 * (WordDeltaCount + RegionIndexCount) : (WordDeltaCount + RegionIndexCount);
+    char *Row = Deltas + DeltaSetInnerIndex * RowSize;
 
     KBTS__FOR(RegionIndexIndex, 0, RegionIndexCount)
     {
       kbts_un RegionIndex = kbts__ReadU16Unaligned(&RegionIndices[RegionIndexIndex]);
+      if(RegionIndex >= RegionCount)
+      {
+        continue;
+      }
       kbts__region_axis_coordinates *RegionCoords = &RegionAxisCoordinates[RegionIndex * AxisCount];
 
       float RegionDelta = 0;
       if(RegionIndexIndex < WordDeltaCount)
       {
-        RegionDelta = (float)kbts__ReadS16Unaligned(&WordDeltas[RegionIndexIndex]);
+        RegionDelta = LongWords ? (float)(kbts_s32)kbts__ReadU32Unaligned((kbts_u32 *)Row + RegionIndexIndex) : (float)kbts__ReadS16Unaligned((kbts_s16 *)Row + RegionIndexIndex);
       }
       else
       {
-        RegionDelta = (float)HalfWordDeltas[RegionIndexIndex - WordDeltaCount];
+        kbts_un HalfIndex = RegionIndexIndex - WordDeltaCount;
+        RegionDelta = LongWords ? (float)kbts__ReadS16Unaligned((kbts_s16 *)(Row + 4 * WordDeltaCount) + HalfIndex) : (float)(kbts_s8)Row[2 * WordDeltaCount + HalfIndex];
       }
 
       float RegionFactor = 1;
@@ -15894,11 +15924,14 @@ static kbts__unpacked_lookup kbts__UnpackLookup(kbts__gdef *Gdef, kbts__lookup *
   {
     kbts_u16 MarkFilteringSetIndex = kbts__ReadU16Unaligned(&Result.SubtableOffsets[Result.SubtableCount]);
 
-    if(Gdef && kbts__ReadU16Unaligned(&Gdef->MarkGlyphSetsDefinitionOffset))
+    // ek patch 0015: GDEF before 1.2 has no mark glyph sets (the field was read past the header), and only format 1's
+    // coverage offsets were checked.
+    if(Gdef && (kbts__ReadU16Unaligned(&Gdef->Minor) >= 2) && kbts__ReadU16Unaligned(&Gdef->MarkGlyphSetsDefinitionOffset))
     {
       kbts__mark_glyph_sets *MarkGlyphSets = KBTS__POINTER_OFFSET(kbts__mark_glyph_sets, Gdef, kbts__ReadU16Unaligned(&Gdef->MarkGlyphSetsDefinitionOffset));
 
-      if(kbts__ReadU16Unaligned(&MarkGlyphSets->MarkGlyphSetCount) > MarkFilteringSetIndex)
+      if((kbts__ReadU16Unaligned(&MarkGlyphSets->Format) == 1) &&
+         (kbts__ReadU16Unaligned(&MarkGlyphSets->MarkGlyphSetCount) > MarkFilteringSetIndex))
       {
         kbts_u32 *CoverageOffsets = KBTS__POINTER_AFTER(kbts_u32, MarkGlyphSets);
         kbts_un CoverageOffset = kbts__ReadU32Unaligned(&CoverageOffsets[MarkFilteringSetIndex]);
@@ -15945,6 +15978,15 @@ static kbts__feature_pointer kbts__GetFeature(kbts__feature_list *List, kbts_un 
   kbts__feature_record *Record = &Records[Index];
 
   kbts__feature_pointer Result;
+  // ek patch 0005: langsys tables name features by index, never checked against the list: past its end, an empty
+  // feature (tag 0, no lookups).
+  if(Index >= kbts__ReadU16Unaligned(&List->Count))
+  {
+    static const kbts_u16 EmptyFeature[2] = {0, 0};
+    Result.Tag = 0;
+    Result.Feature = (kbts__feature *)(void *)EmptyFeature;
+    return Result;
+  }
   Result.Tag = kbts__ReadU32Unaligned(&Record->Tag);
   Result.Feature = KBTS__POINTER_OFFSET(kbts__feature, List, kbts__ReadU16Unaligned(&Record->Offset));
   return Result;
@@ -16031,6 +16073,10 @@ static kbts__chained_sequence_rule *kbts__GetChainedSequenceRule(kbts__chained_s
 
 static kbts__chained_sequence_rule_set *kbts__GetChainedClassSequenceRuleSet(kbts__chained_sequence_context_2 *Context, kbts_un Index)
 {
+  if(Index >= kbts__ReadU16Unaligned(&Context->ChainedClassSequenceRuleSetCount)) // ek patch 0014: classes are any u16
+  {
+    return 0;
+  }
   kbts_u16 *Offsets = (kbts_u16 *)(Context + 1);
   kbts_u16 Offset = kbts__ReadU16Unaligned(&Offsets[Index]);
   kbts__chained_sequence_rule_set *Result = Offset ? KBTS__POINTER_OFFSET(kbts__chained_sequence_rule_set, Context, Offset) : 0;
@@ -16104,6 +16150,10 @@ static kbts__anchor *kbts__GetLigatureAttachAnchor(kbts__mark_to_ligature_attach
 {
   kbts_u16 *Offsets = KBTS__POINTER_AFTER(kbts_u16, Attach);
   kbts_un Adjust_MarkClassCount = kbts__ReadU16Unaligned(&Adjust->MarkClassCount);
+  if((ComponentIndex >= kbts__ReadU16Unaligned(&Attach->Count)) || (MarkClass >= Adjust_MarkClassCount)) // ek patch 0014
+  {
+    return 0;
+  }
   kbts_u16 Offset = kbts__ReadU16Unaligned(&Offsets[ComponentIndex * Adjust_MarkClassCount + MarkClass]);
 
   kbts__anchor *Result = 0;
@@ -16172,11 +16222,15 @@ typedef struct kbts__byteswap_context
   char *FileEnd;
 
   kbts_u32 *MarkedBytesBitfield; // [IDIV_ROUND_UP(FileEnd - FileBase, 32) * sizeof(kbts_u32)]
+  // ek patch 0002: for each byte, the kind of object first checked starting there (kbts__MARK_*, with its parameter
+  // in the high 24 bits; 0: none). [FileEnd - FileBase - sizeof(kbts_blob_header)]
+  kbts_u32 *MarkedTypes;
 
   char *BoundsStart;
   char *BoundsEnd;
 
   int Error;
+
 } kbts__byteswap_context;
 
 typedef struct kbts__bounds
@@ -16211,7 +16265,29 @@ enum kbts__check_and_mark_region_result_flags_enum
   KBTS__CHECK_AND_MARK_REGION_RESULT_FLAG_NEEDS_BYTESWAP = 2,
 };
 
-static kbts_b32 kbts__AddressIsMarked(kbts__byteswap_context *Context, void *Pointer)
+// ek patch 0002: objects are skipped only where an object of the same kind (and parameter) was checked at the same
+// address. An offset into bytes checked as something else (another kind of subtable, a header, an offset of 0) gets
+// checked again as what it is read as: the bytes are already swapped, so that is only the bounds checks.
+enum kbts__mark_enum
+{
+  KBTS__MARK_FEATURE = 1,
+  KBTS__MARK_LOOKUP,
+  KBTS__MARK_COVERAGE,
+  KBTS__MARK_DEVICE,
+  KBTS__MARK_ANCHOR,
+  KBTS__MARK_BASE_ARRAY,
+  KBTS__MARK_DELTA_SET_INDEX_MAP,
+  KBTS__MARK_ITEM_VARIATION_STORE,
+  KBTS__MARK_MARK_ARRAY,
+  KBTS__MARK_CHAINED_SEQUENCE_RULE_SET,
+  KBTS__MARK_CHAINED_SEQUENCE_RULE,
+  KBTS__MARK_CLASS_DEFINITION,
+  KBTS__MARK_GSUB_SUBTABLE,
+  KBTS__MARK_GPOS_SUBTABLE,
+};
+#define KBTS__MARK(Kind, Parameter) ((kbts_u32)(Kind) | ((kbts_u32)(Parameter) << 8))
+
+static kbts_b32 kbts__AddressIsMarked(kbts__byteswap_context *Context, void *Pointer, kbts_u32 Mark)
 {
   kbts_b32 Result = 1;
 
@@ -16227,6 +16303,16 @@ static kbts_b32 kbts__AddressIsMarked(kbts__byteswap_context *Context, void *Poi
       kbts_un BitOffset = Offset % 32;
 
       Result = Context->MarkedBytesBitfield[WordOffset] & (1u << BitOffset);
+
+      if(!Context->MarkedTypes[Offset])
+      {
+        Context->MarkedTypes[Offset] = Mark;
+        Result = 0;
+      }
+      else if(Context->MarkedTypes[Offset] != Mark)
+      {
+        Result = 0;
+      }
     }
     else
     {
@@ -16234,6 +16320,18 @@ static kbts_b32 kbts__AddressIsMarked(kbts__byteswap_context *Context, void *Poi
     }
   }
 
+  return Result;
+}
+
+// ek patch 0004: whether the byte at Pointer (in bounds) has been checked.
+static kbts_b32 kbts__AddressBitIsMarked(kbts__byteswap_context *Context, void *Pointer)
+{
+  kbts_b32 Result = 0;
+  if(((char *)Pointer >= Context->BoundsStart) && ((char *)Pointer < Context->BoundsEnd))
+  {
+    kbts_un Offset = (kbts_un)((char *)Pointer - (Context->FileBase + sizeof(kbts_blob_header)));
+    Result = (Context->MarkedBytesBitfield[Offset / 32] >> (Offset % 32)) & 1;
+  }
   return Result;
 }
 
@@ -16490,12 +16588,31 @@ KBTS_INLINE int kbts__GposLookupBeginsWithCoverage(kbts_u16 LookupType, kbts_u16
 static void kbts__ByteSwapFeature(kbts__byteswap_context *Context, kbts_un OnePastLastLookupIndex, kbts__feature *Feature)
 {
   kbts_u16 *LookupIndices = KBTS__POINTER_AFTER(kbts_u16, Feature);
-  if(!kbts__AddressIsMarked(Context, Feature) &&
+  // ek patch 0004: a feature checked again over bytes already checked as something else (kbts__AddressIsMarked) may
+  // not rewrite them, which belong to that too: there, it must already be clipped and sorted, or the font is broken.
+  kbts_b32 HeaderChecked = kbts__AddressBitIsMarked(Context, &Feature->LookupIndexCount);
+  if(!kbts__AddressIsMarked(Context, Feature, KBTS__MARK(KBTS__MARK_FEATURE, OnePastLastLookupIndex)) &&
      kbts__ByteSwapArray16Context(Context, &Feature->FeatureParamsOffset, 2))
   {
     kbts_un Feature_LookupIndexCount = kbts__ReadU16Unaligned(&Feature->LookupIndexCount);
+    kbts_b32 IndicesChecked = Feature_LookupIndexCount && kbts__AddressBitIsMarked(Context, LookupIndices);
     if(kbts__ByteSwapArray16Context(Context, LookupIndices, Feature_LookupIndexCount))
     {
+      if(IndicesChecked)
+      {
+        KBTS__FOR(LookupIndexIndex, 0, Feature_LookupIndexCount)
+        {
+          kbts_un LookupIndex = kbts__ReadU16Unaligned(&LookupIndices[LookupIndexIndex]);
+          if((LookupIndex >= OnePastLastLookupIndex) ||
+             (LookupIndexIndex && (kbts__ReadU16Unaligned(&LookupIndices[LookupIndexIndex - 1]) > LookupIndex)))
+          {
+            Context->Error = 1;
+          }
+        }
+
+        return;
+      }
+
       // Clip out-of-bounds lookup indices.
       kbts_un ValidLookupIndexCount = 0;
       KBTS__FOR(LookupIndexIndex, 0, Feature_LookupIndexCount)
@@ -16532,7 +16649,17 @@ static void kbts__ByteSwapFeature(kbts__byteswap_context *Context, kbts_un OnePa
       }
       #endif
 
-      kbts__WriteU16Unaligned_(&Feature->LookupIndexCount, (kbts_u16)ValidLookupIndexCount);
+      if(ValidLookupIndexCount != Feature_LookupIndexCount)
+      {
+        if(HeaderChecked)
+        {
+          Context->Error = 1;
+        }
+        else
+        {
+          kbts__WriteU16Unaligned_(&Feature->LookupIndexCount, (kbts_u16)ValidLookupIndexCount);
+        }
+      }
     }
   }
 }
@@ -16656,6 +16783,13 @@ static void kbts__ByteSwapGsubGposCommon(kbts__byteswap_context *Context, kbts__
       {
         kbts__feature_variation_record *Records = KBTS__POINTER_AFTER(kbts__feature_variation_record, FeatureVariations);
 
+        // ek patch 0011: the count is 32-bit; the records must fit in the table (the loop ran 4 billion times).
+        if((kbts_un)(Context->BoundsEnd - (char *)Records) / sizeof(kbts__feature_variation_record) < FeatureVariations_RecordCount)
+        {
+          Context->Error = 1;
+          FeatureVariations_RecordCount = 0;
+        }
+
         KBTS__FOR(VariationIndex, 0, FeatureVariations_RecordCount)
         {
           kbts__feature_variation_record *Record = &Records[VariationIndex];
@@ -16732,7 +16866,7 @@ static kbts_b32 kbts__ByteSwapLookup(kbts__byteswap_context *Context, kbts__look
 {
   kbts_b32 Result = 0;
 
-  if(!kbts__AddressIsMarked(Context, Lookup))
+  if(!kbts__AddressIsMarked(Context, Lookup, KBTS__MARK_LOOKUP))
   {
     Result = 1;
 
@@ -16758,7 +16892,7 @@ static kbts_b32 kbts__ByteSwapLookup(kbts__byteswap_context *Context, kbts__look
 
 static void kbts__ByteSwapCoverage(kbts__byteswap_context *Context, kbts__coverage *Coverage)
 {
-  if(!kbts__AddressIsMarked(Context, Coverage))
+  if(!kbts__AddressIsMarked(Context, Coverage, KBTS__MARK_COVERAGE))
   {
     kbts__ByteSwapArray16Context(Context, &Coverage->Format, 2);
 
@@ -16781,7 +16915,7 @@ static void kbts__ByteSwapCoverage(kbts__byteswap_context *Context, kbts__covera
 
 static void kbts__ByteSwapDevice(kbts__byteswap_context *Context, kbts__device *Device)
 {
-  if(!kbts__AddressIsMarked(Context, Device))
+  if(!kbts__AddressIsMarked(Context, Device, KBTS__MARK_DEVICE))
   {
 
     if(kbts__ByteSwapArray16Context(Context, &Device->U.Device.StartSize, 3))
@@ -16798,7 +16932,7 @@ static void kbts__ByteSwapDevice(kbts__byteswap_context *Context, kbts__device *
 static void kbts__ByteSwapAnchor(kbts__byteswap_context *Context, kbts__anchor *Anchor)
 {
   kbts_un Anchor_Format;
-  if(!kbts__AddressIsMarked(Context, Anchor) &&
+  if(!kbts__AddressIsMarked(Context, Anchor, KBTS__MARK_ANCHOR) &&
      kbts__ByteSwap16InPlaceContext(Context, &Anchor->Format, &Anchor_Format))
   {
     kbts_un U16Count = 2;
@@ -16815,10 +16949,13 @@ static void kbts__ByteSwapAnchor(kbts__byteswap_context *Context, kbts__anchor *
 
     if(Anchor_Format == 3)
     {
-      kbts__device *XDevice = KBTS__POINTER_OFFSET(kbts__device, Anchor, Anchor->U.XDeviceOffset);
+      // ek patch 0006: an offset of 0 is no device table (as the shaper reads it), not one at Anchor.
+      kbts_un XDeviceOffset = kbts__ReadU16Unaligned(&Anchor->U.XDeviceOffset);
+      kbts_un YDeviceOffset = kbts__ReadU16Unaligned(&Anchor->YDeviceOffset);
+      kbts__device *XDevice = XDeviceOffset ? KBTS__POINTER_OFFSET(kbts__device, Anchor, XDeviceOffset) : 0;
       kbts__ByteSwapDevice(Context, XDevice);
 
-      kbts__device *YDevice = KBTS__POINTER_OFFSET(kbts__device, Anchor, Anchor->YDeviceOffset);
+      kbts__device *YDevice = YDeviceOffset ? KBTS__POINTER_OFFSET(kbts__device, Anchor, YDeviceOffset) : 0;
       kbts__ByteSwapDevice(Context, YDevice);
     }
   }
@@ -16826,7 +16963,7 @@ static void kbts__ByteSwapAnchor(kbts__byteswap_context *Context, kbts__anchor *
 
 static void kbts__ByteSwapBaseArray(kbts__byteswap_context *Context, kbts_u16 MarkClassCount, kbts__base_array *Array)
 {
-  if(!kbts__AddressIsMarked(Context, Array))
+  if(!kbts__AddressIsMarked(Context, Array, KBTS__MARK(KBTS__MARK_BASE_ARRAY, MarkClassCount)))
   {
     kbts_un Array_BaseCount;
     if(kbts__ByteSwap16InPlaceContext(Context, &Array->BaseCount, &Array_BaseCount))
@@ -16852,19 +16989,19 @@ static kbts__unpacked_value_record kbts__ByteSwapValueRecord(kbts__byteswap_cont
 {
   kbts__unpacked_value_record Result = KBTS__ZERO;
 
-  if(ValueFormat &&
-     !kbts__AddressIsMarked(Context, Record))
+  if(ValueFormat) // ek patch 0002: checked every time (cheap): its device offsets are from Parent, which varies
   {
     kbts_un U16Count = kbts__PopCount32(ValueFormat);
 
-    kbts__ByteSwapArray16Context(Context, Record, U16Count);
+    if(kbts__ByteSwapArray16Context(Context, Record, U16Count)) // ek patch 0002: not unpacked when out of bounds
+    {
+      Result = kbts__UnpackValueRecord(Parent, ValueFormat, Record);
 
-    Result = kbts__UnpackValueRecord(Parent, ValueFormat, Record);
-
-    kbts__ByteSwapDevice(Context, Result.PlacementXDevice);
-    kbts__ByteSwapDevice(Context, Result.PlacementYDevice);
-    kbts__ByteSwapDevice(Context, Result.AdvanceXDevice);
-    kbts__ByteSwapDevice(Context, Result.AdvanceYDevice);
+      kbts__ByteSwapDevice(Context, Result.PlacementXDevice);
+      kbts__ByteSwapDevice(Context, Result.PlacementYDevice);
+      kbts__ByteSwapDevice(Context, Result.AdvanceXDevice);
+      kbts__ByteSwapDevice(Context, Result.AdvanceYDevice);
+    }
   }
 
   return Result;
@@ -16884,7 +17021,7 @@ KBTS_INLINE kbts_un kbts__DeltaSetIndexMapBitsPerInnerIndex(kbts__delta_set_inde
 
 static void kbts__ByteSwapDeltaSetIndexMap(kbts__byteswap_context *Context, kbts__delta_set_index_map *Map)
 {
-  if(!kbts__AddressIsMarked(Context, Map) &&
+  if(!kbts__AddressIsMarked(Context, Map, KBTS__MARK_DELTA_SET_INDEX_MAP) &&
      kbts__MarkOkToReadContext(Context, Map, 2))
   {
     kbts_un MinimumSize = sizeof(*Map) + ((Map->Format == 0) ? sizeof(kbts_u16) : sizeof(kbts_u32));
@@ -16959,8 +17096,9 @@ static void kbts__ByteSwapDeltaSetIndexMap(kbts__byteswap_context *Context, kbts
 
 static void kbts__ByteSwapItemVariationStore(kbts__byteswap_context *Context, kbts__item_variation_store *Store)
 {
-  if(!kbts__AddressIsMarked(Context, Store))
+  if(!kbts__AddressIsMarked(Context, Store, KBTS__MARK_ITEM_VARIATION_STORE))
   {
+
     kbts_u32 *Store_VariationRegionListOffset = kbts__item_variation_store_VariationRegionListOffset(Store);
     kbts_u16 *Store_ItemVariationDataCount = kbts__item_variation_store_ItemVariationDataCount(Store);
     kbts_u32 *Store_ItemVariationDataOffsets = kbts__item_variation_store_ItemVariationDataOffsets(Store);
@@ -17000,19 +17138,38 @@ static void kbts__ByteSwapItemVariationStore(kbts__byteswap_context *Context, kb
                 kbts_un Data_RegionIndexCount = kbts__ReadU16Unaligned(&Data->RegionIndexCount);
                 if(kbts__ByteSwapArray16Context(Context, RegionIndices, Data_RegionIndexCount))
                 {
-                  // From the Microsoft docs:
-                  //   The LONG_WORDS flag should only be used in top-level tables that include
-                  //   32-bit values that can be variable - currently, only the COLR table.
-                  // As such, we do not care about (Data->WordDeltaCount & 0x8000).
-
-                  kbts_un WordDeltaCount = kbts__ReadU16Unaligned(&Data->WordDeltaCount) & 0x7FFF;
+                  // ek patch 0001: LONG_WORDS (0x8000) rows hold 32-bit words and 16-bit half words (fonts use it in
+                  // HVAR too), the half words are checked as well as the words, and there are never more words than
+                  // regions.
+                  kbts_un RawWordDeltaCount = kbts__ReadU16Unaligned(&Data->WordDeltaCount);
+                  kbts_un LongWords = RawWordDeltaCount & 0x8000;
+                  kbts_un WordDeltaCount = RawWordDeltaCount & 0x7FFF;
+                  if(WordDeltaCount > Data_RegionIndexCount)
+                  {
+                    Context->Error = 1;
+                    break;
+                  }
+                  kbts_un HalfWordCount = Data_RegionIndexCount - WordDeltaCount;
 
                   char *DeltaRow = (char *)(RegionIndices + Data_RegionIndexCount);
-                  kbts_un DeltaRowSize = Data_RegionIndexCount + WordDeltaCount;
+                  kbts_un DeltaRowSize = LongWords ? 2 * (Data_RegionIndexCount + WordDeltaCount) : (Data_RegionIndexCount + WordDeltaCount);
                   kbts_un Data_ItemCount = kbts__ReadU16Unaligned(&Data->ItemCount);
                   KBTS__FOR(DataItemIndex, 0, Data_ItemCount)
                   {
-                    if(!kbts__ByteSwapArray16Context(Context, (kbts_u16 *)DeltaRow, WordDeltaCount))
+                    if(LongWords)
+                    {
+                      kbts__ByteSwapArray32Context(Context, (kbts_u32 *)DeltaRow, WordDeltaCount);
+                      kbts__ByteSwapArray16Context(Context, (kbts_u16 *)(DeltaRow + 4 * WordDeltaCount), HalfWordCount);
+                    }
+                    else
+                    {
+                      kbts__ByteSwapArray16Context(Context, (kbts_u16 *)DeltaRow, WordDeltaCount);
+                      if(HalfWordCount)
+                      {
+                        kbts__MarkOkToReadContext(Context, DeltaRow + 2 * WordDeltaCount, HalfWordCount);
+                      }
+                    }
+                    if(Context->Error)
                     {
                       break;
                     }
@@ -17032,7 +17189,7 @@ static void kbts__ByteSwapItemVariationStore(kbts__byteswap_context *Context, kb
 static void kbts__ByteSwapMarkArray(kbts__byteswap_context *Context, kbts__mark_array *MarkArray)
 {
   kbts_un MarkArray_Count;
-  if(!kbts__AddressIsMarked(Context, MarkArray) &&
+  if(!kbts__AddressIsMarked(Context, MarkArray, KBTS__MARK_MARK_ARRAY) &&
      kbts__ByteSwap16InPlaceContext(Context, &MarkArray->Count, &MarkArray_Count) &&
      kbts__ByteSwapArray16Context(Context, KBTS__POINTER_AFTER(kbts_u16, MarkArray), MarkArray_Count * 2))
   {
@@ -17049,7 +17206,7 @@ static void kbts__ByteSwapMarkArray(kbts__byteswap_context *Context, kbts__mark_
 
 static void kbts__ByteSwapChainedSequenceRuleSet(kbts__byteswap_context *Context, kbts__chained_sequence_rule_set *Set)
 {
-  if(!kbts__AddressIsMarked(Context, Set))
+  if(!kbts__AddressIsMarked(Context, Set, KBTS__MARK_CHAINED_SEQUENCE_RULE_SET))
   {
     kbts_un Set_Count;
     if(kbts__ByteSwap16InPlaceContext(Context, &Set->Count, &Set_Count) &&
@@ -17059,7 +17216,7 @@ static void kbts__ByteSwapChainedSequenceRuleSet(kbts__byteswap_context *Context
       {
         kbts__chained_sequence_rule *Rule = kbts__GetChainedSequenceRule(Set, RuleIndex);
 
-        if(!kbts__AddressIsMarked(Context, Rule))
+        if(!kbts__AddressIsMarked(Context, Rule, KBTS__MARK_CHAINED_SEQUENCE_RULE))
         {
           kbts_un BacktrackCount;
           if(kbts__ByteSwap16InPlaceContext(Context, &Rule->BacktrackGlyphCount, &BacktrackCount))
@@ -17068,7 +17225,8 @@ static void kbts__ByteSwapChainedSequenceRuleSet(kbts__byteswap_context *Context
             if(kbts__ByteSwapArray16Context(Context, Backtrack, BacktrackCount))
             {
               kbts_un InputCount;
-              if(kbts__ByteSwap16InPlaceContext(Context, &Backtrack[BacktrackCount], &InputCount))
+              if(kbts__ByteSwap16InPlaceContext(Context, &Backtrack[BacktrackCount], &InputCount) &&
+                 (InputCount || (Context->Error = 1, 0))) // ek patch 0010: the input counts its first glyph: >= 1
               {
                 kbts_u16 *Input = Backtrack + BacktrackCount + 1;
                 if(kbts__ByteSwapArray16Context(Context, Input, InputCount))
@@ -17129,7 +17287,7 @@ static void kbts__DumpClassDefinition(kbts_u16 *Base)
 
 static void kbts__ByteSwapClassDefinition(kbts__byteswap_context *Context, kbts_u16 *Base)
 {
-  if(!kbts__AddressIsMarked(Context, Base))
+  if(!kbts__AddressIsMarked(Context, Base, KBTS__MARK_CLASS_DEFINITION))
   {
     kbts_un Format;
     if(kbts__ByteSwap16InPlaceContext(Context, Base, &Format))
@@ -17297,6 +17455,11 @@ static void kbts__ByteSwapSequenceContextSubtable(kbts__byteswap_context *Contex
               {
                 kbts_un Rule_GlyphCount = kbts__ReadU16Unaligned(&Rule->GlyphCount);
                 kbts_un Rule_SequenceLookupCount = kbts__ReadU16Unaligned(&Rule->SequenceLookupCount);
+                if(!Rule_GlyphCount) // ek patch 0012: the count includes the first glyph, so it is at least 1
+                {
+                  Context->Error = 1;
+                  break;
+                }
                 kbts__ByteSwapArray16Context(Context, KBTS__POINTER_AFTER(kbts_u16, Rule), Rule_GlyphCount - 1 + Rule_SequenceLookupCount * 2);
               }
             }
@@ -17337,6 +17500,11 @@ static void kbts__ByteSwapSequenceContextSubtable(kbts__byteswap_context *Contex
                   {
                     kbts_un Rule_GlyphCount = kbts__ReadU16Unaligned(&Rule->GlyphCount);
                     kbts_un Rule_SequenceLookupCount = kbts__ReadU16Unaligned(&Rule->SequenceLookupCount);
+                    if(!Rule_GlyphCount) // ek patch 0013: as patch 0012, for class sequence rules
+                    {
+                      Context->Error = 1;
+                      break;
+                    }
 
                     kbts__ByteSwapArray16Context(Context, KBTS__POINTER_AFTER(kbts_u16, Rule), Rule_GlyphCount - 1 + 2 * Rule_SequenceLookupCount);
                   }
@@ -17508,7 +17676,7 @@ static kbts_b32 kbts__GlyphPassesLookupFilter(kbts_glyph *Glyph, kbts__unpacked_
   kbts_b32 Result = 1;
   kbts_u16 Class = Glyph->Classes.Class;
 
-  if(Class && (Lookup->Flags & (1 << Class)))
+  if(Class && (Class < 16) && (Lookup->Flags & (1u << Class))) // ek patch 0008: GDEF classes are any u16
   {
     Result = 0;
   }
@@ -17723,13 +17891,19 @@ static void kbts__ByteSwapChainedSequenceContextSubtable(kbts__byteswap_context 
       kbts_un Subst_ChainedClassSequenceRuleSetCount = kbts__ReadU16Unaligned(&Subst->ChainedClassSequenceRuleSetCount);
       if(kbts__ByteSwapArray16Context(Context, KBTS__POINTER_AFTER(kbts_u16, Subst), Subst_ChainedClassSequenceRuleSetCount))
       {
-        kbts_u16 *BacktrackClassDefinition = KBTS__POINTER_OFFSET(kbts_u16, Subst, kbts__ReadU16Unaligned(&Subst->BacktrackClassDefOffset));
+        // ek patch 0006: an offset of 0 is no class definition (as the shaper reads it), not one at Subst.
+        kbts_un BacktrackClassDefOffset = kbts__ReadU16Unaligned(&Subst->BacktrackClassDefOffset);
+        kbts_u16 *BacktrackClassDefinition = BacktrackClassDefOffset ? KBTS__POINTER_OFFSET(kbts_u16, Subst, BacktrackClassDefOffset) : 0;
         kbts__ByteSwapClassDefinition(Context, BacktrackClassDefinition);
 
-        kbts_u16 *InputClassDefinition = KBTS__POINTER_OFFSET(kbts_u16, Subst, kbts__ReadU16Unaligned(&Subst->InputClassDefOffset));
+        // ek patch 0006: an offset of 0 is no class definition (as the shaper reads it), not one at Subst.
+        kbts_un InputClassDefOffset = kbts__ReadU16Unaligned(&Subst->InputClassDefOffset);
+        kbts_u16 *InputClassDefinition = InputClassDefOffset ? KBTS__POINTER_OFFSET(kbts_u16, Subst, InputClassDefOffset) : 0;
         kbts__ByteSwapClassDefinition(Context, InputClassDefinition);
 
-        kbts_u16 *LookaheadClassDefinition = KBTS__POINTER_OFFSET(kbts_u16, Subst, kbts__ReadU16Unaligned(&Subst->LookaheadClassDefOffset));
+        // ek patch 0006: an offset of 0 is no class definition (as the shaper reads it), not one at Subst.
+        kbts_un LookaheadClassDefOffset = kbts__ReadU16Unaligned(&Subst->LookaheadClassDefOffset);
+        kbts_u16 *LookaheadClassDefinition = LookaheadClassDefOffset ? KBTS__POINTER_OFFSET(kbts_u16, Subst, LookaheadClassDefOffset) : 0;
         kbts__ByteSwapClassDefinition(Context, LookaheadClassDefinition);
 
         if(!Context->Error)
@@ -17798,10 +17972,29 @@ static void kbts__ByteSwapChainedSequenceContextSubtable(kbts__byteswap_context 
   else if(Format == 3)
   {
     kbts__chained_sequence_context_3 *Subst = (kbts__chained_sequence_context_3 *)Base;
-    kbts__unpacked_chained_sequence_context_3 Unpacked = kbts__UnpackChainedSequenceContext3(Subst, 1);
+    // ek patch 0009: each count is read through the bounds check before what it counts (they were read unchecked to
+    // size the check), then unpacked from the swapped bytes.
+    kbts_u16 *At = &Subst->BacktrackGlyphCount;
+    kbts_b32 InBounds = 1;
+    KBTS__FOR(ListIndex, 0, 4)
+    {
+      kbts_un Count;
+      kbts_un CountSize = (ListIndex == 3) ? 2 : 1; // the lookup records are two u16 each
+      if(!kbts__ByteSwap16InPlaceContext(Context, At, &Count) ||
+         !kbts__ByteSwapArray16Context(Context, At + 1, Count * CountSize))
+      {
+        InBounds = 0;
+        break;
+      }
+      At += 1 + Count * CountSize;
+    }
+    kbts__unpacked_chained_sequence_context_3 Unpacked = KBTS__ZERO;
+    if(InBounds)
+    {
+      Unpacked = kbts__UnpackChainedSequenceContext3(Subst, 0);
+    }
 
-    kbts_un U16Count = Unpacked.BacktrackCount + Unpacked.InputCount + Unpacked.LookaheadCount + Unpacked.RecordCount * 2 + 4;
-    if(kbts__ByteSwapArray16Context(Context, &Subst->BacktrackGlyphCount, U16Count))
+    if(InBounds)
     {
       KBTS__FOR(BacktrackCoverageIndex, 0, Unpacked.BacktrackCount)
       {
@@ -17853,9 +18046,58 @@ static void kbts__ByteSwapChainedSequenceContextSubtable(kbts__byteswap_context 
   }
 }
 
+// ek patch 0014: the shaper indexes arrays (substitutes, sequences, sets, value records, entry/exit records, mark and
+// base arrays) with a glyph's coverage index, unchecked. The specification asks for counts equal to the coverage's;
+// where a font's array is shorter, a glyph past it is not covered (as in HarfBuzz) instead of reading past the array.
+// Base is the subtable (extensions resolved), whose counts were checked with it. Lookups without a coverage-indexed
+// array: no limit.
+static kbts_un kbts__CoverageIndexLimit(kbts_shaping_table ShapingTable, kbts_un LookupType, kbts_u16 *Base)
+{
+  kbts_un Result = 0x10000;
+  kbts_un Format = kbts__ReadU16Unaligned(&Base[0]);
+  if(ShapingTable == KBTS_SHAPING_TABLE_GSUB)
+  {
+    if(((LookupType == 1) && (Format == 2)) || (LookupType == 2) || (LookupType == 3) || (LookupType == 4) ||
+       (((LookupType == 5) || (LookupType == 6)) && (Format == 1)))
+    {
+      Result = kbts__ReadU16Unaligned(&Base[2]);
+    }
+  }
+  else
+  {
+    if((LookupType == 1) && (Format == 2))
+    {
+      Result = kbts__ReadU16Unaligned(&Base[3]);
+    }
+    else if((LookupType == 2) && (Format == 1))
+    {
+      Result = kbts__ReadU16Unaligned(&Base[4]);
+    }
+    else if((LookupType == 3) || (((LookupType == 7) || (LookupType == 8)) && (Format == 1)))
+    {
+      Result = kbts__ReadU16Unaligned(&Base[2]);
+    }
+    else if((LookupType >= 4) && (LookupType <= 6))
+    {
+      // Mark-to-base, mark-to-ligature and mark-to-mark: the mark coverage indexes the mark array.
+      Result = kbts__ReadU16Unaligned(KBTS__POINTER_OFFSET(kbts_u16, Base, kbts__ReadU16Unaligned(&Base[4])));
+    }
+  }
+  return Result;
+}
+
+// ek patch 0014: the base (ligature, mark 2) coverage of a mark attachment indexes its base array, which starts with
+// its count.
+static kbts_b32 kbts__BaseCoverageInArray(kbts__cover_glyph_result Cover, kbts_u16 *Base)
+{
+  kbts_b32 Result = Cover.Valid &&
+                    (Cover.Index < kbts__ReadU16Unaligned(KBTS__POINTER_OFFSET(kbts_u16, Base, kbts__ReadU16Unaligned(&Base[5]))));
+  return Result;
+}
+
 static void kbts__ByteSwapGsubLookupSubtable(kbts__byteswap_context *Context, kbts_un LookupType, kbts_u16 *Base)
 {
-  if(!kbts__AddressIsMarked(Context, Base))
+  if(!kbts__AddressIsMarked(Context, Base, KBTS__MARK(KBTS__MARK_GSUB_SUBTABLE, LookupType)))
   {
     while(LookupType == 7)
     {
@@ -17874,6 +18116,12 @@ static void kbts__ByteSwapGsubLookupSubtable(kbts__byteswap_context *Context, kb
 
         Base = KBTS__POINTER_OFFSET(kbts_u16, Subst, Subst_Offset);
         LookupType = Subst_LookupType;
+      }
+      // ek patch 0014: an extension of an extension, or one out of bounds, looped forever.
+      if(Context->Error || (LookupType == 7))
+      {
+        Context->Error = 1;
+        return;
       }
     }
 
@@ -18098,10 +18346,27 @@ static void kbts__ByteSwapGsubLookupSubtable(kbts__byteswap_context *Context, kb
       case 8:
       {
         kbts__reverse_chain_substitution *Subst = (kbts__reverse_chain_substitution *)Base;
-        kbts__unpacked_reverse_chain_substitution Unpacked = kbts__UnpackReverseChainSubstitution(Subst, 1);
+        // ek patch 0009: each count read through the bounds check before what it counts, as for chained contexts.
+        kbts_u16 *At = &Subst->BacktrackGlyphCount;
+        kbts_b32 InBounds = 1;
+        KBTS__FOR(ListIndex, 0, 3)
+        {
+          kbts_un Count;
+          if(!kbts__ByteSwap16InPlaceContext(Context, At, &Count) ||
+             !kbts__ByteSwapArray16Context(Context, At + 1, Count))
+          {
+            InBounds = 0;
+            break;
+          }
+          At += 1 + Count;
+        }
+        kbts__unpacked_reverse_chain_substitution Unpacked = KBTS__ZERO;
+        if(InBounds)
+        {
+          Unpacked = kbts__UnpackReverseChainSubstitution(Subst, 0);
+        }
 
-        kbts_un U16Count = Unpacked.BacktrackCount + Unpacked.GlyphCount + Unpacked.LookaheadCount + 3;
-        if(kbts__ByteSwapArray16Context(Context, &Subst->BacktrackGlyphCount, U16Count))
+        if(InBounds)
         {
           KBTS__FOR(BacktrackCoverageIndex, 0, Unpacked.BacktrackCount)
           {
@@ -18118,13 +18383,14 @@ static void kbts__ByteSwapGsubLookupSubtable(kbts__byteswap_context *Context, kb
       }
       break;
       }
+
     }
   }
 }
 
 static void kbts__ByteSwapGposLookupSubtable(kbts__byteswap_context *Context, kbts__lookup_list *LookupList, kbts_u16 LookupType, kbts_u16 *Base)
 {
-  if(!kbts__AddressIsMarked(Context, Base))
+  if(!kbts__AddressIsMarked(Context, Base, KBTS__MARK(KBTS__MARK_GPOS_SUBTABLE, LookupType)))
   {
     kbts_un LookupFormat;
     if(kbts__ByteSwap16InPlaceContext(Context, Base, &LookupFormat))
@@ -18242,7 +18508,17 @@ static void kbts__ByteSwapGposLookupSubtable(kbts__byteswap_context *Context, kb
             kbts_un Adjust_Class2Count = kbts__ReadU16Unaligned(&Adjust->Class2Count);
 
             kbts_u16 *RecordPair = Records;
-            KBTS__FOR(RecordIndex, 0, Adjust_Class1Count * Adjust_Class2Count)
+            // ek patch 0012: up to 65535 * 65535 records, each checked: they must fit in the table first.
+            kbts_un RecordCount = Adjust_Class1Count * Adjust_Class2Count;
+            if((Size1 + Size2) && ((kbts_un)(Context->BoundsEnd - (char *)Records) / (2 * (Size1 + Size2)) < RecordCount))
+            {
+              Context->Error = 1;
+            }
+            if(!(Size1 + Size2) || Context->Error)
+            {
+              RecordCount = 0;
+            }
+            KBTS__FOR(RecordIndex, 0, RecordCount)
             {
               kbts__ByteSwapValueRecord(Context, Adjust, Adjust_ValueFormat1, RecordPair);
               RecordPair += Size1;
@@ -18351,10 +18627,18 @@ static void kbts__ByteSwapGposLookupSubtable(kbts__byteswap_context *Context, kb
           if(kbts__ByteSwap16InPlaceContext(Context, &Adjust->LookupType, &Adjust_LookupType) &&
              kbts__ByteSwap32InPlaceContext(Context, &Adjust->Offset, &Adjust_Offset))
           {
-            kbts__ByteSwapGposLookupSubtable(Context, LookupList, (kbts_u16)Adjust_LookupType, KBTS__POINTER_OFFSET(kbts_u16, Adjust, Adjust_Offset));
+            if(Adjust_LookupType == 9) // ek patch 0014: extensions of extensions recursed as deep as the table allows
+            {
+              Context->Error = 1;
+            }
+            else
+            {
+              kbts__ByteSwapGposLookupSubtable(Context, LookupList, (kbts_u16)Adjust_LookupType, KBTS__POINTER_OFFSET(kbts_u16, Adjust, Adjust_Offset));
+            }
           }
         } break;
         }
+
       }
     }
   }
@@ -18387,9 +18671,14 @@ static void *kbts__BlobTableHeaderCheckedManualSize(kbts_blob_header *Header, kb
       Result = KBTS__POINTER_OFFSET(void, Header, Table->OffsetFromStartOfFile);
       *TableEnd = KBTS__POINTER_OFFSET(char, Result, TableLength);
     }
-    else if(Error)
+    else
     {
-      *Error = KBTS_LOAD_FONT_ERROR_INVALID_FONT;
+      // ek patch 0010: shorter than its header: dropped, or the shaper reads the header anyway (GSUB, GPOS).
+      Table->Length = 0;
+      if(Error)
+      {
+        *Error = KBTS_LOAD_FONT_ERROR_INVALID_FONT;
+      }
     }
   }
 
@@ -18412,6 +18701,10 @@ static kbts_glyph_classes kbts__GlyphClasses(kbts_font *Font, kbts_u32 Id)
     {
       kbts_u16 *ClassDefBase = KBTS__POINTER_OFFSET(kbts_u16, Gdef, Gdef_ClassDefinitionOffset);
       Result.Class = kbts__GlyphClassFromTable(ClassDefBase, Id).Class;
+      if(Result.Class > KBTS__GLYPH_CLASS_COMPONENT) // ek patch 0011: GDEF defines classes 1..4; others are none
+      {
+        Result.Class = 0;
+      }
     }
 
     if(Gdef_MarkAttachmentClassDefinitionOffset &&
@@ -20361,6 +20654,7 @@ static kbts_b32 kbts__DoSingleAdjustment(kbts_shape_scratchpad *Scratchpad, kbts
       kbts_un CoverageOffset = kbts__ReadU16Unaligned(&Base[1]);
       Coverage = KBTS__POINTER_OFFSET(kbts__coverage, Base, CoverageOffset);
       Cover = kbts__CoverGlyph(Coverage, CurrentGlyph->Id);
+      Cover.Valid = Cover.Valid && (Cover.Index < kbts__CoverageIndexLimit(KBTS_SHAPING_TABLE_GPOS, Lookup.Type, Base)); // ek patch 0014
     }
 
     if(Cover.Valid)
@@ -20579,6 +20873,7 @@ static kbts_b32 kbts__DoSingleAdjustment(kbts_shape_scratchpad *Scratchpad, kbts
         {
           // For two cursive glyphs to be aligned, they both need to be defined by the same cursive attachment table.
           kbts__cover_glyph_result PrevCover = kbts__CoverGlyph(Coverage, Prev->Id);
+          PrevCover.Valid = PrevCover.Valid && (PrevCover.Index < kbts__CoverageIndexLimit(KBTS_SHAPING_TABLE_GPOS, Lookup.Type, Base)); // ek patch 0014
 
           if(PrevCover.Valid)
           {
@@ -20797,7 +21092,7 @@ static kbts_b32 kbts__DoSingleAdjustment(kbts_shape_scratchpad *Scratchpad, kbts
                 kbts_b32 ValidBase = 0;
 
                 kbts__cover_glyph_result BaseCover = kbts__CoverGlyph(BaseCoverage, PrevGlyph->Id);
-                ValidBase = BaseCover.Valid;
+                ValidBase = kbts__BaseCoverageInArray(BaseCover, Base); // ek patch 0014
 
                 if(ValidBase)
                 {
@@ -20829,7 +21124,7 @@ static kbts_b32 kbts__DoSingleAdjustment(kbts_shape_scratchpad *Scratchpad, kbts
             // @Speed: This is duplicating work in the :MultipleSubstSadness case.
             kbts__cover_glyph_result BaseCover = kbts__CoverGlyph(BaseCoverage, BaseGlyph->Id);
             kbts_un BaseIndex = BaseCover.Index;
-            kbts_b32 ValidBase = BaseCover.Valid;
+            kbts_b32 ValidBase = kbts__BaseCoverageInArray(BaseCover, Base); // ek patch 0014
 
             if(ValidBase)
             {
@@ -20837,7 +21132,8 @@ static kbts_b32 kbts__DoSingleAdjustment(kbts_shape_scratchpad *Scratchpad, kbts
               kbts_u16 *BaseAnchorOffsets = KBTS__POINTER_AFTER(kbts_u16, BaseArray) + BaseIndex * MarkClassCount;
               kbts__mark_info MarkInfo = kbts__GetMarkInfo(Adjust, kbts__ReadU16Unaligned(&Adjust->MarkArrayOffset), Cover.Index);
 
-              kbts_u16 BaseAnchorOffset = kbts__ReadU16Unaligned(&BaseAnchorOffsets[kbts__ReadU16Unaligned(&MarkInfo.Record->Class)]);
+              kbts_un MarkClass = kbts__ReadU16Unaligned(&MarkInfo.Record->Class);
+              kbts_u16 BaseAnchorOffset = (MarkClass < MarkClassCount) ? kbts__ReadU16Unaligned(&BaseAnchorOffsets[MarkClass]) : 0; // ek patch 0014
               if(BaseAnchorOffset)
               {
                 kbts__anchor *BaseAnchor = KBTS__POINTER_OFFSET(kbts__anchor, BaseArray, BaseAnchorOffset);
@@ -20895,7 +21191,7 @@ static kbts_b32 kbts__DoSingleAdjustment(kbts_shape_scratchpad *Scratchpad, kbts
                                                                     LigatureGlyph->Id);
 
           kbts_un LigatureIndex = LigatureCover.Index;
-          kbts_b32 ValidLigature = LigatureCover.Valid;
+          kbts_b32 ValidLigature = kbts__BaseCoverageInArray(LigatureCover, Base); // ek patch 0014
 
           if(ValidLigature)
           {
@@ -20911,7 +21207,11 @@ static kbts_b32 kbts__DoSingleAdjustment(kbts_shape_scratchpad *Scratchpad, kbts
               LigatureComponentIndexPlusOne = LigatureAttach_Count;
             }
 
-            if(LigatureComponentIndexPlusOne <= LigatureAttach_Count)
+            // ek patch 0014: a component without an anchor for the mark's class (offset 0, or none) takes no mark: the
+            // anchor was read through a null pointer.
+            kbts_un CheckedAnchorIndex = LigatureComponentIndexPlusOne ? (LigatureComponentIndexPlusOne - 1) : (LigatureAttach_Count - 1);
+            if(LigatureAttach_Count && (LigatureComponentIndexPlusOne <= LigatureAttach_Count) &&
+               kbts__GetLigatureAttachAnchor(Adjust, LigatureAttach, kbts__ReadU16Unaligned(&MarkInfo.Record->Class), CheckedAnchorIndex))
             {
               kbts_un AnchorIndex = LigatureComponentIndexPlusOne;
               if(AnchorIndex)
@@ -21208,6 +21508,7 @@ static kbts__substitution_result_flags kbts__DoSubstitution(kbts_shape_scratchpa
         {
           kbts__coverage *Coverage = KBTS__POINTER_OFFSET(kbts__coverage, Subtable, kbts__ReadU16Unaligned(&Subtable[1]));
           Cover = kbts__CoverGlyph(Coverage, CurrentGlyph->Id);
+          Cover.Valid = Cover.Valid && (Cover.Index < kbts__CoverageIndexLimit(KBTS_SHAPING_TABLE_GSUB, Lookup.Type, Subtable)); // ek patch 0014
         }
 
         if(Cover.Valid)
@@ -23920,7 +24221,8 @@ static kbts_glyph *kbts__BeginCluster(kbts_shape_scratchpad *Scratchpad, kbts_gl
         // However, the PREF flag is also used to find the syllable base again in EndCluster,
         // so we have to be precise with it.
         Scratch[1] = *Glyph;
-        if(kbts__WouldSubstitute(Scratchpad, Config, Storage, LookupList, Frames, Pref, 0, Scratch, 2))
+        if(LastGlyph && // ek patch 0015: a font whose pref matches after the empty first slot attached it to no glyph
+           kbts__WouldSubstitute(Scratchpad, Config, Storage, LookupList, Frames, Pref, 0, Scratch, 2))
         {
           LastGlyph->Flags |= KBTS_GLYPH_FLAG_PREF;
           Glyph->Flags |= KBTS_GLYPH_FLAG_PREF;
@@ -25030,7 +25332,7 @@ static kbts_shape_config *kbts__PlaceShapeConfig(kbts_font *Font, kbts_script Sc
       AxisCount = (kbts_un)AxisCountS;
     }
 
-    kbts_s16 VariationVectorNormalized[KBTS__MAX_VARIATION_AXIS_COUNT];
+    kbts_s16 VariationVectorNormalized[KBTS__MAX_VARIATION_AXIS_COUNT] = {0}; // ek patch 0004: 0 past the font's axes
     kbts_NormalizeVariationVector(Font, VariationVector, VariationVectorNormalized);
 
     kbts__murmur_state Murmur;
@@ -26067,7 +26369,7 @@ KBTS_EXPORT float kbts_FontMetric(kbts_font *Font, kbts_u32 Tag, float *Variatio
           // @Hardcoded
           if(kbts__ReadU16Unaligned(&VariationRegionList->AxisCount) <= 64)
           {
-            kbts_s16 VariationVectorNormalized[64];
+            kbts_s16 VariationVectorNormalized[64] = {0}; // ek patch 0004: 0 past the font's axes
             kbts_NormalizeVariationVector(Font, VariationVector, (kbts_s16 *)VariationVectorNormalized);
 
             Result = kbts__ItemVariationStoreDelta(Store, kbts__ReadU16Unaligned(&FoundValueRecord->DeltaSetOuterIndex), kbts__ReadU16Unaligned(&FoundValueRecord->DeltaSetInnerIndex), VariationVectorNormalized);
@@ -28204,13 +28506,17 @@ static int kbts__ShapeRun(kbts_shape_context *Context, kbts_run *Run, int Versio
         {
           int AxisCount;
           kbts_GetVariationInfo(RunFontInfo->Font, &AxisCount, 0);
-          RunFontInfo->VariationVectorNormalized = kbts__PushArray(&Context->ScratchArena, kbts_s16, AxisCount);
+          // ek patch 0004: KBTS__MAX_VARIATION_AXIS_COUNT coordinates, 0 past the font's axes (variation stores may
+          // name more axes than fvar).
+          (void)AxisCount;
+          RunFontInfo->VariationVectorNormalized = kbts__PushArray(&Context->ScratchArena, kbts_s16, KBTS__MAX_VARIATION_AXIS_COUNT);
           if(!RunFontInfo->VariationVectorNormalized)
           {
             Context->Error |= KBTS_SHAPE_ERROR_OUT_OF_MEMORY;
 
             return 0;
           }
+          KBTS_MEMSET(RunFontInfo->VariationVectorNormalized, 0, sizeof(kbts_s16) * KBTS__MAX_VARIATION_AXIS_COUNT);
 
           kbts_NormalizeVariationVector(RunFontInfo->Font, RunFontInfo->VariationVector, RunFontInfo->VariationVectorNormalized);
         }
@@ -28615,6 +28921,7 @@ KBTS_EXPORT kbts_load_font_error kbts_LoadFont(kbts_font *Font, kbts_load_font_s
 
       kbts_un BlobSizeExcludingHeader = OutputSize - sizeof(kbts_blob_header);
       kbts_un ScratchSize = (kbts_un)KBTS__IDIV_ROUND_UP(BlobSizeExcludingHeader, 32) * sizeof(kbts_u32);
+      ScratchSize += BlobSizeExcludingHeader * sizeof(kbts_u32); // ek patch 0002: MarkedTypes
 
       if((ScratchSize > 0x7FFFFFFF) ||
          (OutputSize > 0x7FFFFFFF))
@@ -28766,7 +29073,8 @@ static void kbts__MarkMatrixClassDef(kbts_u32 *Matrix, kbts_un SubtableIndex, kb
         kbts_un GlyphId = ClassDef_StartGlyphId + GlyphIndex;
         kbts_un GlyphClass = kbts__ReadU16Unaligned(&GlyphClasses[GlyphIndex]);
 
-        if((GlyphId >= (ClassesIncludedLength * 64)) ||
+        // ek patch 0008: the class's range is tested, as for format 2 (GlyphId was tested: a class past the array read past it).
+        if((GlyphClass >= (ClassesIncludedLength * 64)) ||
            (ClassesIncluded[GlyphClass / 64] & (1ull << (GlyphClass % 64))))
         {
           if(GlyphId < GlyphCount)
@@ -28868,6 +29176,9 @@ KBTS_EXPORT kbts_load_font_error kbts_PlaceBlob(kbts_font *Font, kbts_load_font_
     kbts_un MarkedBytesBitfieldSize = KBTS__IDIV_ROUND_UP(FileSizeExcludingHeader, 32) * sizeof(kbts_u32);
     ByteSwapContext.MarkedBytesBitfield = (kbts_u32 *)ScratchMemory;
     KBTS_MEMSET(ByteSwapContext.MarkedBytesBitfield, 0, MarkedBytesBitfieldSize);
+    // ek patch 0002
+    ByteSwapContext.MarkedTypes = (kbts_u32 *)((char *)ScratchMemory + MarkedBytesBitfieldSize);
+    KBTS_MEMSET(ByteSwapContext.MarkedTypes, 0, FileSizeExcludingHeader * sizeof(kbts_u32));
 
     kbts__BeginBounds(&ByteSwapContext, ByteSwapContext.FileBase, ByteSwapContext.FileEnd);
 
@@ -29325,6 +29636,18 @@ KBTS_EXPORT kbts_load_font_error kbts_PlaceBlob(kbts_font *Font, kbts_load_font_
           if(kbts__ByteSwapArray16Context(&ByteSwapContext, &NameRecords->PlatformId, Name_Count * 6))
           {
             kbts__MarkOkToReadContext(&ByteSwapContext, NameRecords + Name_Count, TableEnd - (char *)(NameRecords + Name_Count));
+
+            // ek patch 0007: a string that isn't inside the table is read as empty.
+            kbts_un TableLength = (kbts_un)(TableEnd - (char *)Name);
+            kbts_un StringStorageOffset = kbts__ReadU16Unaligned(&Name->StringStorageOffset);
+            KBTS__FOR(RecordIndex, 0, Name_Count)
+            {
+              kbts__name_record *Record = &NameRecords[RecordIndex];
+              if((StringStorageOffset + kbts__ReadU16Unaligned(&Record->StringOffset) + kbts__ReadU16Unaligned(&Record->Length)) > TableLength)
+              {
+                kbts__WriteU16Unaligned(&Record->Length, 0);
+              }
+            }
           }
         }
 
@@ -29356,6 +29679,16 @@ KBTS_EXPORT kbts_load_font_error kbts_PlaceBlob(kbts_font *Font, kbts_load_font_
             goto InvalidFont;
           }
 
+          // ek patch 0001: kb keeps normalized coordinates in arrays of KBTS__MAX_VARIATION_AXIS_COUNT, and reads axis
+          // records as 20 bytes and instances as at least 4 + 4 * AxisCount: a font that doesn't fit isn't variable.
+          if((AxisCount > KBTS__MAX_VARIATION_AXIS_COUNT) ||
+             (kbts__ReadU16Unaligned(&Fvar->AxisSize) != sizeof(kbts__variation_axis_record)) ||
+             (InstanceSize < (sizeof(kbts__instance_record) + sizeof(kbts__fixed16_16) * AxisCount)))
+          {
+            Header->Tables[KBTS_BLOB_TABLE_ID_FVAR].Length = 0;
+            AxisCount = InstanceCount = 0;
+          }
+
           KBTS__FOR(AxisIndex, 0, AxisCount)
           {
             kbts__variation_axis_record *Axis = &Axes[AxisIndex];
@@ -29363,6 +29696,22 @@ KBTS_EXPORT kbts_load_font_error kbts_PlaceBlob(kbts_font *Font, kbts_load_font_
             kbts__MarkOkToReadContext(&ByteSwapContext, &Axis->Tag, sizeof(Axis->Tag));
             kbts__ByteSwapArray32Context(&ByteSwapContext, (kbts_u32 *)&Axis->MinValue, 3);
             kbts__ByteSwapArray16Context(&ByteSwapContext, &Axis->Flags, 2);
+          }
+
+          // ek patch 0003: normalizing divides by (default - min) and (max - default): every axis must have
+          // min <= default <= max, or the font isn't variable.
+          KBTS__FOR(AxisIndex, 0, AxisCount)
+          {
+            kbts__variation_axis_record *Axis = &Axes[AxisIndex];
+            kbts_s32 Min = (kbts_s32)kbts__ReadU32Unaligned((kbts_u32 *)&Axis->MinValue);
+            kbts_s32 Default = (kbts_s32)kbts__ReadU32Unaligned((kbts_u32 *)&Axis->DefaultValue);
+            kbts_s32 Max = (kbts_s32)kbts__ReadU32Unaligned((kbts_u32 *)&Axis->MaxValue);
+            if(!ByteSwapContext.Error && ((Min > Default) || (Default > Max)))
+            {
+              Header->Tables[KBTS_BLOB_TABLE_ID_FVAR].Length = 0;
+              InstanceCount = 0;
+              break;
+            }
           }
 
           kbts_b32 InstancesContainPostscriptNameId = (InstanceSize >= (sizeof(kbts__instance_record) + sizeof(kbts__fixed16_16) * AxisCount + sizeof(kbts_u16)));
@@ -29399,11 +29748,23 @@ KBTS_EXPORT kbts_load_font_error kbts_PlaceBlob(kbts_font *Font, kbts_load_font_
           char *At = KBTS__POINTER_AFTER(char, Avar);
           kbts_un Avar_AxisCount = kbts__ReadU16Unaligned(&Avar->AxisCount);
 
+          // ek patch 0001: kb reads one segment map per fvar axis, so avar must have that many, all in the table.
+          kbts__fvar *Fvar = kbts__BlobTableDataType(Header, KBTS_BLOB_TABLE_ID_FVAR, kbts__fvar);
+          if(!Fvar || (Avar_AxisCount != kbts__ReadU16Unaligned(&Fvar->AxisCount)))
+          {
+            Header->Tables[KBTS_BLOB_TABLE_ID_AVAR].Length = 0;
+            Avar_AxisCount = 0;
+          }
+
           KBTS__FOR(AxisIndex, 0, Avar_AxisCount)
           {
             kbts__segment_maps *SegmentMaps = (kbts__segment_maps *)At;
 
-            if((char *)(SegmentMaps + 1) <= TableEnd)
+            if((char *)(SegmentMaps + 1) > TableEnd)
+            {
+              goto InvalidFont;
+            }
+            else
             {
               kbts_un SegmentMaps_PositionMapCount;
               if(kbts__ByteSwap16InPlaceContext(&ByteSwapContext, &SegmentMaps->PositionMapCount, &SegmentMaps_PositionMapCount))

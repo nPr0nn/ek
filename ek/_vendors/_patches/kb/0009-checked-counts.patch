@@ -1,0 +1,66 @@
+--- a/kb_text_shape.h
++++ b/kb_text_shape.h
+@@ -17943,10 +17943,29 @@
+   else if(Format == 3)
+   {
+     kbts__chained_sequence_context_3 *Subst = (kbts__chained_sequence_context_3 *)Base;
+-    kbts__unpacked_chained_sequence_context_3 Unpacked = kbts__UnpackChainedSequenceContext3(Subst, 1);
++    // ek patch 0009: each count is read through the bounds check before what it counts (they were read unchecked to
++    // size the check), then unpacked from the swapped bytes.
++    kbts_u16 *At = &Subst->BacktrackGlyphCount;
++    kbts_b32 InBounds = 1;
++    KBTS__FOR(ListIndex, 0, 4)
++    {
++      kbts_un Count;
++      kbts_un CountSize = (ListIndex == 3) ? 2 : 1; // the lookup records are two u16 each
++      if(!kbts__ByteSwap16InPlaceContext(Context, At, &Count) ||
++         !kbts__ByteSwapArray16Context(Context, At + 1, Count * CountSize))
++      {
++        InBounds = 0;
++        break;
++      }
++      At += 1 + Count * CountSize;
++    }
++    kbts__unpacked_chained_sequence_context_3 Unpacked = KBTS__ZERO;
++    if(InBounds)
++    {
++      Unpacked = kbts__UnpackChainedSequenceContext3(Subst, 0);
++    }
+ 
+-    kbts_un U16Count = Unpacked.BacktrackCount + Unpacked.InputCount + Unpacked.LookaheadCount + Unpacked.RecordCount * 2 + 4;
+-    if(kbts__ByteSwapArray16Context(Context, &Subst->BacktrackGlyphCount, U16Count))
++    if(InBounds)
+     {
+       KBTS__FOR(BacktrackCoverageIndex, 0, Unpacked.BacktrackCount)
+       {
+@@ -18243,10 +18262,27 @@
+       case 8:
+       {
+         kbts__reverse_chain_substitution *Subst = (kbts__reverse_chain_substitution *)Base;
+-        kbts__unpacked_reverse_chain_substitution Unpacked = kbts__UnpackReverseChainSubstitution(Subst, 1);
++        // ek patch 0009: each count read through the bounds check before what it counts, as for chained contexts.
++        kbts_u16 *At = &Subst->BacktrackGlyphCount;
++        kbts_b32 InBounds = 1;
++        KBTS__FOR(ListIndex, 0, 3)
++        {
++          kbts_un Count;
++          if(!kbts__ByteSwap16InPlaceContext(Context, At, &Count) ||
++             !kbts__ByteSwapArray16Context(Context, At + 1, Count))
++          {
++            InBounds = 0;
++            break;
++          }
++          At += 1 + Count;
++        }
++        kbts__unpacked_reverse_chain_substitution Unpacked = KBTS__ZERO;
++        if(InBounds)
++        {
++          Unpacked = kbts__UnpackReverseChainSubstitution(Subst, 0);
++        }
+ 
+-        kbts_un U16Count = Unpacked.BacktrackCount + Unpacked.GlyphCount + Unpacked.LookaheadCount + 3;
+-        if(kbts__ByteSwapArray16Context(Context, &Subst->BacktrackGlyphCount, U16Count))
++        if(InBounds)
+         {
+           KBTS__FOR(BacktrackCoverageIndex, 0, Unpacked.BacktrackCount)
+           {

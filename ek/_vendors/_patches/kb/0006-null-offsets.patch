@@ -1,0 +1,41 @@
+--- a/kb_text_shape.h
++++ b/kb_text_shape.h
+@@ -16931,10 +16931,13 @@
+ 
+     if(Anchor_Format == 3)
+     {
+-      kbts__device *XDevice = KBTS__POINTER_OFFSET(kbts__device, Anchor, Anchor->U.XDeviceOffset);
++      // ek patch 0006: an offset of 0 is no device table (as the shaper reads it), not one at Anchor.
++      kbts_un XDeviceOffset = kbts__ReadU16Unaligned(&Anchor->U.XDeviceOffset);
++      kbts_un YDeviceOffset = kbts__ReadU16Unaligned(&Anchor->YDeviceOffset);
++      kbts__device *XDevice = XDeviceOffset ? KBTS__POINTER_OFFSET(kbts__device, Anchor, XDeviceOffset) : 0;
+       kbts__ByteSwapDevice(Context, XDevice);
+ 
+-      kbts__device *YDevice = KBTS__POINTER_OFFSET(kbts__device, Anchor, Anchor->YDeviceOffset);
++      kbts__device *YDevice = YDeviceOffset ? KBTS__POINTER_OFFSET(kbts__device, Anchor, YDeviceOffset) : 0;
+       kbts__ByteSwapDevice(Context, YDevice);
+     }
+   }
+@@ -17859,13 +17862,19 @@
+       kbts_un Subst_ChainedClassSequenceRuleSetCount = kbts__ReadU16Unaligned(&Subst->ChainedClassSequenceRuleSetCount);
+       if(kbts__ByteSwapArray16Context(Context, KBTS__POINTER_AFTER(kbts_u16, Subst), Subst_ChainedClassSequenceRuleSetCount))
+       {
+-        kbts_u16 *BacktrackClassDefinition = KBTS__POINTER_OFFSET(kbts_u16, Subst, kbts__ReadU16Unaligned(&Subst->BacktrackClassDefOffset));
++        // ek patch 0006: an offset of 0 is no class definition (as the shaper reads it), not one at Subst.
++        kbts_un BacktrackClassDefOffset = kbts__ReadU16Unaligned(&Subst->BacktrackClassDefOffset);
++        kbts_u16 *BacktrackClassDefinition = BacktrackClassDefOffset ? KBTS__POINTER_OFFSET(kbts_u16, Subst, BacktrackClassDefOffset) : 0;
+         kbts__ByteSwapClassDefinition(Context, BacktrackClassDefinition);
+ 
+-        kbts_u16 *InputClassDefinition = KBTS__POINTER_OFFSET(kbts_u16, Subst, kbts__ReadU16Unaligned(&Subst->InputClassDefOffset));
++        // ek patch 0006: an offset of 0 is no class definition (as the shaper reads it), not one at Subst.
++        kbts_un InputClassDefOffset = kbts__ReadU16Unaligned(&Subst->InputClassDefOffset);
++        kbts_u16 *InputClassDefinition = InputClassDefOffset ? KBTS__POINTER_OFFSET(kbts_u16, Subst, InputClassDefOffset) : 0;
+         kbts__ByteSwapClassDefinition(Context, InputClassDefinition);
+ 
+-        kbts_u16 *LookaheadClassDefinition = KBTS__POINTER_OFFSET(kbts_u16, Subst, kbts__ReadU16Unaligned(&Subst->LookaheadClassDefOffset));
++        // ek patch 0006: an offset of 0 is no class definition (as the shaper reads it), not one at Subst.
++        kbts_un LookaheadClassDefOffset = kbts__ReadU16Unaligned(&Subst->LookaheadClassDefOffset);
++        kbts_u16 *LookaheadClassDefinition = LookaheadClassDefOffset ? KBTS__POINTER_OFFSET(kbts_u16, Subst, LookaheadClassDefOffset) : 0;
+         kbts__ByteSwapClassDefinition(Context, LookaheadClassDefinition);
+ 
+         if(!Context->Error)

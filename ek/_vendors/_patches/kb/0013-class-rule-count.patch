@@ -1,0 +1,14 @@
+--- a/kb_text_shape.h
++++ b/kb_text_shape.h
+@@ -17489,6 +17489,11 @@
+                   {
+                     kbts_un Rule_GlyphCount = kbts__ReadU16Unaligned(&Rule->GlyphCount);
+                     kbts_un Rule_SequenceLookupCount = kbts__ReadU16Unaligned(&Rule->SequenceLookupCount);
++                    if(!Rule_GlyphCount) // ek patch 0013: as patch 0012, for class sequence rules
++                    {
++                      Context->Error = 1;
++                      break;
++                    }
+ 
+                     kbts__ByteSwapArray16Context(Context, KBTS__POINTER_AFTER(kbts_u16, Rule), Rule_GlyphCount - 1 + 2 * Rule_SequenceLookupCount);
+                   }

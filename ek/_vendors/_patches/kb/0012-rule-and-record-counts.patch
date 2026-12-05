@@ -1,0 +1,33 @@
+--- a/kb_text_shape.h
++++ b/kb_text_shape.h
+@@ -17444,6 +17444,11 @@
+               {
+                 kbts_un Rule_GlyphCount = kbts__ReadU16Unaligned(&Rule->GlyphCount);
+                 kbts_un Rule_SequenceLookupCount = kbts__ReadU16Unaligned(&Rule->SequenceLookupCount);
++                if(!Rule_GlyphCount) // ek patch 0012: the count includes the first glyph, so it is at least 1
++                {
++                  Context->Error = 1;
++                  break;
++                }
+                 kbts__ByteSwapArray16Context(Context, KBTS__POINTER_AFTER(kbts_u16, Rule), Rule_GlyphCount - 1 + Rule_SequenceLookupCount * 2);
+               }
+             }
+@@ -18431,7 +18436,17 @@
+             kbts_un Adjust_Class2Count = kbts__ReadU16Unaligned(&Adjust->Class2Count);
+ 
+             kbts_u16 *RecordPair = Records;
+-            KBTS__FOR(RecordIndex, 0, Adjust_Class1Count * Adjust_Class2Count)
++            // ek patch 0012: up to 65535 * 65535 records, each checked: they must fit in the table first.
++            kbts_un RecordCount = Adjust_Class1Count * Adjust_Class2Count;
++            if((Size1 + Size2) && ((kbts_un)(Context->BoundsEnd - (char *)Records) / (2 * (Size1 + Size2)) < RecordCount))
++            {
++              Context->Error = 1;
++            }
++            if(!(Size1 + Size2) || Context->Error)
++            {
++              RecordCount = 0;
++            }
++            KBTS__FOR(RecordIndex, 0, RecordCount)
+             {
+               kbts__ByteSwapValueRecord(Context, Adjust, Adjust_ValueFormat1, RecordPair);
+               RecordPair += Size1;
