@@ -1,40 +1,10 @@
-// The stb_truetype adapter: the only file that includes it. stb reads the
-// font's tables (cmap, metrics, glyf/CFF outlines); our rasterizer, Slug and
-// the distance fields draw. stb's own rasterizer stays in reach only as the
-// tests' reference (ek_tt_reference_bitmap).
-//
-// stb allocates through STBTT_malloc(size, userdata), userdata being the
-// fontinfo's: each call works on a copy of the fontinfo whose userdata is the
-// arena for that call, so lanes can read one font at once.
-
-void *ek_tt_malloc(u64 size, void *arena) {
-  EK_ASSERT(arena && "stb_truetype allocated outside an ek_tt call");
-  return ek_arena_push(arena, size, 16);
-}
-
-u64 ek_tt_strlen(const c8 *s) {
-  u64 n = 0;
-  while (s[n]) n++;
-  return n;
-}
-
-#include "stb/stb_truetype.h"
-
-// A table's offset in the font (0: none there): the table directory follows the 12-byte offset subtable, 16 bytes an
-// entry (tag, checksum, offset, length).
-static u32 ek_tt_find_table(const u8 *data, u32 font, const c8 *tag) {
-  u32 count = (u32)data[font + 4] << 8 | data[font + 5];
-  for (u32 i = 0; i < count; i++) {
-    const u8 *e = data + font + 12u + 16u * i;
-    if (e[0] == (u8)tag[0] && e[1] == (u8)tag[1] && e[2] == (u8)tag[2] && e[3] == (u8)tag[3]) {
-      return (u32)e[8] << 24 | (u32)e[9] << 16 | (u32)e[10] << 8 | e[11];
-    }
-  }
-  return 0;
-}
+// The text service's font layer over ek_ttf (ek_ttf.h, our sfnt reader): ems instead of font units, outlines as
+// quadratic curves (cubics split within EK_TEXT_CUBIC_TOLERANCE), and the tables ek_ttf leaves to its users: COLRv0
+// colour layers with their CPAL palette, and the OpenType MATH table for ek_latex.
 
 typedef struct {
-  stbtt_fontinfo info; // userdata NULL: copied per call
+  ek_ttf_t ttf;
+  const u8 *data;
   f32 scale;           // 1 / units per em
   u64 size;            // the file's bytes
   // Colour glyphs (COLRv0 with a CPAL palette), checked at open; 0: none.
@@ -52,45 +22,45 @@ static u16 ek_tt_u16(const u8 *p) { return (u16)((u32)p[0] << 8 | p[1]); }
 static s16 ek_tt_s16(const u8 *p) { return (s16)ek_tt_u16(p); }
 static u32 ek_tt_u32(const u8 *p) { return (u32)p[0] << 24 | (u32)p[1] << 16 | (u32)p[2] << 8 | p[3]; }
 
+// A table's offset in the file (0: absent). ek_ttf checks that it lies inside the file.
+static u32 ek_tt_table(const ek_tt_font_t *f, u32 tag) {
+  sp_mem_slice_t t = ek_ttf_table(&f->ttf, tag);
+  return t.len ? (u32)(t.data - f->data) : 0u;
+}
+
 // data must outlive the font (the caller keeps a copy in the font's arena).
 static ek_tt_font_t *ek_tt_open(ek_arena_t *arena, const u8 *data, u64 size, ek_font_info_t *info) {
   *info = (ek_font_info_t){0};
-  if (size < 12 || size > 0x7FFFFFFFu) return NULL;
-  int offset = stbtt_GetFontOffsetForIndex(data, 0);
-  if (offset < 0) return NULL;
   ek_tt_font_t *f = EK_PUSH(arena, ek_tt_font_t);
-  if (!stbtt_InitFont(&f->info, data, offset)) return NULL;
-  f->info.userdata = NULL;
-  u32 upem = ek_tt_u16(data + f->info.head + 18);
-  if (upem < 16 || upem > 16384) return NULL;
+  if (ek_ttf_open(&f->ttf, (sp_mem_slice_t){ .data = (u8 *)data, .len = size }, 0) != EK_OK) return NULL;
+  f->data = data;
+  u32 upem = f->ttf.units_per_em;
   f->scale = 1.0f / (f32)upem;
-  int ascent = 0, descent = 0, gap = 0;
-  stbtt_GetFontVMetrics(&f->info, &ascent, &descent, &gap);
-  if (ascent == 0 && descent == 0) stbtt_GetFontVMetricsOS2(&f->info, &ascent, &descent, &gap);
+  ek_ttf_metrics_t m;
+  ek_ttf_metrics(&f->ttf, &m);
+  s32 ascent = m.ascent, descent = m.descent, gap = m.line_gap;
+  if (ascent == 0 && descent == 0 && m.has_typo) ascent = m.typo_ascent, descent = m.typo_descent, gap = m.typo_line_gap;
   info->ascent = (f32)ascent * f->scale;
   info->descent = (f32)descent * f->scale;
   info->line_gap = (f32)gap * f->scale;
   info->units_per_em = (f32)upem;
-  info->glyph_count = (u32)f->info.numGlyphs;
+  info->glyph_count = f->ttf.glyph_count;
   // Cap and x heights: OS/2 version 2 and up has them; else the ink of H and x.
-  u32 os2 = ek_tt_find_table((const u8 *)data, (u32)offset, "OS/2");
-  if (os2 && (u64)os2 + 90 <= size && ek_tt_u16(data + os2) >= 2) {
-    info->x_height = (f32)ek_tt_s16(data + os2 + 86) * f->scale;
-    info->cap_height = (f32)ek_tt_s16(data + os2 + 88) * f->scale;
+  info->x_height = (f32)m.x_height * f->scale;
+  info->cap_height = (f32)m.cap_height * f->scale;
+  ek_ttf_box_t box;
+  if (info->cap_height <= 0.0f && ek_ttf_glyph_box(&f->ttf, ek_ttf_glyph(&f->ttf, 'H'), &box)) {
+    info->cap_height = box.y1 * f->scale;
   }
-  int x0, y0, x1, y1;
-  if (info->cap_height <= 0.0f && stbtt_GetGlyphBox(&f->info, stbtt_FindGlyphIndex(&f->info, 'H'), &x0, &y0, &x1, &y1)) {
-    info->cap_height = (f32)y1 * f->scale;
-  }
-  if (info->x_height <= 0.0f && stbtt_GetGlyphBox(&f->info, stbtt_FindGlyphIndex(&f->info, 'x'), &x0, &y0, &x1, &y1)) {
-    info->x_height = (f32)y1 * f->scale;
+  if (info->x_height <= 0.0f && ek_ttf_glyph_box(&f->ttf, ek_ttf_glyph(&f->ttf, 'x'), &box)) {
+    info->x_height = box.y1 * f->scale;
   }
   f->size = size;
   // COLRv0: version 0 (or 1, whose v0 part is the same), base glyph records
   // (glyph, first layer, layer count; sorted by glyph) and layer records
   // (glyph, palette entry); CPAL's palette 0 gives the colours (BGRA).
-  u32 colr = ek_tt_find_table((const u8 *)data, (u32)offset, "COLR");
-  u32 cpal = ek_tt_find_table((const u8 *)data, (u32)offset, "CPAL");
+  u32 colr = ek_tt_table(f, EK_TTF_TAG('C', 'O', 'L', 'R'));
+  u32 cpal = ek_tt_table(f, EK_TTF_TAG('C', 'P', 'A', 'L'));
   if (colr && cpal && (u64)colr + 14 <= size && (u64)cpal + 14 <= size && ek_tt_u16(data + colr) <= 1) {
     u32 nb = ek_tt_u16(data + colr + 2), nl = ek_tt_u16(data + colr + 12);
     u32 bo = colr + ek_tt_u32(data + colr + 4), lo = colr + ek_tt_u32(data + colr + 8);
@@ -108,7 +78,7 @@ static ek_tt_font_t *ek_tt_open(ek_arena_t *arena, const u8 *data, u64 size, ek_
   }
   // OpenType MATH table (version 1.0): constants, glyph italic corrections /
   // accent attachment, and vertical/horizontal stretchy variants & assemblies.
-  u32 math = ek_tt_find_table((const u8 *)data, (u32)offset, "MATH");
+  u32 math = ek_tt_table(f, EK_TTF_TAG('M', 'A', 'T', 'H'));
   if (math && (u64)math + 10u <= size && ek_tt_u16(data + math) == 1u) {
     u32 c_off = ek_tt_u16(data + math + 4);
     u32 g_off = ek_tt_u16(data + math + 6);
@@ -211,22 +181,23 @@ static s32 ek_tt_coverage(const u8 *d, u64 size, u32 cov, u32 glyph) {
 
 static bool ek_tt_glyph_metrics(ek_tt_font_t *f, u32 glyph, ek_glyph_metrics_t *out) {
   *out = (ek_glyph_metrics_t){0};
-  if (glyph >= (u32)f->info.numGlyphs) return false;
-  int adv = 0, lsb = 0, x0 = 0, y0 = 0, x1 = 0, y1 = 0;
-  stbtt_GetGlyphHMetrics(&f->info, (int)glyph, &adv, &lsb);
-  out->advance = (f32)adv * f->scale;
-  if (stbtt_GetGlyphBox(&f->info, (int)glyph, &x0, &y0, &x1, &y1)) {
-    out->x0 = (f32)x0 * f->scale;
-    out->y0 = (f32)y0 * f->scale;
-    out->x1 = (f32)x1 * f->scale;
-    out->y1 = (f32)y1 * f->scale;
+  if (glyph >= f->ttf.glyph_count) return false;
+  f32 adv, lsb;
+  ek_ttf_hmetrics(&f->ttf, glyph, &adv, &lsb);
+  out->advance = adv * f->scale;
+  ek_ttf_box_t box;
+  if (ek_ttf_glyph_box(&f->ttf, glyph, &box)) {
+    out->x0 = box.x0 * f->scale;
+    out->y0 = box.y0 * f->scale;
+    out->x1 = box.x1 * f->scale;
+    out->y1 = box.y1 * f->scale;
   }
   return true;
 }
 
 static f32 ek_tt_math_italic_corr(ek_tt_font_t *f, u32 glyph) {
   if (!f->math_glyph_info) return 0.0f;
-  const u8 *d = f->info.data;
+  const u8 *d = f->data;
   u32 sub_rel = ek_tt_u16(d + f->math_glyph_info);
   if (!sub_rel) return 0.0f;
   u32 sub = f->math_glyph_info + sub_rel;
@@ -241,7 +212,7 @@ static f32 ek_tt_math_italic_corr(ek_tt_font_t *f, u32 glyph) {
 
 static bool ek_tt_math_accent_x(ek_tt_font_t *f, u32 glyph, f32 *out_x) {
   if (!f->math_glyph_info) return false;
-  const u8 *d = f->info.data;
+  const u8 *d = f->data;
   u32 sub_rel = ek_tt_u16(d + f->math_glyph_info + 2);
   if (!sub_rel) return false;
   u32 sub = f->math_glyph_info + sub_rel;
@@ -257,7 +228,7 @@ static bool ek_tt_math_accent_x(ek_tt_font_t *f, u32 glyph, f32 *out_x) {
 
 static u32 ek_tt_math_construction(ek_tt_font_t *f, u32 glyph, bool vertical) {
   if (!f->math_variants) return 0u;
-  const u8 *d = f->info.data;
+  const u8 *d = f->data;
   u32 mv = f->math_variants;
   u32 v_cov = ek_tt_u16(d + mv + 2), h_cov = ek_tt_u16(d + mv + 4);
   u32 v_cnt = ek_tt_u16(d + mv + 6), h_cnt = ek_tt_u16(d + mv + 8);
@@ -275,7 +246,7 @@ static u32 ek_tt_math_construction(ek_tt_font_t *f, u32 glyph, bool vertical) {
 static u32 ek_tt_math_variants(ek_tt_font_t *f, u32 glyph, bool vertical, ek_latex_variant_t *out, u32 cap) {
   u32 con = ek_tt_math_construction(f, glyph, vertical);
   if (!con) return 0u;
-  const u8 *d = f->info.data;
+  const u8 *d = f->data;
   u32 cnt = ek_tt_u16(d + con + 2);
   if ((u64)con + 4u + (u64)cnt * 4u > f->size) return 0u;
   for (u32 i = 0; i < cnt && i < cap; i++) {
@@ -292,7 +263,7 @@ static bool ek_tt_math_assembly(ek_tt_font_t *f, u32 glyph, bool vertical, ek_la
   *out = (ek_latex_assembly_t){0};
   u32 con = ek_tt_math_construction(f, glyph, vertical);
   if (!con) return false;
-  const u8 *d = f->info.data;
+  const u8 *d = f->data;
   u32 asm_rel = ek_tt_u16(d + con);
   if (!asm_rel) return false;
   u32 as = con + asm_rel;
@@ -318,7 +289,7 @@ static bool ek_tt_math_assembly(ek_tt_font_t *f, u32 glyph, bool vertical, ek_la
 // A colour glyph's layers, bottom first: count (0: not one), cap written.
 static u32 ek_tt_layers(ek_tt_font_t *f, u32 glyph, ek_glyph_layer_t *out, u32 cap) {
   if (!f->base_count) return 0;
-  const u8 *d = f->info.data;
+  const u8 *d = f->data;
   u32 lo = 0, hi = f->base_count;
   while (lo < hi) { // binary search: base records are sorted by glyph
     u32 mid = (lo + hi) / 2u;
@@ -344,13 +315,13 @@ static u32 ek_tt_layers(ek_tt_font_t *f, u32 glyph, ek_glyph_layer_t *out, u32 c
 }
 
 static u32 ek_tt_glyph_index(ek_tt_font_t *f, u32 codepoint) {
-  return (u32)stbtt_FindGlyphIndex(&f->info, (int)codepoint);
+  return ek_ttf_glyph(&f->ttf, codepoint);
 }
 
 static f32 ek_tt_advance(ek_tt_font_t *f, u32 glyph) {
-  int advance = 0, bearing = 0;
-  stbtt_GetGlyphHMetrics(&f->info, (int)glyph, &advance, &bearing);
-  return (f32)advance * f->scale;
+  f32 advance, bearing;
+  ek_ttf_hmetrics(&f->ttf, glyph, &advance, &bearing);
+  return advance * f->scale;
 }
 
 // Outline building: curves pushed one by one onto the arena (contiguous: the
@@ -393,24 +364,23 @@ static void ek_tt_cubic(ek_tt_builder_t *b, ek_vec2_t p0, ek_vec2_t c1, ek_vec2_
 // ends; scratch only during the call.
 static bool ek_tt_outline(ek_tt_font_t *f, u32 glyph, ek_arena_t *arena, ek_glyph_outline_t *out) {
   *out = (ek_glyph_outline_t){0};
-  if (glyph >= (u32)f->info.numGlyphs) return false;
+  if (glyph >= f->ttf.glyph_count) return false;
   out->advance = ek_tt_advance(f, glyph);
   ek_temp_t temp = ek_scratch_begin(arena);
-  stbtt_fontinfo info = f->info;
-  info.userdata = temp.arena;
-  stbtt_vertex *v = NULL;
-  int n = stbtt_GetGlyphShape(&info, (int)glyph, &v);
+  ek_ttf_outline_t o;
+  if (ek_ttf_outline(&f->ttf, glyph, temp.arena, &o) != EK_OK) o.count = 0; // a broken glyph draws nothing
   // Contour ends go to scratch while curves fill the arena, then move over.
-  u32 *ends = n > 0 ? EK_PUSH_ARRAY(temp.arena, u32, (u64)n) : NULL;
+  u32 *ends = o.count ? EK_PUSH_ARRAY(temp.arena, u32, (u64)o.count) : NULL;
   u32 contours = 0;
   ek_tt_builder_t b = { .arena = arena, .min = { 1e30f, 1e30f }, .max = { -1e30f, -1e30f } };
   f32 s = f->scale;
   ek_vec2_t start = {0}, pen = {0};
   bool open = false;
-  for (int i = 0; i < n; i++) {
-    ek_vec2_t p = { (f32)v[i].x * s, (f32)v[i].y * s };
-    switch (v[i].type) {
-      case STBTT_vmove:
+  for (u32 i = 0; i < o.count; i++) {
+    const ek_ttf_vertex_t *v = &o.v[i];
+    ek_vec2_t p = { v->x * s, v->y * s };
+    switch (v->op) {
+      case EK_TTF_MOVE:
         if (open) {
           ek_tt_push(&b, pen, pen, start, true); // close the last contour
           if (b.count > (contours ? ends[contours - 1] : 0u)) ends[contours++] = b.count;
@@ -418,17 +388,16 @@ static bool ek_tt_outline(ek_tt_font_t *f, u32 glyph, ek_arena_t *arena, ek_glyp
         start = pen = p;
         open = true;
         break;
-      case STBTT_vline:
+      case EK_TTF_LINE:
         ek_tt_push(&b, pen, pen, p, true);
         pen = p;
         break;
-      case STBTT_vcurve:
-        ek_tt_push(&b, pen, (ek_vec2_t){ (f32)v[i].cx * s, (f32)v[i].cy * s }, p, false);
+      case EK_TTF_QUAD:
+        ek_tt_push(&b, pen, (ek_vec2_t){ v->cx * s, v->cy * s }, p, false);
         pen = p;
         break;
-      case STBTT_vcubic:
-        ek_tt_cubic(&b, pen, (ek_vec2_t){ (f32)v[i].cx * s, (f32)v[i].cy * s },
-                    (ek_vec2_t){ (f32)v[i].cx1 * s, (f32)v[i].cy1 * s }, p);
+      case EK_TTF_CUBIC:
+        ek_tt_cubic(&b, pen, (ek_vec2_t){ v->cx * s, v->cy * s }, (ek_vec2_t){ v->cx1 * s, v->cy1 * s }, p);
         pen = p;
         break;
       default: break;
@@ -448,24 +417,4 @@ static bool ek_tt_outline(ek_tt_font_t *f, u32 glyph, ek_arena_t *arena, ek_glyp
   if (b.count) out->bounds = (ek_rect_t){ b.min.x, b.min.y, b.max.x - b.min.x, b.max.y - b.min.y };
   ek_temp_end(temp);
   return true;
-}
-
-// stb's own rendering of the glyph: the reference the tests hold our
-// rasterizer to. size in pixels per em; shift is the subpixel pen offset.
-// The bitmap's top left is (x0, y0) pixels from the pen, y down.
-static u8 *ek_tt_reference_bitmap(ek_tt_font_t *f, u32 glyph, f32 size, f32 shift_x, f32 shift_y, ek_arena_t *arena,
-                                  s32 *w, s32 *h, s32 *x0, s32 *y0) {
-  stbtt_fontinfo info = f->info;
-  info.userdata = arena;
-  f32 scale = size * f->scale;
-  int ix0, iy0, ix1, iy1;
-  stbtt_GetGlyphBitmapBoxSubpixel(&info, (int)glyph, scale, scale, shift_x, shift_y, &ix0, &iy0, &ix1, &iy1);
-  *w = ix1 - ix0;
-  *h = iy1 - iy0;
-  *x0 = ix0;
-  *y0 = iy0;
-  if (*w <= 0 || *h <= 0) return NULL;
-  u8 *px = ek_arena_push(arena, (u64)*w * (u64)*h, 16);
-  stbtt_MakeGlyphBitmapSubpixel(&info, px, *w, *h, *w, scale, scale, shift_x, shift_y, (int)glyph);
-  return px;
 }

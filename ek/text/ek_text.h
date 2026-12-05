@@ -190,11 +190,6 @@ typedef struct {
   u8 channels; // bytes a pixel: 1 (coverage, SDF) or 4 (MTSDF)
 } ek_glyph_bitmap_t;
 
-// stb_truetype's own rendering of a glyph, for tests to hold ours to. size is
-// pixels per em; shift the subpixel origin. Empty (true) for blank glyphs.
-bool ek_text_glyph_reference(ek_text_t *t, ek_font_h font, u32 glyph, f32 size, f32 shift_x, f32 shift_y,
-                             ek_arena_t *arena, ek_glyph_bitmap_t *out);
-
 // Our rasterizer: the glyph's exact coverage (nonzero winding) at size pixels
 // per em, the origin at (shift_x, shift_y) pixels (subpixel positioning).
 // Pixels in arena. False only for glyphs past 2048 pixels a side.

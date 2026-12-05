@@ -220,17 +220,6 @@ bool ek_text_glyph_outline(ek_text_t *t, ek_font_h font, u32 glyph, ek_arena_t *
   return ek_tt_outline(f->tt, glyph, arena, out);
 }
 
-bool ek_text_glyph_reference(ek_text_t *t, ek_font_h font, u32 glyph, f32 size, f32 shift_x, f32 shift_y,
-                             ek_arena_t *arena, ek_glyph_bitmap_t *out) {
-  *out = (ek_glyph_bitmap_t){0};
-  ek_text_font_t *f = ek_text_font(t, font);
-  if (!f || glyph >= f->info.glyph_count) return false;
-  out->pixels = ek_tt_reference_bitmap(f->tt, glyph, size, shift_x, shift_y, arena, &out->width, &out->height, &out->x,
-                                       &out->y);
-  if (!out->pixels) out->width = out->height = 0;
-  return true;
-}
-
 // ---------------------------------------------------------------------------
 // Shaping
 

@@ -42,26 +42,6 @@ void *ek_image_realloc(void *p, u64 size);
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "stb/stb_image_write.h"
 
-// stb_truetype (ek/text/ek_truetype.c)
-void *ek_tt_malloc(u64 size, void *arena);
-u64   ek_tt_strlen(const c8 *s);
-#define STBTT_ifloor(x)       ((int)ek_floorf((f32)(x)))
-#define STBTT_iceil(x)        ((int)ek_ceilf((f32)(x)))
-#define STBTT_sqrt(x)         ek_sqrtf((f32)(x))
-#define STBTT_pow(x, y)       ek_powf((f32)(x), (f32)(y))
-#define STBTT_fmod(x, y)      ek_fmodf((f32)(x), (f32)(y))
-#define STBTT_cos(x)          ek_cosf((f32)(x))
-#define STBTT_acos(x)         ek_acosf((f32)(x))
-#define STBTT_fabs(x)         ek_absf((f32)(x))
-#define STBTT_malloc(x, u)    ek_tt_malloc((u64)(x), (u))
-#define STBTT_free(x, u)      ((void)(x), (void)(u))
-#define STBTT_assert(x)       EK_ASSERT(x)
-#define STBTT_strlen(x)       ek_tt_strlen(x)
-#define STBTT_memcpy(d, s, n) EK_MEM_COPY((d), (s), (n))
-#define STBTT_memset(d, v, n) EK_MEM_SET((d), (v), (n))
-#define STB_TRUETYPE_IMPLEMENTATION
-#include "stb/stb_truetype.h"
-
 // kb_text_shape (ek/text/ek_kb.c)
 #ifndef KB_TEXT_SHAPE_NO_CRT
   #define KB_TEXT_SHAPE_NO_CRT

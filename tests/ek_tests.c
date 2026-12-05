@@ -1672,13 +1672,12 @@ static void truth_raster(const ek_glyph_outline_t *o, f32 size, f32 shift_x, s32
 }
 
 // Our rasterizer, glyph by glyph (printable ASCII at UI sizes and subpixel
-// offsets), against the ground truth above, and against stb_truetype's for
-// the total ink (stb flattens curves to 0.35 px: close, not exact).
+// offsets), against the ground truth above.
 static void test_raster(u32 *failures, ek_text_t *text, ek_font_h font, ek_arena_t *arena) {
   const f32 sizes[] = { 9.0f, 13.0f, 16.0f, 24.0f, 48.0f };
   const f32 shifts[] = { 0.0f, 0.25f, 0.5f };
   u64 total = 0, glyphs = 0;
-  f64 sum = 0.0, stb_sum = 0.0;
+  f64 sum = 0.0;
   f32 worst = 0.0f;
   for (u32 si = 0; si < EK_ARRAY_COUNT(sizes); si++) {
     for (u32 hi = 0; hi < EK_ARRAY_COUNT(shifts); hi++) {
@@ -1686,31 +1685,25 @@ static void test_raster(u32 *failures, ek_text_t *text, ek_font_h font, ek_arena
         ek_temp_t temp = ek_temp_begin(arena);
         u32 glyph = ek_text_glyph_index(text, font, c);
         ek_glyph_outline_t o;
-        ek_glyph_bitmap_t ours, ref;
+        ek_glyph_bitmap_t ours;
         CHECK(ek_text_glyph_outline(text, font, glyph, arena, &o));
         CHECK(ek_text_raster(&o, sizes[si], shifts[hi], 0.0f, arena, &ours));
-        CHECK(ek_text_glyph_reference(text, font, glyph, sizes[si], shifts[hi], 0.0f, arena, &ref));
         f32 *truth = EK_PUSH_ARRAY(arena, f32, (u64)ours.width * (u64)ours.height + 1u);
         truth_raster(&o, sizes[si], shifts[hi], ours.x, ours.y, ours.width, ours.height, truth, arena);
-        f64 ink_ours = 0.0, ink_ref = 0.0;
         for (s32 i = 0; i < ours.width * ours.height; i++) {
           f32 d = ek_absf((f32)ours.pixels[i] / 255.0f - EK_MIN(truth[i], 1.0f)) * 255.0f;
           worst = EK_MAX(worst, d);
           sum += (f64)d;
-          ink_ours += ours.pixels[i];
           total++;
         }
-        for (s32 i = 0; i < ref.width * ref.height; i++) ink_ref += ref.pixels[i];
-        stb_sum += ek_abs(ink_ours - ink_ref) / EK_MAX(ink_ref, 1.0);
-        CHECK(ek_abs(ink_ours - ink_ref) <= 0.1 * ink_ref + 255.0); // no lost or doubled contours (stb: a few % off on curves)
         glyphs++;
         ek_temp_end(temp);
       }
     }
   }
   f64 mean = total ? sum / (f64)total : 0.0;
-  EK_LOG(EK_LOG_INFO, "test", "raster: {} glyphs, against the truth mean {} / 255, worst {}; ink vs stb_truetype {}%",
-         sp_fmt_uint(glyphs), sp_fmt_float(mean), sp_fmt_float((f64)worst), sp_fmt_float(stb_sum / (f64)glyphs * 100.0));
+  EK_LOG(EK_LOG_INFO, "test", "raster: {} glyphs, against the truth mean {} / 255, worst {}", sp_fmt_uint(glyphs),
+         sp_fmt_float(mean), sp_fmt_float((f64)worst));
   CHECK(mean < 0.5);   // measured 0.21 (2026-11-22)
   CHECK(worst < 8.0f); // 4.6: the truth's own row sampling
 }
@@ -1880,6 +1873,365 @@ static void test_platform_pure(u32 *failures) {
   ek_arena_destroy(arena);
 }
 
+// ---------------------------------------------------------------------------
+// The font reader (ek/text/ek_ttf.h). When it was written it was held to stb_truetype (which it replaced) and to
+// FreeType on HarfBuzz's 537 test fonts; these hashes keep what it answered then. The test fonts and what each is
+// for: tests/data/fonts/README.md.
+
+static void ttf_fnv(u64 *h, const void *p, u64 n) {
+  const u8 *b = p;
+  for (u64 i = 0; i < n; i++) *h = (*h ^ b[i]) * 0x100000001B3ull;
+}
+
+// Everything the reader says about a font at its current instance (cmap, kerning and names only at the default).
+static void ttf_digest(const ek_ttf_t *f, bool all, ek_arena_t *arena, u64 *h) {
+  ek_ttf_metrics_t m;
+  ek_ttf_metrics(f, &m);
+  const s32 fields[] = { // one by one: the struct's padding isn't part of the answer
+    m.ascent, m.descent, m.line_gap, m.has_typo, m.typo_ascent, m.typo_descent, m.typo_line_gap, m.win_ascent,
+    m.win_descent, m.x_height, m.cap_height, m.has_vertical, m.vert_ascent, m.vert_descent, m.vert_line_gap, m.x0, m.y0,
+    m.x1, m.y1, m.has_underline, m.underline_position, m.underline_thickness, m.strikeout_position, m.strikeout_size,
+  };
+  ttf_fnv(h, fields, sizeof(fields));
+  ttf_fnv(h, &f->glyph_count, 4);
+  for (u32 g = 0; g < f->glyph_count; g++) {
+    f32 v[4];
+    ek_ttf_hmetrics(f, g, &v[0], &v[1]);
+    ek_ttf_vmetrics(f, g, &v[2], &v[3]);
+    ttf_fnv(h, v, sizeof(v));
+    ek_ttf_box_t box;
+    bool has = ek_ttf_glyph_box(f, g, &box), empty = ek_ttf_glyph_empty(f, g);
+    ttf_fnv(h, &has, 1), ttf_fnv(h, &empty, 1), ttf_fnv(h, &box, sizeof(box));
+    ek_temp_t t = ek_temp_begin(arena);
+    ek_ttf_outline_t o;
+    ek_err_t err = ek_ttf_outline(f, g, arena, &o);
+    ttf_fnv(h, &err, sizeof(err)), ttf_fnv(h, &o.count, 4), ttf_fnv(h, o.v, (u64)o.count * sizeof(ek_ttf_vertex_t));
+    ek_temp_end(t);
+    sp_mem_slice_t svg = ek_ttf_svg(f, g);
+    ttf_fnv(h, &svg.len, sizeof(svg.len));
+  }
+  if (!all) return;
+  for (u32 cp = 0; cp <= 0x10FFFFu; cp++) {
+    u32 g = ek_ttf_glyph(f, cp);
+    if (g) ttf_fnv(h, &cp, 4), ttf_fnv(h, &g, 4);
+  }
+  if (f->cmap_uvs) {
+    for (u32 cp = 0x9000; cp < 0x9100; cp++) {
+      for (u32 sel = 0xE01E0; sel <= 0xE01EF; sel++) {
+        u32 g = ek_ttf_glyph_variant(f, cp, sel);
+        ttf_fnv(h, &g, 4);
+      }
+    }
+  }
+  u32 set[600], n = 0;
+  for (u32 cp = 0x20; cp < 0x250 && n < 600; cp++) {
+    u32 g = ek_ttf_glyph(f, cp);
+    if (g) set[n++] = g;
+  }
+  for (u32 i = 0; i < n; i++) {
+    for (u32 j = 0; j < n; j++) {
+      s32 k = ek_ttf_kern(f, set[i], set[j]);
+      if (k) ttf_fnv(h, &set[i], 4), ttf_fnv(h, &set[j], 4), ttf_fnv(h, &k, 4);
+    }
+  }
+  u32 names = ek_ttf_name_count(f);
+  for (u32 i = 0; i < names; i++) {
+    ek_ttf_name_t r = ek_ttf_name_at(f, i);
+    sp_mem_slice_t str = ek_ttf_name(f, r.platform, r.encoding, r.language, r.name_id);
+    ttf_fnv(h, &r, sizeof(r)), ttf_fnv(h, str.data, str.len);
+  }
+  c8 full[128];
+  u32 len = ek_ttf_name_default(f, full, sizeof(full));
+  ttf_fnv(h, full, len);
+}
+
+// Every call on a broken font: nothing may read outside the file (the verification build's ASan says).
+static void ttf_exercise(sp_mem_slice_t file, ek_arena_t *arena) {
+  u32 count = EK_MIN(ek_ttf_count(file), 4u);
+  for (u32 i = 0; i < count; i++) {
+    ek_ttf_t f;
+    if (ek_ttf_open(&f, file, i) != EK_OK) continue;
+    u64 h = 0;
+    ttf_digest(&f, false, arena, &h);
+    for (u32 cp = 0; cp < 0x400u; cp++) ek_ttf_glyph(&f, cp), ek_ttf_glyph_variant(&f, cp, 0xFE00u);
+    for (u32 g = 0; g < 8u; g++) ek_ttf_kern(&f, g, 7u - g);
+    ek_ttf_kern_table(&f, NULL, 0);
+    c8 name[64];
+    ek_ttf_name_default(&f, name, sizeof(name));
+    ek_ttf_find(file, sp_str_lit("Test"), 0);
+    ek_ttf_axis_t axes[EK_TTF_MAX_AXES];
+    u32 n = ek_ttf_axes(&f, axes, EK_TTF_MAX_AXES);
+    if (n) {
+      f32 c[EK_TTF_MAX_AXES];
+      for (u32 a = 0; a < n; a++) c[a] = axes[a].max;
+      ek_ttf_set_variation(&f, c, n);
+      ttf_digest(&f, false, arena, &h);
+    }
+  }
+}
+
+typedef struct {
+  u8 *p;
+  u32 n;
+} ttf_buf_t;
+
+static void tb_u16(ttf_buf_t *b, u32 v) {
+  b->p[b->n++] = (u8)(v >> 8), b->p[b->n++] = (u8)v;
+}
+
+static void tb_u32(ttf_buf_t *b, u32 v) {
+  tb_u16(b, v >> 16), tb_u16(b, v & 0xFFFFu);
+}
+
+static void tb_bytes(ttf_buf_t *b, const void *p, u32 n) {
+  EK_MEM_COPY(b->p + b->n, p, n);
+  b->n += n;
+}
+
+// A font made here for what no test font has: cmap format 0, a kern table, Mac Roman names, style matching, SVG
+// documents, a scaled composite with a scaled offset, glyphs past the long horizontal metrics.
+static sp_mem_slice_t ttf_synthetic(ek_arena_t *arena) {
+  enum { HEAD, HHEA, MAXP, OS2, HMTX, CMAP, LOCA, GLYF, KERN, NAME, POST, SVG, TABLES };
+  static const c8 tags[TABLES][5] = { "head", "hhea", "maxp", "OS/2", "hmtx", "cmap", "loca", "glyf", "kern", "name",
+                                      "post", "SVG " };
+  ttf_buf_t t[TABLES];
+  for (u32 i = 0; i < TABLES; i++) t[i] = (ttf_buf_t){ EK_PUSH_ARRAY(arena, u8, 512), 0 };
+  ttf_buf_t *b = &t[HEAD];
+  tb_u32(b, 0x00010000), tb_u32(b, 0), tb_u32(b, 0), tb_u32(b, 0x5F0F3CF5), tb_u16(b, 0), tb_u16(b, 1000);
+  for (u32 i = 0; i < 4; i++) tb_u32(b, 0); // created, modified
+  tb_u16(b, 0), tb_u16(b, (u32)(u16)-100), tb_u16(b, 600), tb_u16(b, 700); // box
+  tb_u16(b, 1), tb_u16(b, 8), tb_u16(b, 2), tb_u16(b, 0), tb_u16(b, 0); // macStyle bold, lowest size, hint, loca short
+  b = &t[HHEA];
+  tb_u32(b, 0x00010000), tb_u16(b, 800), tb_u16(b, (u32)(u16)-200), tb_u16(b, 90);
+  for (u32 i = 0; i < 12; i++) tb_u16(b, 0);
+  tb_u16(b, 3); // numberOfHMetrics: glyph 3 has a bearing only
+  b = &t[MAXP];
+  tb_u32(b, 0x00005000), tb_u16(b, 4);
+  b = &t[OS2];
+  for (u32 i = 0; i < 48; i++) tb_u16(b, 0);
+  b->p[0] = 0, b->p[1] = 2;                                         // version 2
+  b->p[26] = 0, b->p[27] = 60, b->p[28] = 1, b->p[29] = 0x2C;       // strikeout size 60, position 300
+  b->p[68] = 3, b->p[69] = 0x20, b->p[70] = 0xFF, b->p[71] = 0x38;  // typo ascender 800, descender -200
+  b->p[86] = 1, b->p[87] = 0xF4, b->p[88] = 2, b->p[89] = 0xBC;     // x height 500, cap height 700
+  b = &t[HMTX];
+  tb_u16(b, 500), tb_u16(b, 0), tb_u16(b, 600), tb_u16(b, 10), tb_u16(b, 650), tb_u16(b, 0), tb_u16(b, 25);
+  b = &t[CMAP]; // format 0 for Unicode 2.0 BMP: 'A' 1, 'B' 2, 'C' 3
+  tb_u16(b, 0), tb_u16(b, 1), tb_u16(b, 0), tb_u16(b, 3), tb_u32(b, 12);
+  tb_u16(b, 0), tb_u16(b, 262), tb_u16(b, 0);
+  for (u32 c = 0; c < 256; c++) b->p[b->n++] = c == 'A' ? 1u : c == 'B' ? 2u : c == 'C' ? 3u : 0u;
+  b = &t[GLYF];
+  u32 loca[5];
+  loca[0] = loca[1] = 0; // glyph 0: empty
+  // glyph 1: a triangle, three on-curve points
+  tb_u16(b, 1), tb_u16(b, 0), tb_u16(b, 0), tb_u16(b, 600), tb_u16(b, 700), tb_u16(b, 2), tb_u16(b, 0);
+  const u8 tri[] = { 1, 1, 1, /* x */ 0x00, 0x00, 0x01, 0x2C, 0x01, 0x2C, /* y */ 0x00, 0x00, 0x02, 0xBC, 0xFD, 0x44 };
+  tb_bytes(b, tri, sizeof(tri)); // x: 0, +300, +300; y: 0, +700, -700
+  if (b->n & 1u) b->p[b->n++] = 0;
+  loca[2] = b->n;
+  // glyph 2: on (0,0), off (100,100), off (200,100), on (300,0): two quadratics through an implied point
+  tb_u16(b, 1), tb_u16(b, 0), tb_u16(b, 0), tb_u16(b, 300), tb_u16(b, 100), tb_u16(b, 3), tb_u16(b, 0);
+  const u8 arc[] = { 1, 0, 0, 1, /* x */ 0, 0, 0, 100, 0, 100, 0, 100, /* y */ 0, 0, 0, 100, 0, 0, 0xFF, 0x9C };
+  tb_bytes(b, arc, sizeof(arc));
+  loca[3] = b->n;
+  // glyph 3: glyph 1 at half size, offset (100, 50) scaled with it (SCALED_COMPONENT_OFFSET: 50, 25)
+  tb_u16(b, (u32)(u16)-1), tb_u16(b, 0), tb_u16(b, 0), tb_u16(b, 400), tb_u16(b, 400);
+  tb_u16(b, 0x0001 | 0x0002 | 0x0008 | 0x0800), tb_u16(b, 1), tb_u16(b, 100), tb_u16(b, 50), tb_u16(b, 0x2000);
+  loca[4] = b->n;
+  b = &t[LOCA];
+  for (u32 i = 0; i < 5; i++) tb_u16(b, loca[i] / 2u);
+  b = &t[KERN];
+  tb_u16(b, 0), tb_u16(b, 1), tb_u16(b, 0), tb_u16(b, 14 + 12), tb_u16(b, 1), tb_u16(b, 2), tb_u16(b, 12), tb_u16(b, 1),
+    tb_u16(b, 0);
+  tb_u16(b, 1), tb_u16(b, 2), tb_u16(b, (u32)(u16)-50), tb_u16(b, 2), tb_u16(b, 1), tb_u16(b, 30);
+  b = &t[NAME]; // Mac Roman family and full name, Windows family and subfamily
+  const c8 mac_family[] = "Synth", mac_full[] = "Synth T\x8Est"; // 0x8E: e acute
+  const u8 win_family[] = { 0, 'S', 0, 'y', 0, 'n', 0, 't', 0, 'h' }, win_sub[] = { 0, 'B', 0, 'o', 0, 'l', 0, 'd' };
+  u32 len[4] = { 5, 10, sizeof(win_family), sizeof(win_sub) }, at = 0;
+  tb_u16(b, 0), tb_u16(b, 4), tb_u16(b, 6 + 4 * 12);
+  const u16 ids[4][4] = { { 1, 0, 0, 1 }, { 1, 0, 0, 4 }, { 3, 1, 0x409, 1 }, { 3, 1, 0x409, 2 } };
+  for (u32 i = 0; i < 4; i++) {
+    for (u32 k = 0; k < 4; k++) tb_u16(b, ids[i][k]);
+    tb_u16(b, len[i]), tb_u16(b, at);
+    at += len[i];
+  }
+  tb_bytes(b, mac_family, 5), tb_bytes(b, mac_full, 10), tb_bytes(b, win_family, sizeof(win_family));
+  tb_bytes(b, win_sub, sizeof(win_sub));
+  b = &t[POST];
+  tb_u32(b, 0x00030000), tb_u32(b, 0), tb_u16(b, (u32)(u16)-100), tb_u16(b, 50);
+  for (u32 i = 0; i < 5; i++) tb_u32(b, 0);
+  b = &t[SVG]; // glyphs 1 and 2 share one document
+  tb_u16(b, 0), tb_u32(b, 10), tb_u32(b, 0), tb_u16(b, 1), tb_u16(b, 1), tb_u16(b, 2), tb_u32(b, 14), tb_u32(b, 6);
+  tb_bytes(b, "<svg/>", 6);
+
+  ttf_buf_t out = { EK_PUSH_ARRAY(arena, u8, 8192), 0 };
+  tb_u32(&out, 0x00010000), tb_u16(&out, TABLES), tb_u16(&out, 0), tb_u16(&out, 0), tb_u16(&out, 0);
+  u32 offset = 12u + 16u * TABLES;
+  for (u32 i = 0; i < TABLES; i++) {
+    tb_bytes(&out, tags[i], 4), tb_u32(&out, 0), tb_u32(&out, offset), tb_u32(&out, t[i].n);
+    offset += (t[i].n + 3u) & ~3u;
+  }
+  for (u32 i = 0; i < TABLES; i++) {
+    tb_bytes(&out, t[i].p, t[i].n);
+    while (out.n & 3u) out.p[out.n++] = 0;
+  }
+  return (sp_mem_slice_t){ .data = out.p, .len = out.n };
+}
+
+static void test_ttf_synthetic(u32 *failures, ek_arena_t *arena) {
+  sp_mem_slice_t file = ttf_synthetic(arena);
+  ek_ttf_t f;
+  CHECK(ek_ttf_count(file) == 1 && ek_ttf_open(&f, file, 0) == EK_OK && f.glyph_count == 4);
+  CHECK(ek_ttf_glyph(&f, 'A') == 1 && ek_ttf_glyph(&f, 'C') == 3 && ek_ttf_glyph(&f, 'D') == 0 && ek_ttf_glyph(&f, 0x141) == 0);
+  ek_ttf_metrics_t m;
+  ek_ttf_metrics(&f, &m);
+  CHECK(m.ascent == 800 && m.descent == -200 && m.line_gap == 90 && m.has_typo && m.typo_ascent == 800);
+  CHECK(m.x_height == 500 && m.cap_height == 700 && m.strikeout_size == 60 && m.strikeout_position == 300);
+  CHECK(m.has_underline && m.underline_position == -100 && m.underline_thickness == 50 && !m.has_vertical);
+  CHECK(m.x0 == 0 && m.y0 == -100 && m.x1 == 600 && m.y1 == 700);
+  f32 adv, lsb;
+  ek_ttf_hmetrics(&f, 3, &adv, &lsb);
+  CHECK(adv == 650.0f && lsb == 25.0f); // the last long advance, its own bearing
+  ek_ttf_hmetrics(&f, 4, &adv, &lsb);
+  CHECK(adv == 0.0f && lsb == 0.0f);
+  ek_ttf_outline_t o;
+  CHECK(ek_ttf_outline(&f, 1, arena, &o) == EK_OK && o.count == 4);
+  CHECK(o.v[0].op == EK_TTF_MOVE && o.v[1].op == EK_TTF_LINE && o.v[1].x == 300.0f && o.v[1].y == 700.0f);
+  CHECK(o.v[2].x == 600.0f && o.v[2].y == 0.0f && o.v[3].op == EK_TTF_LINE && o.v[3].x == 0.0f);
+  CHECK(ek_ttf_outline(&f, 2, arena, &o) == EK_OK && o.count == 4);
+  CHECK(o.v[1].op == EK_TTF_QUAD && o.v[1].cx == 100.0f && o.v[1].x == 150.0f && o.v[1].y == 100.0f);
+  CHECK(o.v[2].op == EK_TTF_QUAD && o.v[2].cx == 200.0f && o.v[2].x == 300.0f && o.v[2].y == 0.0f);
+  CHECK(ek_ttf_outline(&f, 3, arena, &o) == EK_OK && o.count == 4);
+  CHECK(o.v[0].x == 50.0f && o.v[0].y == 25.0f && o.v[1].x == 200.0f && o.v[1].y == 375.0f);
+  ek_ttf_box_t box;
+  CHECK(ek_ttf_glyph_box(&f, 1, &box) && box.x1 == 600.0f && box.y1 == 700.0f && !ek_ttf_glyph_box(&f, 0, &box));
+  CHECK(ek_ttf_glyph_empty(&f, 0) && !ek_ttf_glyph_empty(&f, 3));
+  CHECK(ek_ttf_outline(&f, 0, arena, &o) == EK_OK && o.count == 0);
+  CHECK(ek_ttf_kern(&f, 1, 2) == -50 && ek_ttf_kern(&f, 2, 1) == 30 && ek_ttf_kern(&f, 1, 1) == 0);
+  ek_ttf_kern_pair_t pairs[4];
+  CHECK(ek_ttf_kern_table(&f, pairs, 4) == 2 && pairs[1].left == 2 && pairs[1].advance == 30);
+  c8 full[32];
+  CHECK(ek_ttf_name_default(&f, full, sizeof(full)) == 11 && EK_MEM_EQ(full, "Synth T\xC3\xA9st", 12));
+  CHECK(ek_ttf_name_default(&f, full, 6) == 5 && EK_MEM_EQ(full, "Synth", 6)); // cut at a whole character
+  sp_mem_slice_t family = ek_ttf_name(&f, 3, 1, 0x409, 1);
+  CHECK(family.len == 10 && family.data[1] == 'S' && ek_ttf_name(&f, 3, 1, 0x409, 7).len == 0);
+  CHECK(ek_ttf_find(file, sp_str_lit("Synth Bold"), 0) == 0 && ek_ttf_find(file, sp_str_lit("Synth"), 0) == -1);
+  CHECK(ek_ttf_find(file, sp_str_lit("Synth"), EK_TTF_STYLE_BOLD) == 0);
+  CHECK(ek_ttf_find(file, sp_str_lit("Synth"), EK_TTF_STYLE_ITALIC) == -1);
+  sp_mem_slice_t svg = ek_ttf_svg(&f, 2);
+  CHECK(svg.len == 6 && EK_MEM_EQ(svg.data, "<svg/>", 6) && ek_ttf_svg(&f, 3).len == 0);
+  CHECK(ek_ttf_axes(&f, NULL, 0) == 0 && ek_ttf_named_instances(&f) == 0);
+  // Every prefix of it, in a buffer of exactly that size.
+  for (u64 n = 0; n <= file.len; n++) {
+    ek_temp_t t = ek_temp_begin(arena);
+    u8 *copy = EK_PUSH_ARRAY_NO_ZERO(arena, u8, n + (n == 0));
+    EK_MEM_COPY(copy, file.data, n);
+    ttf_exercise((sp_mem_slice_t){ .data = copy, .len = n }, arena);
+    ek_temp_end(t);
+  }
+}
+
+static void test_ttf(u32 *failures) {
+  ek_arena_t *arena = ek_arena_create(EK_MB(256));
+  ek_lane_group_t *one = ek_lane_group_create(arena, 1);
+  ek_lane_enter(ek_lane_group_ctx(one, 0)); // scratch arenas
+  test_ttf_synthetic(failures, arena);
+  static const struct {
+    const c8 *path;
+    u64 hash; // every font in the file, at every instance
+  } fonts[] = {
+    { "tests/data/fonts/AdobeBlank2.ttf", 3005487896466266627ull },
+    { "tests/data/fonts/AdobeVFPrototype-Subset.otf", 3304191131508834936ull },
+    { "tests/data/fonts/AdobeVFPrototype_vsindex.otf", 9501621484976148651ull },
+    { "tests/data/fonts/base.ttf", 11538619847073192266ull },
+    { "tests/data/fonts/cff1_flex.otf", 6031400016899592897ull },
+    { "tests/data/fonts/Mplus1p-Regular.660E.ttf", 5150839514028333960ull },
+    { "tests/data/fonts/Roboto-Regular.abcAE.ttf", 3790571407902163559ull },
+    { "tests/data/fonts/SourceSansVariable-Roman.anchor.ttf", 8606182397965238027ull },
+    { "tests/data/fonts/SourceSansVariable-Roman-nohvar.ttf", 17846598562302927567ull },
+    { "tests/data/fonts/TestGVARFour.ttf", 6070933895523483810ull },
+    { "tests/data/fonts/TTC.ttc", 13005492503585058249ull },
+    { "ek/_vendors/fonts/NotoSans-Regular.ttf", 13495509918109891303ull },
+    { "ek/_vendors/fonts/latinmodern-math.otf", 12704506651151571410ull },
+  };
+  for (u32 i = 0; i < EK_ARRAY_COUNT(fonts); i++) {
+    ek_temp_t t = ek_temp_begin(arena);
+    sp_mem_slice_t file;
+    if (ek_platform_file_read(NULL, arena, sp_cstr_as_str(fonts[i].path), &file) != EK_OK) {
+      ek_temp_end(t);
+      break; // the web, or not run from the repository root
+    }
+    u64 h = 0xCBF29CE484222325ull;
+    u32 count = ek_ttf_count(file);
+    CHECK(count >= 1);
+    for (u32 k = 0; k < count; k++) {
+      ek_ttf_t f;
+      CHECK(ek_ttf_open(&f, file, k) == EK_OK);
+      ttf_digest(&f, true, arena, &h);
+      ek_ttf_axis_t axes[EK_TTF_MAX_AXES];
+      u32 n = ek_ttf_axes(&f, axes, EK_TTF_MAX_AXES), instances = ek_ttf_named_instances(&f);
+      f32 c[EK_TTF_MAX_AXES];
+      for (u32 a = 0; a < 2u * n + instances; a++) { // each axis at its ends, then the named instances
+        for (u32 x = 0; x < n; x++) c[x] = axes[x].def;
+        if (a < 2u * n) c[a / 2u] = a & 1u ? axes[a / 2u].max : axes[a / 2u].min;
+        else CHECK(ek_ttf_named_instance(&f, a - 2u * n, c, EK_TTF_MAX_AXES, NULL));
+        ek_ttf_t v = f;
+        ek_ttf_set_variation(&v, c, n);
+        ttf_fnv(&h, v.coords, sizeof(v.coords));
+        ttf_digest(&v, false, arena, &h);
+      }
+    }
+    if (h != fonts[i].hash) {
+      EK_LOG(EK_LOG_WARN, "test", "ttf: {} hashes to {}", sp_fmt_cstr(fonts[i].path), sp_fmt_uint(h));
+      CHECK(h == fonts[i].hash);
+    }
+    // What each font is there for.
+    ek_ttf_t f;
+    ek_ttf_open(&f, file, 0);
+    ek_ttf_outline_t o;
+    f32 adv, lsb;
+    switch (i) {
+    case 0: // cmap 13: every codepoint to one glyph
+      CHECK(ek_ttf_glyph(&f, 'A') == 1 && ek_ttf_glyph(&f, 0x4E00) == 1 && ek_ttf_glyph(&f, 0x10FFFD) == 1);
+      break;
+    case 2: CHECK(f.axis_count == 2 && ek_ttf_named_instances(&f) == 8 && f.cff2.length); break;
+    case 3: // variation sequences: listed, default (the cmap's glyph), absent
+      CHECK(ek_ttf_glyph(&f, 0x904D) == 7 && ek_ttf_glyph_variant(&f, 0x904D, 0xE01E5) == 10);
+      CHECK(ek_ttf_glyph_variant(&f, 0x904D, 0xE01E8) == 7 && ek_ttf_glyph_variant(&f, 0x904D, 0xFE00) == 0);
+      break;
+    case 5: CHECK(ek_ttf_glyph(&f, 0x660E) == 1); break;
+    case 7: // a component placed by matching points: glyph 2's second contour starts at (334, 672)
+      CHECK(ek_ttf_outline(&f, 2, arena, &o) == EK_OK && o.count > 16 && o.v[16].op == EK_TTF_MOVE);
+      CHECK(o.v[16].x == 334.0f && o.v[16].y == 672.0f);
+      break;
+    case 8: { // no HVAR: the heaviest instance's advance from the phantom points (FreeType's too)
+      ek_ttf_t v = f;
+      f32 heavy = 900.0f;
+      ek_ttf_set_variation(&v, &heavy, 1);
+      ek_ttf_hmetrics(&f, 1, &adv, &lsb);
+      CHECK(adv == 520.0f && lsb == 10.0f);
+      ek_ttf_hmetrics(&v, 1, &adv, &lsb);
+      CHECK(adv == 584.0f && lsb == -10.0f && v.coords[0] == 1.0f);
+      break;
+    }
+    case 10: CHECK(count == 2 && f.glyph_count == 6); break;
+    default: break;
+    }
+    // Every file cut short, in a buffer of exactly that size.
+    u64 step = EK_MAX(file.len / 61u, 1u);
+    for (u64 n = 0; n < file.len && file.len < EK_KB(64); n += step) {
+      ek_temp_t c = ek_temp_begin(arena);
+      u8 *copy = EK_PUSH_ARRAY_NO_ZERO(arena, u8, n + (n == 0));
+      EK_MEM_COPY(copy, file.data, n);
+      ttf_exercise((sp_mem_slice_t){ .data = copy, .len = n }, arena);
+      ek_temp_end(c);
+    }
+    ek_temp_end(t);
+  }
+  ek_lane_enter(NULL);
+  ek_lane_group_destroy(one);
+  ek_arena_destroy(arena);
+}
+
 static void test_text(u32 *failures) {
   ek_arena_t *arena = ek_arena_create(EK_MB(64));
   ek_lane_group_t *one = ek_lane_group_create(arena, 1);
@@ -1922,9 +2274,9 @@ static void test_text(u32 *failures) {
   ek_glyph_outline_t space;
   CHECK(ek_text_glyph_outline(text, sans, ek_text_glyph_index(text, sans, ' '), arena, &space));
   CHECK(space.curve_count == 0 && space.advance > 0.2f);
-  ek_glyph_bitmap_t ref;
-  CHECK(ek_text_glyph_reference(text, sans, ek_text_glyph_index(text, sans, 'A'), 32.0f, 0.0f, 0.0f, arena, &ref));
-  CHECK(ref.pixels && ref.width > 15 && ref.height > 20 && ref.y < -20);
+  ek_glyph_bitmap_t bm;
+  CHECK(ek_text_raster(&o, 32.0f, 0.0f, 0.0f, arena, &bm));
+  CHECK(bm.pixels && bm.width > 15 && bm.height > 20 && bm.y < -20);
   test_raster(failures, text, sans, arena);
   test_slug(failures, text, sans, arena);
   test_field(failures, text, sans, arena);
@@ -5344,6 +5696,7 @@ int main(void) {
   test_sort_big(&failures);
   test_trig(&failures);
   test_lanes(&failures);
+  test_ttf(&failures);
   test_text(&failures);
   test_platform_pure(&failures);
   test_paths(&failures);
