@@ -58,6 +58,9 @@ ek_build_program_t *ek_build_game(ek_build_t *b, const ek_build_game_t *game);
 void                ek_build_games_in(ek_build_t *b, const c8 *dir);
 // Defines for the engine and every game: "-DEK_NO_VIDEO -DEK_NO_LATEX" (what there is: ek/ek_engine.c).
 void                ek_build_engine_flags(ek_build_t *b, const c8 *flags);
+// x86-64 builds (Linux, Windows x64) use AVX2 unless a game's build.c says false here (or the command line says
+// -no-avx2): then they run on CPUs from before ~2013 too, the physics solver 4 wide. Results are the same.
+void                ek_build_engine_avx2(ek_build_t *b, bool on);
 // The engine's folder (ek), from build.c's.
 const c8           *ek_build_engine_dir(ek_build_t *b);
 // Serves the web build and opens path ("?sample=x") in the browser. Never returns, unless it can't.

@@ -29,6 +29,7 @@ typedef struct {
   sp_str_t import_dir; // ARM64 import libraries made from Wine's x64 ones (cross builds); empty: Wine's or the SDK's
   bool ready;
   bool hot; // -hot: hot-reloadable game modules + ek_host
+  bool no_avx2; // -no-avx2 or ek_build_engine_avx2(b, false): x86-64 builds for CPUs without AVX2
   sp_str_t host_exe, host_lib, hot_dll_stub;
   sp_da(ek_build_hot_game_t) hot_games;
 } ek_build_engine_t;
@@ -60,9 +61,14 @@ static ek_build_engine_t *ek_build_engine(ek_build_t *b) {
   b->find = ek_build_find_game;
   b->after = ek_build_engine_after;
   e->hot = ek_build_flag(b, "-hot", "hot-reloadable game module (run watches and rebuilds on save)");
+  e->no_avx2 = ek_build_flag(b, "-no-avx2", "x86-64: run on CPUs without AVX2 too (before ~2013); physics is slower");
   ek_build_command(b, "serve", "serve the web build (-port N, -no-open)", ek_build_cmd_serve);
   ek_build_command(b, "_ek_hot_def", SP_NULLPTR, ek_build_cmd_hot_def);
   return e;
+}
+
+void ek_build_engine_avx2(ek_build_t *b, bool on) {
+  ek_build_engine(b)->no_avx2 = ek_build_engine(b)->no_avx2 || !on;
 }
 
 void ek_build_engine_flags(ek_build_t *b, const c8 *flags) {
@@ -358,6 +364,12 @@ static bool ek_build_plan_engine(ek_build_t *b, ek_build_engine_t *e) {
                                                                                                     : ek_build_plan_web(b, e);
   e->ready = e->ready && ek_build_engine_tools(b);
   if (!e->ready) return false;
+  // x86-64 builds assume AVX2 (Intel since 2013, AMD since 2015): the physics solver runs 8 wide, as Box2D picks at run
+  // time. A program built so stops on an older CPU at its first instruction, with no message: games that must run
+  // there say -no-avx2 or ek_build_engine_avx2(b, false). Same results either way.
+  bool x64 = (b->target == EK_BUILD_LINUX && ek_build_host_arch() == EK_BUILD_X64) ||
+             (b->target == EK_BUILD_WINDOWS && b->arch == EK_BUILD_X64);
+  if (x64 && !e->no_avx2) sp_da_push(e->compile, EK_S("-mavx2"));
   ek_build_strs_t *lists[2] = { &e->compile, &e->compile_st };
   for (u32 i = 0; i < 2; i++) {
     ek_build_push_all(lists[i], e->flags);

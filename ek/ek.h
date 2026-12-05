@@ -1271,6 +1271,26 @@ void ek_debug_axes(ek_t *e, ek_mat4_t transform, f32 size);                  // 
 void ek_debug_frustum(ek_t *e, ek_mat4_t view_projection, ek_color_t color); // a camera's: ek_camera3d_view/projection
 void ek_debug_arrow(ek_t *e, ek_vec3_t from, ek_vec3_t to, ek_color_t color);
 
+#if !defined(EK_NO_PHYSICS)
+  #include "physics/2d/ek_phys2d.h"
+
+  // Physics 2D debug renderer: draws a 2D physics world into the current 2D draw pass
+  // using a world-to-screen mapping (y-up physics meters -> y-down pixels at origin + scale).
+  typedef struct {
+    ek_vec2_t origin;       // screen pixel position of world_center (default world (0, 0))
+    ek_vec2_t world_center; // world position at origin: subtracted before scaling for far-origin precision
+    f32 scale;              // pixels per meter (0: 32)
+    f32 force_scale;        // meters per Newton for force vectors (0: 0.005)
+    f32 joint_scale;        // joint gizmo scale multiplier (0: 1.0)
+    u32 flags;              // EK_PHYS_DRAW_* bitmask (0: SHAPES | JOINTS)
+  } ek_phys2d_draw_config_t;
+
+  void      ek_phys2d_debug_draw_ek(ek_t *e, ek_phys2d_world_t *w, const ek_phys2d_draw_config_t *cfg);
+  void      ek_phys2d_enable_profiling(ek_t *e, ek_phys2d_world_t *w, bool enable);
+  ek_vec2_t ek_phys2d_world_to_screen(ek_vec2_t world_pt, const ek_phys2d_draw_config_t *cfg);
+  ek_vec2_t ek_phys2d_screen_to_world(ek_vec2_t screen_pt, const ek_phys2d_draw_config_t *cfg);
+#endif
+
 // The UI module: boxes, layout, widgets (ui/ek_ui.h).
 #include "ui/ek_ui.h"
 

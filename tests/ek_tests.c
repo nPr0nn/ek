@@ -5435,6 +5435,12 @@ static void image_filters_body(void *ctx) {
   ek_lane_sync();
 }
 
+#if !defined(EK_NO_PHYSICS)
+  #include "physics/phys2d_tests.c"
+#else
+static void test_phys2d(u32 *failures) { (void)failures; }
+#endif
+
 static void test_image_filters(u32 *failures) {
   ek_arena_t *arena = ek_arena_create(EK_MB(256)), *scratch = ek_arena_create(EK_MB(128)), *lanes = ek_arena_create(EK_MB(1));
   ek_lane_group_t *one = ek_lane_group_create(lanes, 1);
@@ -5717,6 +5723,7 @@ int main(void) {
   test_qoi(&failures);
   test_images(&failures);
   test_image_filters(&failures);
+  test_phys2d(&failures);
   if (failures) {
     EK_LOG(EK_LOG_ERROR, "test", "{} checks failed", sp_fmt_uint(failures));
   } else {

@@ -34,6 +34,7 @@ mygame/
 int main(int argc, char **argv) {
   ek_build_t *b = ek_build_start(argc, argv);
   ek_build_engine_flags(b, "-DEK_NO_VIDEO");          // parts left out (ek/ek_engine.c says which there are)
+  ek_build_engine_avx2(b, false);                     // x86-64: run on CPUs without AVX2 too (AVX2 is the default)
   ek_build_game(b, &(ek_build_game_t){ .name = "mygame", .dir = "game" });
   return ek_build_finish(b);
 }
@@ -47,6 +48,7 @@ int main(int argc, char **argv) {
 ./build run -windows        # Wine, on Linux
 ./build -windows -arm64     # Windows on ARM: out/windows-arm64/
 ./build -release            # out/linux-release/
+./build -release -no-avx2   # x86-64 builds assume AVX2 (CPUs since ~2013); this one runs on older ones too
 ```
 
 The engine compiles once per target and mode; after that a change to the game takes as long as compiling the game.

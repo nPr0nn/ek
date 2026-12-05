@@ -12,6 +12,7 @@
 //   EK_NO_VIDEO  capture and playback: ek/video, api/ek_capture_api.c, api/ek_video_api.c,
 //                gpu/vulkan/ek_gpu_vulkan_video.c, _vendors/minih264, _vendors/pl_mpeg
 //   EK_NO_LATEX  LaTeX math: ek/text/latex/*.c, api/ek_latex_api.c, _vendors/fonts/latinmodern-math.otf
+//   EK_NO_PHYSICS 2D and 3D physics: ek/physics/, api/ek_physics_api.c
 
 // L1 base and the L0 interface
 #include "base/ek_base.h"
@@ -140,6 +141,9 @@
 #include "audio/ek_synth.c"
 #include "audio/ek_audio_decoder.c"
 #include "audio/ek_mixer.c"
+#if !defined(EK_NO_PHYSICS)
+  #include "physics/2d/ek_phys2d.c"
+#endif
 // The UI's core and widgets are pure too (L4, but no engine calls): tests
 // drive them without a window. ek_ui_engine.c, below, connects them to ek.h.
 #include "ek.h"
@@ -224,6 +228,9 @@
     #include "api/ek_latex_api.c"
   #endif
   #include "api/ek_model_api.c"
+  #if !defined(EK_NO_PHYSICS)
+    #include "api/ek_physics_api.c"
+  #endif
   #include "api/ek_reload_assets.c"
 
 #endif
