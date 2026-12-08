@@ -73,23 +73,97 @@ clang build.c -o build      # once: it rebuilds itself when build.c changes
 ./build run -web            # builds for the web, serves it, opens the browser
 ./build -release            # optimised
 ./build -windows            # a Windows .exe (from Linux or Windows); -arm64 for Windows on ARM
+./build run -hot            # hot reload: save main.c and the running game picks it up
 ```
 
 The engine compiles once and your game links it, so after the first build a change takes as long as compiling your
 own code. Develop with `-verification`: C hides its worst bugs until a sanitizer points at them. The builder works for any C project, engine or not: [its guide](ek/builder/README.md).
 
-## Try the samples
+**[HOW_TO_USE.md](HOW_TO_USE.md)** teaches the engine: how a game is put together, the rules it lives by (lanes,
+arenas, handles, units) and every function in `ek.h`.
+
+## Run the samples
 
 ```sh
 git clone https://github.com/nPr0nn/ek.git
 cd ek
-clang build.c -o build
-./build run 25_latex
-./build list                # all of them
-./build test                # the unit tests
+clang build.c -o build        # once: the build system is a C program; it rebuilds itself when build.c changes
+./build run 05_shapes         # build one sample and run it
 ```
 
-You need:
+`./build` with nothing after it builds every sample; a name builds that one only. The first build compiles the
+engine once (a few seconds); after that only what changed is rebuilt.
+
+| Command | What it does |
+| ------- | ------------ |
+| `./build list` | every sample, test and tool there is to build, with a line on each |
+| `./build run 05_shapes` | build and run a sample (`run path/to/game` runs any folder with a `main.c`) |
+| `./build run 05_shapes -- --flag` | arguments after `--` go to the program |
+| `./build 05_shapes 14_shapes` | build these only, without running them |
+| `./build run -verification 05_shapes` | with AddressSanitizer and UBSan (`-O1`): use it while developing |
+| `./build run -release 09_stress` | optimised (`-O2`): for measuring speed |
+| `./build run -web 05_shapes` | build for the web, serve it on localhost and open the browser |
+| `./build -windows` | Windows `.exe` files (cross-built from Linux); `-arm64` for Windows on ARM |
+| `./build run -hot 05_shapes` | hot reload: edit the sample's `main.c` or a shader and the running program picks it up |
+| `./build test` | the unit tests; `./build check` adds the scripted replay checks |
+| `./build help` | every command and option |
+
+Programs land in `out/<target>[-<mode>]/<name>`: `out/linux/05_shapes`, `out/linux-verification/05_shapes`,
+`out/linux-release/05_shapes`, `out/windows/05_shapes.exe`. A sample's `data/` folder is copied to
+`out/<target>/data/<name>/`, so run them from the repository's root (or with `./build run`).
+
+Environment variables change how a program runs, on any sample:
+
+```sh
+EK_PERF=1 ./build run -release 09_stress           # log fps and per-phase times every 2 s
+EK_HEADLESS=1 EK_QUIT_AFTER=120 out/linux/05_shapes # no window, 120 frames, exit 0: a smoke test
+EK_HEADLESS=1 EK_SCREENSHOT=60:shot.png EK_QUIT_AFTER=61 out/linux/14_shapes   # a PNG of frame 60
+EK_RECORD=session.ekin out/linux/22_motion          # record your input; EK_REPLAY=session.ekin plays it back
+EK_LANES=1 out/linux/05_shapes                      # one core instead of all of them: the same picture
+./build run -web 05_shapes EK_PERF=1                # on the web they are the page's query: ?EK_PERF=1
+```
+
+[HOW_TO_USE.md](HOW_TO_USE.md#environment-variables) lists them all.
+
+### The samples
+
+Each is one `main.c` in [`samples/`](samples); its first lines list its keys. Esc quits all of them.
+
+| Sample | What it shows |
+| ------ | ------------- |
+| `01_window` | every window request on a key (fullscreen, maximize, minimize, sizes, limits, titles, clipboard) and every window event logged |
+| `02_triangle` | a triangle from a Slang shader, straight on the GPU layer below `ek.h` |
+| `03_keyboard` | a keyboard tester: key events with modifiers and repeats, typed text with its codepoints |
+| `04_mouse` | a mouse tester: position, buttons, wheel, cursor shapes, hidden cursor, relative mode |
+| `05_shapes` | the basic drawing API: rects, quads, translucency, particles drawn from every core |
+| `06_gamepad` | a gamepad tester: sticks, triggers, buttons with each pad's own labels, motion, touchpad, rumble, light bar |
+| `07_timing` | fixed timesteps with and without interpolation, frame pacing, present modes, random numbers, a dev UI panel |
+| `08_sprites` | pixel art on a letterboxed 320x180 canvas: sprite sheets, a following camera, depth sorting, blend modes, a minimap render target |
+| `09_stress` | the 2D renderer under load: up to millions of bouncing sprites, sorted, rotated, many textures (`EK_PERF=1`) |
+| `10_text` | fonts, sizes, wrapping, alignment, Arabic and Devanagari, mixed directions, atlas text against GPU curves under a zooming camera |
+| `11_platform` | monitors, window icon, opacity, position and focus, key labels in your layout, a text field with IME, file drops, links, idle waiting |
+| `12_files` | saves that survive restarts, listing and deleting saves, packaged data read in the background, paths, the file system |
+| `13_audio` | WAV, QOA and streamed Ogg on buses, fades, low-pass, an echo effect, sample-exact scheduling, a theremin stream, a synth |
+| `14_shapes` | vector shapes: rounded and outlined rects, gradients, soft shadows, rings, arcs, polygons, dashed lines, splines; zoom with the wheel |
+| `15_vector` | paths from curves and SVG path data, joins, marching ants, textured shapes, SVG images, colour emoji |
+| `16_ui` | the UI as a developer tool: menus, toolbar, docking, every widget, text editing, trees, tables, modals, the file dialog |
+| `17_game_ui` | the same UI redrawn as a game menu by a theme and a skin function, made for a gamepad |
+| `18_3d` | the 3D renderer: PBR materials, sun shadows, point and spot lights, sky lighting, glass, instancing, mouse picking |
+| `20_system_monitor` | a system monitor app: processes, CPU, memory, network and disks in docked windows with live plots |
+| `21_ui_apps` | an app made with the UI: a dashboard with charts and tables, an inbox, a component gallery, settings, a command palette (Ctrl+K) |
+| `22_motion` | animation as a function of time: text that writes itself, shape and word morphs, staggered motion, every easing curve; scrub it |
+| `23_live_capture` | recording to `.mp4` while you play (F9), with sound, without stalling the game |
+| `24_video` | `.mpg` video playback with sound, on the stage and inside a UI panel |
+| `25_latex` | LaTeX formulas typeset and morphed into each other, shapes into text into math, 3D meshes into 2D outlines, a live editor |
+| `26_synth` | the DSP kit: a synthesizer on the keyboard, a step sequencer, effects, scope and spectrum, recording to MP3 |
+| `27_image_editor` | an image editor: layers, brushes, selections, filters, history, PNG/JPEG/GIF/QOI out; drop an image on it |
+| `28_model` | a cooked glTF model (the Flight Helmet) with all its material maps, under the sun and the sky |
+| `29_physics_2d` | 2D rigid-body physics: Box2D's samples, one per file, in a browser like Box2D's app (`[` `]` change demo) |
+
+Samples `01` to `04` test the layers under `ek.h` and include the engine's source themselves; the rest use `ek.h`
+only, like a game.
+
+### What you need
 
 - **clang**, and **[slangc](https://github.com/shader-slang/slang/releases)** (the Slang shader compiler) on `PATH`
   or in `tools/bin/`;
@@ -115,6 +189,7 @@ You need:
 | **Images** | load, make, resize, adjust, blur, outline, draw shapes and text on, palettes and dither, pack sprite sheets; PNG, JPEG, BMP, QOI and GIF out; all in linear light, split across cores, the same bytes everywhere |
 | **Audio** | our mixer: buses, effects, streaming, sample-exact scheduling; WAV, QOA, Ogg and MP3, saving WAV, QOA and MP3 with our own encoder; oscillators, filters, effects and a 32-voice synthesizer to build sound in code |
 | **Video** | recording to `.mp4` (H.264 and AAC) while you play or offline from a replay; `.mpg` playback |
+| **Physics** | 2D rigid bodies, shapes, joints, sensors and queries: a port of Box2D, deterministic on any number of cores |
 | **Input** | keyboard, mouse, text and IME, gamepads with motion, rumble and lights |
 | **Files** | packaged data, atomic saves (IndexedDB on the web), async requests |
 | **Testing** | recorded or scripted input replays exactly: same pixels, same sound; headless runs and screenshots |
@@ -125,7 +200,7 @@ You need:
 | Windows 10+ | Win32 | Vulkan 1.3 | x64 and ARM64; cross-built on Linux and tested under Wine (x64); building on Windows is new and untested on a real PC |
 | Web | canvas | WebGPU | threads on web workers, with a single-threaded fallback |
 
-ek is young and its API still changes. There is no physics, skeletal animation, scene system or hot reload yet.
+ek is young and its API still changes. There is no 3D physics, skeletal animation or scene system yet.
 
 ## How it is built
 
@@ -144,6 +219,7 @@ ek/            the engine: all a game needs
   shaders/     Slang sources
   _vendors/     third-party code and fonts
 samples/       small programs, one per feature
+HOW_TO_USE.md  the guide to the engine and its API
 tests/         unit tests, replays, builder checks
 tools/         asset cooker, web server, demo renderer
 build.c        what there is to build here
