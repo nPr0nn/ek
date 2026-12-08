@@ -270,6 +270,8 @@ struct ek_wayland {
   struct zwp_relative_pointer_v1 *relative_pointer;
   struct zwp_locked_pointer_v1 *locked;
   u32 pointer_serial; // the last enter's, for cursor changes
+  u32 press_serial;   // the latest left button press in the window, for moves (0: released since)
+  bool drag_release;  // a move took the left button's release: the next poll makes one
   bool pointer_inside;
   f32 mouse_x, mouse_y; // pixels
   ek_cursor_t cursor;
@@ -1039,6 +1041,7 @@ static void ek_wl_pointer_button(void *data, struct wl_pointer *pointer, u32 ser
   }
   if (!w->pointer_inside) return;
   w->input_serial = serial;
+  if (button == BTN_LEFT) w->press_serial = state == WL_POINTER_BUTTON_STATE_PRESSED ? serial : 0;
   ek_mouse_button_t b;
   switch (button) {
     case BTN_LEFT:   b = EK_MOUSE_LEFT; break;
@@ -2489,6 +2492,40 @@ static void ek_wl_focus(ek_platform_t *p) {
   (void)p;
 }
 
+// The compositor moves the window from the press that is still held; it takes the pointer, release included.
+static bool ek_wl_drag(ek_platform_t *p) {
+  ek_wayland_t *w = ek_wl(p);
+  struct xdg_toplevel *toplevel = ek_wl_toplevel(w);
+  if (!toplevel || !w->seat || !w->press_serial) return false;
+  xdg_toplevel_move(&w->c, toplevel, w->seat, w->press_serial);
+  w->press_serial = 0;
+  w->drag_release = true;
+  w->wl_display_flush(w->display);
+  return true;
+}
+
+// Surface coordinates are logical: pixels over the scale, rounded outwards. It applies with the next frame's commit.
+static void ek_wl_set_input_region(ek_platform_t *p, const ek_window_rect_t *rects, u32 count) {
+  ek_wayland_t *w = ek_wl(p);
+  if (!w->surface) return;
+  if (!count) {
+    wl_surface_set_input_region(&w->c, w->surface, NULL);
+    return;
+  }
+  struct wl_region *region = wl_compositor_create_region(&w->c, w->compositor);
+  if (!region) return;
+  f32 scale = ek_wl_scale(w);
+  for (u32 i = 0; i < count; i++) {
+    if (!rects[i].width || !rects[i].height) continue;
+    s32 x0 = (s32)ek_floorf((f32)rects[i].x / scale), y0 = (s32)ek_floorf((f32)rects[i].y / scale);
+    s32 x1 = (s32)ek_ceilf((f32)(rects[i].x + (s32)rects[i].width) / scale);
+    s32 y1 = (s32)ek_ceilf((f32)(rects[i].y + (s32)rects[i].height) / scale);
+    wl_region_add(&w->c, region, x0, y0, x1 - x0, y1 - y0);
+  }
+  wl_surface_set_input_region(&w->c, w->surface, region);
+  wl_region_destroy(&w->c, region);
+}
+
 static u32 ek_wl_monitors(ek_platform_t *p, ek_monitor_t out[EK_MONITOR_MAX]) {
   ek_wayland_t *w = ek_wl(p);
   u32 n = 0;
@@ -2571,6 +2608,11 @@ static void ek_wl_dispatch(ek_platform_t *p, ek_wayland_t *w, int timeout_ms) {
 static void ek_wl_poll(ek_platform_t *p) {
   ek_wayland_t *w = ek_wl(p);
   if (w->lost) return;
+  if (w->drag_release) {
+    w->drag_release = false;
+    ek_event_push(&p->events, (ek_event_t){ .type = EK_EVENT_MOUSE_UP,
+                                            .mouse = { .x = w->mouse_x, .y = w->mouse_y, .button = EK_MOUSE_LEFT } });
+  }
   ek_wl_dispatch(p, w, 0);
   ek_wl_key_repeat(p, w);
   if (w->frame_dirty && w->decor_kind == EK_WL_DECOR_OWN) ek_wl_frame_draw(p, w);
@@ -2584,15 +2626,25 @@ static bool ek_wl_wait(ek_platform_t *p, u64 timeout_ns) {
     u64 now = ek_platform_time_ns();
     timeout_ns = w->repeat_next_ns > now ? EK_MIN(timeout_ns, w->repeat_next_ns - now) : 0;
   }
-  u32 before = p->events.count;
-  ek_wl_dispatch(p, w, (int)EK_MIN((timeout_ns + 999999u) / 1000000u, (u64)INT_MAX));
-  return p->events.count != before || timeout_ns == 0;
+  // Reads what arrives without dispatching it: the listeners push events, and ek_platform_poll_events clears the
+  // queue before it polls, so events pushed here were lost (every click that woke an idle app).
+  if (w->wl_display_prepare_read(w->display) != 0) return true; // already queued: the poll dispatches them
+  w->wl_display_flush(w->display);
+  struct pollfd fd = { .fd = w->wl_display_get_fd(w->display), .events = POLLIN };
+  bool woke = poll(&fd, 1, (int)EK_MIN((timeout_ns + 999999u) / 1000000u, (u64)INT_MAX)) > 0 && fd.revents;
+  if (woke) {
+    w->wl_display_read_events(w->display);
+  } else {
+    w->wl_display_cancel_read(w->display);
+  }
+  return woke || timeout_ns == 0;
 }
 
 const ek_linux_wsi_t ek_linux_wayland = {
   .name = "wayland",
   .kind = EK_NATIVE_WINDOW_WAYLAND,
-  .caps = EK_WINDOW_CAP_UNDECORATED | EK_WINDOW_CAP_TRANSPARENT | EK_WINDOW_CAP_HIDDEN | EK_WINDOW_CAP_ICON,
+  .caps = EK_WINDOW_CAP_UNDECORATED | EK_WINDOW_CAP_TRANSPARENT | EK_WINDOW_CAP_HIDDEN | EK_WINDOW_CAP_ICON |
+          EK_WINDOW_CAP_DRAG | EK_WINDOW_CAP_INPUT_REGION,
   .open = ek_wl_open,
   .close = ek_wl_close,
   .poll = ek_wl_poll,
@@ -2615,6 +2667,8 @@ const ek_linux_wsi_t ek_linux_wayland = {
   .set_icon = ek_wl_set_icon,
   .set_opacity = ek_wl_set_opacity,
   .focus = ek_wl_focus,
+  .drag = ek_wl_drag,
+  .set_input_region = ek_wl_set_input_region,
   .monitors = ek_wl_monitors,
   .window_monitor = ek_wl_window_monitor,
   .wait = ek_wl_wait,

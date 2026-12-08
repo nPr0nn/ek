@@ -77,7 +77,7 @@ static void vertical_stack_fire_bullets(demo_ctx_t *c) {
     ek_phys2d_body_h bullet = ek_phys2d_body_create(c->world, &bd);
     if (s->bullet_type == VSTACK_BOX) ek_phys2d_shape_create_polygon(c->world, bullet, &sd, &box);
     else ek_phys2d_shape_create_circle(c->world, bullet, &sd, &circle);
-    s->bullets[i] = bullet; // as in Box2D, a second volley without "Fire Bullets" leaves the first in the world
+    s->bullets[i] = bullet; // a second volley without "Fire Bullets" leaves the first in the world
   }
 }
 

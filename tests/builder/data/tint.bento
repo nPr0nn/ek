@@ -1,0 +1,16 @@
+// A game's shader with the engine's two variants: the builder makes tint.spv (Ek.Bindless false) and
+// tint_bindless.spv (true). Each paints a different colour, so the check can tell the files apart.
+import std;
+import ek_shared;
+
+struct Painted {
+	[[color(0)]] color: f32x4,
+}
+
+[[stage(.Fragment)]]
+fn paint() -> Painted {
+	const if (ek_shared::Ek.Bindless) {
+		return { f32x4 { 0.0, 1.0, 0.0, 1.0 } };
+	}
+	return { f32x4 { 1.0, 0.0, 0.0, 1.0 } };
+}

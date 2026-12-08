@@ -70,7 +70,7 @@ static void wind_step(demo_ctx_t *c) {
   wind_t *s = DEMO_STATE(wind_t, c);
   ek_phys2d_world_t *w = c->world;
   if (c->time_step > 0.0f) {
-    // Box2D's b2GetLengthAndNormalize
+    // length and unit vector, zero for tiny vectors
     f32 len_sq = s->wind.x * s->wind.x + s->wind.y * s->wind.y, speed = 0.0f;
     ek_vec2_t direction = { 0.0f, 0.0f };
     if (len_sq > 1000.0f * 1.17549435e-38f) {

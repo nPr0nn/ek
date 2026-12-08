@@ -204,6 +204,7 @@ static void ek_wasapi_main(void *arg) {
 }
 
 static bool ek_wasapi_open(ek_audio_device_t *d) {
+  if (d->input) return false; // capture: not yet (the null input stands in)
   ek_wasapi_t *s = EK_PUSH(d->arena, ek_wasapi_t);
   if (!s) return false;
   d->state = s;
@@ -239,4 +240,4 @@ static void ek_wasapi_close(ek_audio_device_t *d) {
   CloseHandle(s->event);
 }
 
-static const ek_audio_backend_t ek_audio_wasapi = { "wasapi", ek_wasapi_open, ek_wasapi_close };
+static const ek_audio_backend_t ek_audio_wasapi = { "wasapi", ek_wasapi_open, ek_wasapi_close, NULL };

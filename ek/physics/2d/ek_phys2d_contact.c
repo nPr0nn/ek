@@ -20,7 +20,7 @@ const ek_phys2d_contact_sim_t *ek_phys2d_contact_get_sim_const(const ek_phys2d_w
   return &w->solver_sets[c->set_index].contact_sims.data[c->local_index];
 }
 
-// Box2D: rolling resistance is the larger coefficient times the larger rolling radius.
+// Rolling resistance is the larger coefficient times the larger rolling radius.
 static f32 ek_phys2d_mix_rolling_resistance(const ek_phys2d_shape_t *sa, const ek_phys2d_shape_t *sb) {
   if (sa->material.rolling_resistance > 0.0f || sb->material.rolling_resistance > 0.0f) {
     f32 max_radius = ek_phys_maxf(ek_phys2d_shape_rolling_radius(sa), ek_phys2d_shape_rolling_radius(sb));
@@ -31,7 +31,7 @@ static f32 ek_phys2d_mix_rolling_resistance(const ek_phys2d_shape_t *sa, const e
 
 
 void ek_phys2d_contact_create(ek_phys2d_world_t *w, ek_phys2d_shape_t *sa, ek_phys2d_shape_t *sb) {
-  // Box2D: the primary shape of the pair is shape A.
+  // The primary shape of the pair is shape A.
   if (!ek_phys2d_contact_is_primary(sa->type, sb->type)) {
     ek_phys2d_shape_t *tmp = sa; sa = sb; sb = tmp;
   }
@@ -108,6 +108,9 @@ void ek_phys2d_contact_create(ek_phys2d_world_t *w, ek_phys2d_shape_t *sa, ek_ph
   }
 
   if (sa->enable_hit_events || sb->enable_hit_events)           csim.sim_flags |= EK_PHYS2D_SIM_ENABLE_HIT_EVENT;
+  if (sa->type == EK_PHYS2D_SHAPE_CHAIN_SEGMENT || sb->type == EK_PHYS2D_SHAPE_CHAIN_SEGMENT) {
+    csim.sim_flags |= EK_PHYS2D_SIM_CHAIN_SEGMENT;
+  }
   if (sa->enable_pre_solve_events || sb->enable_pre_solve_events) csim.sim_flags |= EK_PHYS2D_SIM_ENABLE_PRE_SOLVE;
 
   // Non-touching contact goes to awake set if either body is awake, else disabled set
@@ -182,7 +185,7 @@ void ek_phys2d_contact_destroy(ek_phys2d_world_t *w, ek_phys2d_contact_t *c) {
 bool ek_phys2d_contact_update(ek_phys2d_world_t *w, ek_phys2d_contact_sim_t *sim, const ek_phys2d_shape_t *sa,
                           ek_phys2d_transform_t xfa, ek_vec2_t center_offset_a,
                           const ek_phys2d_shape_t *sb, ek_phys2d_transform_t xfb, ek_vec2_t center_offset_b) {
-  // Box2D v3.2's b2UpdateContact: the manifold is computed in frame A, then marshalled to world anchors relative to
+  // Updating a contact: the manifold is computed in frame A, then marshalled to world anchors relative to
   // each shape origin (anchor_b = anchor_a + (pA - pB)), then made center of mass relative.
   ek_phys2d_manifold_t old_m = sim->manifold;
   ek_phys2d_transform_t rel = ek_phys2d_xform_inv_mul(xfa, xfb);

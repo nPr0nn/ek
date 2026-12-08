@@ -286,6 +286,17 @@ check "26 synth runs clean" "[[ -s $TMP/s26_1_b.png ]] && ! grep -qiE 'error|val
 check "26 synth on 1 and all lanes, same samples, pixels and MP3" "[[ -s $TMP/a26_1.wav && -s $TMP/save26_1/take.mp3 ]] && cmp -s $TMP/a26_1.wav $TMP/a26_2.wav && cmp -s $TMP/s26_1_a.png $TMP/s26_2_a.png && cmp -s $TMP/s26_1_b.png $TMP/s26_2_b.png && cmp -s $TMP/save26_1/take.mp3 $TMP/save26_2/take.mp3"
 check "26 silence, a chord, the sequencer, silence" "python3 -I tests/automation/wav_levels.py $TMP/a26_1.wav 0.0:0.1:silent 0.75:1.1:loud 1.6:1.7:loud 7.0:7.3:silent"
 check "26 the flood fills the voices and no more" "grep -q '255 of 300 voices started' $TMP/26_1.log"
+check "26 the sequencer goes on after the flood (the synthesizer's voice was the first to give way)" "python3 -I tests/automation/wav_levels.py $TMP/a26_1.wav 3.4:4.0:sounding"
+
+# apps/recorder: the null input's silence recorded, selected, cropped, played and saved as WAV under a home of its own
+# (Music/Recordings, made on the way); Ctrl+Q quits.
+mkdir -p "$TMP/home_rec"
+sed "s#SHOT#$TMP/srec#" tests/automation/recorder.ekin > "$TMP/rec.ekin"
+HOME="$TMP/home_rec" XDG_CONFIG_HOME= EK_SAVE_DIR="$TMP/save_rec" EK_LANES=2 EK_FPS=60 EK_HEADLESS=1 EK_REPLAY="$TMP/rec.ekin" "$OUT/recorder" > "$TMP/rec.log" 2>&1
+status=$?
+rec_wav=$(ls "$TMP"/home_rec/Music/Recordings/recording-*.wav 2>/dev/null | head -1)
+check "recorder runs clean and quits on Ctrl+Q" "[[ $status == 0 && -s $TMP/srec_saved.png ]] && ! grep -qiE 'error|validation|sanitizer|fatal' $TMP/rec.log"
+check "recorder saves the crop as a mono 48 kHz WAV in Music/Recordings" "[[ -n '$rec_wav' ]] && python3 -I -c 'import wave,sys; w=wave.open(sys.argv[1]); sys.exit(not (w.getnchannels() == 1 and w.getframerate() == 48000 and 0 < w.getnframes() < 48000))' '$rec_wav'"
 
 # 27: the image editor. The same pixels and the same files on 1 and all lanes (filters, resizes and blends split rows
 # across lanes); filters and adjustments seen live, Esc putting the layer back; undo, redo and the history; the

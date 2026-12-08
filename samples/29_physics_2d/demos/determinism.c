@@ -1,4 +1,4 @@
-// Determinism: Falling Hinges (Box2D's cross-platform determinism test: once every body sleeps, the sleep step and a
+// Determinism: Falling Hinges (a cross-platform determinism test: once every body sleeps, the sleep step and a
 // hash of the transforms; continuous collision, joint limits through atan2, rotations through sin and cos) and
 // Rollback (the same run with a snapshot every 20 steps; rolling back to one and simulating again must reach the same
 // step and hash). ek's snapshots copy the world's arena (ek_arena_snapshot), so Rollback's world is made small.
@@ -54,7 +54,7 @@ static void falling_hinges_build(demo_ctx_t *c, falling_hinges_data_t *d) {
         jd.base.body_a = prev;
         jd.base.body_b = body;
         ek_phys2d_joint_h joint = ek_phys2d_joint_create_revolute(w, &jd);
-        // Box2D's joint keeps a damping ratio of 0; ek's description reads 0 as the default
+        // a damping ratio of 0; the description reads 0 as the default
         ek_phys2d_joint_set_constraint_tuning(w, joint, 60.0f, 0.0f);
         prev = EK_PHYS2D_NULL_BODY;
       }
@@ -67,7 +67,7 @@ static void falling_hinges_build(demo_ctx_t *c, falling_hinges_data_t *d) {
   d->hash = 0u;
 }
 
-// Box2D's b2Hash (djb2 over bytes).
+// djb2 over bytes.
 static u32 falling_hinges_hash(u32 hash, const u8 *data, u32 count) {
   for (u32 i = 0u; i < count; ++i) hash = (hash << 5) + hash + data[i];
   return hash;
@@ -221,7 +221,7 @@ static void rollback_changed(demo_ctx_t *c, u32 param) {
   }
 }
 
-// Box2D shows the list and the button once the reference run is over.
+// The list and the button show once the reference run is over.
 static bool rollback_visible(const demo_ctx_t *c, u32 param) {
   (void)param;
   return ((const rollback_t *)c->state)->reference_hash != 0u;

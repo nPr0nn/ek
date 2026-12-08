@@ -1,5 +1,5 @@
 // Continuous / Pixel Imperfect: a small rounded box (sizes in pixels at 30 per metre) dropped on a block. It stops
-// a little above it, not on the exact pixel: Box2D's collision is not pixel perfect.
+// a little above it, not on the exact pixel: collision is not pixel perfect.
 
 typedef struct {
   ek_phys2d_body_h ball;

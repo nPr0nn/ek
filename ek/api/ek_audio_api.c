@@ -40,6 +40,22 @@ typedef struct {
 
 #define EK_AUDIO_RESERVE 16u // voice slots kept for the fades of those that make room
 
+// The microphone: the input thread writes what it hears into a ring, lane 0
+// takes it with ek_mic_read. Frames count up and wrap; write - read is what waits.
+#define EK_MIC_RING 262144u // frames, a power of two: 5.4 s at 48 kHz
+
+typedef struct {
+  f32 *ring;                // EK_MIC_RING frames of up to 2 channels; made on the first start
+  u32 channels;             // this run's
+  sp_atomic_u32_t write;    // the input thread's
+  sp_atomic_u32_t read;     // lane 0's
+  sp_atomic_u32_t dropped;  // frames the ring had no room for
+  sp_atomic_u32_t peak;     // f32 bits: the loudest sample of the latest period
+  ek_audio_format_t format;
+  bool open;
+  u64 frames;               // read since the start
+} ek_mic_t;
+
 struct ek_audio_api {
   ek_arena_t *arena;
   ek_mixer_t *mixer;
@@ -69,6 +85,7 @@ struct ek_audio_api {
   sp_atomic_u32_t tap_active;
   sp_atomic_u32_t tap_write;
   sp_atomic_u32_t tap_read;
+  ek_mic_t mic;
 };
 
 static void ek_audio_device_callback(void *user, f32 *frames, u32 count) {
@@ -218,6 +235,7 @@ static void ek_audio_detach_game_callbacks(ek_t *e) {
 static void ek_audio_shutdown(ek_t *e) {
   ek_audio_api_t *a = e->audio;
   if (!a) return;
+  if (a->mic.open) ek_platform_audio_input_close(e->platform);
   if (a->device) ek_platform_audio_close(e->platform);
   if (a->offline && a->dump) {
     if (a->dump_path.len) {
@@ -500,8 +518,14 @@ sp_mem_slice_t ek_audio_encode(ek_t *e, ek_arena_t *arena, const f32 *frames, u6
   u64 bytes = 0;
   if (!frames || !count || (channels != 1 && channels != 2) || !ek_mul_ok(count, (u64)channels * sizeof(s16), &bytes)) return (sp_mem_slice_t){0};
   ek_temp_t scratch = ek_scratch_begin(arena);
-  s16 *pcm = ek_arena_push(scratch.arena, bytes, 16);
-  for (u64 i = 0; pcm && i < count * channels; i++) pcm[i] = ek_audio_to_s16(frames[i]);
+  // Written in full below. A long take may not fit the lane's scratch: say so rather than stop.
+  s16 *pcm = ek_arena_try_push(scratch.arena, bytes, 16, false);
+  if (!pcm) {
+    EK_LOG(EK_LOG_WARN, "audio", "{} frames are too many to encode at once", sp_fmt_uint(count));
+    ek_temp_end(scratch);
+    return (sp_mem_slice_t){0};
+  }
+  for (u64 i = 0; i < count * channels; i++) pcm[i] = ek_audio_to_s16(frames[i]);
   sp_mem_slice_t out = ek_pcm_encode(arena, scratch.arena, pcm, count, channels, rate, how);
   if (!out.len) EK_LOG(EK_LOG_WARN, "audio", "can't encode {} frames at {} Hz", sp_fmt_uint(count), sp_fmt_uint(rate));
   ek_temp_end(scratch);
@@ -582,6 +606,7 @@ static ek_mix_play_t ek_audio_params(ek_audio_api_t *a, const ek_play_t *play, u
     .loop_end = (u64)((f64)EK_MAX(p.loop_end, 0.0f) * (f64)rate),
     .at = p.at,
     .fade_in = (u32)((f64)EK_MAX(p.fade_in, 0.0f) * EK_AUDIO_RATE),
+    .priority = p.priority,
   };
 }
 
@@ -974,3 +999,120 @@ static u32 ek_audio_tap_read(ek_audio_api_t *a, s16 *out, u32 max_frames) {
   return n;
 }
 #endif
+
+// ---------------------------------------------------------------------------
+// The microphone
+
+// On the input thread: as much as fits into the ring; the rest is counted as dropped.
+static void ek_mic_callback(void *user, f32 *frames, u32 count) {
+  ek_mic_t *m = user;
+  u32 ch = m->channels;
+  f32 peak = 0.0f;
+  for (u32 i = 0; i < count * ch; i++) peak = EK_MAX(peak, frames[i] < 0.0f ? -frames[i] : frames[i]);
+  u32 bits;
+  EK_MEM_COPY(&bits, &peak, sizeof(bits));
+  sp_atomic_u32_store(&m->peak, bits, SP_ATOMIC_RELAXED);
+  u32 w = sp_atomic_u32_load(&m->write, SP_ATOMIC_RELAXED);
+  u32 r = sp_atomic_u32_load(&m->read, SP_ATOMIC_ACQUIRE);
+  u32 n = EK_MIN(count, EK_MIC_RING - (w - r));
+  u32 at = w & (EK_MIC_RING - 1u), first = EK_MIN(n, EK_MIC_RING - at);
+  EK_MEM_COPY(m->ring + (u64)at * ch, frames, (u64)first * ch * sizeof(f32));
+  EK_MEM_COPY(m->ring, frames + (u64)first * ch, (u64)(n - first) * ch * sizeof(f32));
+  sp_atomic_u32_store(&m->write, w + n, SP_ATOMIC_RELEASE);
+  if (n < count) sp_atomic_u32_add(&m->dropped, count - n, SP_ATOMIC_RELAXED);
+}
+
+// Headless and offline runs hear silence: no microphone in CI, and nothing that differs between runs.
+static sp_str_t ek_mic_backend(ek_t *e, ek_audio_api_t *a) {
+  sp_str_t backend = ek_platform_env(e->platform, "EK_AUDIO");
+  if ((!backend.len && e->automation.headless) || a->offline) backend = sp_str_lit("null");
+  return backend;
+}
+
+u32 ek_mic_devices(ek_t *e, ek_mic_device_t *out, u32 max) {
+  ek_audio_api_t *a = ek_audio(e);
+  if (!a || !out || !max) return 0;
+  ek_temp_t t = ek_scratch_begin(NULL);
+  ek_audio_input_t *in = EK_PUSH_ARRAY(t.arena, ek_audio_input_t, max);
+  s32 n = in ? ek_platform_audio_inputs(e->platform, ek_mic_backend(e, a), in, max) : -1;
+  _Static_assert(sizeof(out->id) == sizeof(in->id) && sizeof(out->name) == sizeof(in->name), "same sizes");
+  for (s32 i = 0; i < n; i++) {
+    out[i] = (ek_mic_device_t){ .is_default = in[i].is_default };
+    EK_MEM_COPY(out[i].id, in[i].id, sizeof(out[i].id));
+    EK_MEM_COPY(out[i].name, in[i].name, sizeof(out[i].name));
+  }
+  ek_temp_end(t);
+  return n > 0 ? (u32)n : 0;
+}
+
+bool ek_mic_start(ek_t *e, u32 channels) {
+  return ek_mic_start_pro(e, &(ek_mic_desc_t){ .channels = channels });
+}
+
+bool ek_mic_start_pro(ek_t *e, const ek_mic_desc_t *mic) {
+  ek_audio_api_t *a = ek_audio(e);
+  if (!a || !mic) return false;
+  ek_mic_t *m = &a->mic;
+  if (m->open) return true;
+  if (!m->ring) m->ring = EK_PUSH_ARRAY(a->arena, f32, (u64)EK_MIC_RING * 2u);
+  if (!m->ring) return false;
+  m->channels = mic->channels == 1u ? 1u : 2u;
+  sp_atomic_u32_store(&m->write, 0, SP_ATOMIC_RELEASE);
+  sp_atomic_u32_store(&m->read, 0, SP_ATOMIC_RELEASE);
+  sp_atomic_u32_store(&m->dropped, 0, SP_ATOMIC_RELEASE);
+  sp_atomic_u32_store(&m->peak, 0, SP_ATOMIC_RELEASE);
+  m->frames = 0;
+  ek_audio_desc_t desc = {
+    .rate = EK_AUDIO_RATE,
+    .period_frames = 480,
+    .channels = m->channels,
+    .callback = ek_mic_callback,
+    .user = m,
+    .backend = ek_mic_backend(e, a),
+    .device = mic->device ? (sp_str_t){ mic->device, sp_cstr_len(mic->device) } : (sp_str_t){0},
+  };
+  m->open = ek_platform_audio_input_open(e->platform, &desc, &m->format);
+  if (!m->open) EK_LOG(EK_LOG_WARN, "audio", "no audio input could open");
+  return m->open;
+}
+
+void ek_mic_stop(ek_t *e) {
+  ek_audio_api_t *a = ek_audio(e);
+  if (!a || !a->mic.open) return;
+  ek_platform_audio_input_close(e->platform);
+  a->mic.open = false;
+}
+
+u32 ek_mic_read(ek_t *e, f32 *frames, u32 max) {
+  ek_audio_api_t *a = ek_audio(e);
+  if (!a || !a->mic.ring) return 0;
+  ek_mic_t *m = &a->mic;
+  u32 r = sp_atomic_u32_load(&m->read, SP_ATOMIC_RELAXED);
+  u32 w = sp_atomic_u32_load(&m->write, SP_ATOMIC_ACQUIRE);
+  u32 n = EK_MIN(w - r, max), ch = m->channels;
+  u32 at = r & (EK_MIC_RING - 1u), first = EK_MIN(n, EK_MIC_RING - at);
+  EK_MEM_COPY(frames, m->ring + (u64)at * ch, (u64)first * ch * sizeof(f32));
+  EK_MEM_COPY(frames + (u64)first * ch, m->ring, (u64)(n - first) * ch * sizeof(f32));
+  sp_atomic_u32_store(&m->read, r + n, SP_ATOMIC_RELEASE);
+  m->frames += n;
+  return n;
+}
+
+ek_mic_info_t ek_mic_info(ek_t *e) {
+  ek_audio_api_t *a = ek_audio(e);
+  if (!a || !a->mic.ring) return (ek_mic_info_t){0};
+  ek_mic_t *m = &a->mic;
+  u32 bits = sp_atomic_u32_load(&m->peak, SP_ATOMIC_RELAXED);
+  f32 peak;
+  EK_MEM_COPY(&peak, &bits, sizeof(peak));
+  return (ek_mic_info_t){
+    .open = m->open,
+    .backend = m->open ? m->format.backend : "",
+    .rate = m->format.rate,
+    .channels = m->channels,
+    .frames = m->frames,
+    .waiting = sp_atomic_u32_load(&m->write, SP_ATOMIC_ACQUIRE) - sp_atomic_u32_load(&m->read, SP_ATOMIC_RELAXED),
+    .dropped = sp_atomic_u32_load(&m->dropped, SP_ATOMIC_RELAXED),
+    .peak = m->open ? peak : 0.0f,
+  };
+}

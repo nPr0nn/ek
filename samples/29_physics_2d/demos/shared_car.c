@@ -1,4 +1,4 @@
-// Box2D's sample car: a hull chassis on two wheel joints with springs, limits and motors.
+// A car: a hull chassis on two wheel joints with springs, limits and motors.
 
 typedef struct {
   ek_phys2d_body_h chassis, rear_wheel, front_wheel;

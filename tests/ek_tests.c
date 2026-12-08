@@ -3948,6 +3948,20 @@ static void test_ui(u32 *failures) {
     if (frame == 2) CHECK(c.clicked && c.changed);
   }
   CHECK(on);
+  // Double clicks: two clicks soon after each other; a drag's end is no first click.
+  for (u32 frame = 0; frame < 8; frame++) {
+    in = ui_input(frame >= 2 ? 22.0f : 10.0f, 12.0f); // press at 10, drag to 22, then click twice at 22
+    in.mouse_pressed[0] = frame == 1 || frame == 4 || frame == 6;
+    in.mouse_down[0] = frame == 1 || frame == 2 || frame == 4 || frame == 6;
+    in.mouse_released[0] = frame == 3 || frame == 5 || frame == 7;
+    ek_ui_frame_begin(ui, &in);
+    sig = ek_ui_button(ui, sp_str_lit("OK"));
+    ek_ui_checkbox(ui, sp_str_lit("toggle##t"), &on);
+    ek_ui_frame_end(ui);
+    if (frame == 3) CHECK(sig.released && !sig.double_clicked);
+    if (frame == 5) CHECK(sig.clicked && !sig.double_clicked);
+    if (frame == 7) CHECK(sig.clicked && sig.double_clicked);
+  }
 
   // State lives while the box is built: a collapsing section stays open; skip a frame and it resets.
   for (u32 frame = 0; frame < 4; frame++) {

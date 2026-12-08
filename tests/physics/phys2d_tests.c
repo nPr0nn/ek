@@ -287,7 +287,7 @@ static void phys2d_bullet_ccd(u32 *failures) {
 }
 
 // Dynamic continuous (opt-in): fast dynamic bodies sweep against dynamic bodies and each other. Off, a box at 2 m a step
-// goes through a resting box (Box2D's rule: fast bodies sweep against static ones only).
+// goes through a resting box (the plain rule: fast bodies sweep against static ones only).
 static void phys2d_dynamic_ccd_scene(bool dynamic_ccd, bool head_on, ek_vec2_t *out_a, ek_vec2_t *out_b) {
   ek_arena_t *a = ek_arena_create(EK_MB(16));
   ek_phys2d_world_desc_t wd = { .zero_gravity = true, .dynamic_continuous = dynamic_ccd, .max_bodies = 16u, .max_shapes = 16u,
@@ -345,7 +345,7 @@ static void phys2d_dynamic_ccd_moving_target(u32 *failures) {
 }
 
 // Two jointed boxes fly into a resting box. Stopping the front one at the impact while its partner moves the whole step
-// would stretch the joint: jointed bodies sweep against static bodies only, as in Box2D.
+// would stretch the joint: jointed bodies sweep against static bodies only.
 static void phys2d_dynamic_ccd_jointed(u32 *failures) {
   ek_arena_t *a = ek_arena_create(EK_MB(16));
   ek_phys2d_world_desc_t wd = { .zero_gravity = true, .dynamic_continuous = true, .max_bodies = 16u, .max_shapes = 16u,
@@ -797,7 +797,7 @@ static void phys2d_snapshot_and_determinism(u32 *failures) {
 }
 
 // ---------------------------------------------------------------------------
-// Body operations: islands follow Box2D (kinematic bodies have them; disabling a body moves its joints out of the
+// Body operations: islands (kinematic bodies have them; disabling a body moves its joints out of the
 // solver; type changes keep joints; a joint between two sleeping bodies merges their sets and wakes nobody).
 
 static void phys2d_body_operations(u32 *failures) {
@@ -841,7 +841,7 @@ static void phys2d_body_operations(u32 *failures) {
   CHECK(ek_phys2d_world_counters(w).island_count == 1u);
   CHECK(ek_absf(ek_phys2d_body_get_position(w, l2).y - 8.0f) < 0.05f);
 
-  ek_phys2d_body_enable(w, l1, false); // the pendulum was asleep: as in Box2D, disabling wakes nothing
+  ek_phys2d_body_enable(w, l1, false); // the pendulum was asleep: disabling wakes nothing
   CHECK(!ek_phys2d_body_is_enabled(w, l1));
   CHECK(ek_phys2d_joint_valid(w, j12));
   CHECK(!ek_phys2d_body_is_awake(w, l2));

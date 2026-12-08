@@ -23,7 +23,7 @@ static void gear_lift_add_teeth(ek_phys2d_world_t *w, ek_phys2d_body_h body, ek_
   }
 }
 
-// The mechanism with its ground at origin (World / Far Gate builds it 1000 km out); sums in Box2D's order.
+// The mechanism with its ground at origin (World / Far Gate builds it 1000 km out); sums in a fixed order.
 static void gear_lift_build(demo_ctx_t *c, gear_lift_t *s, ek_vec2_t origin, f32 motor_speed) {
   ek_phys2d_world_t *w = c->world;
   ek_phys2d_body_h ground = ek_phys2d_body_create(w, &(ek_phys2d_body_desc_t){ .position = origin });
@@ -77,7 +77,7 @@ static void gear_lift_build(demo_ctx_t *c, gear_lift_t *s, ek_vec2_t origin, f32
     ek_phys2d_shape_desc_t sd = { .material = { .friction = 0.1f, .custom_color = ek_color_hex(0x8B4513FFu) } };
     ek_phys2d_circle_t circle = { { 0.0f, 0.0f }, gear_radius };
     ek_phys2d_shape_create_circle(w, follower, &sd, &circle);
-    // Box2D's follower places its teeth by the half width, the driver's by the half height
+    // The follower places its teeth by the half width, the driver's by the half height
     gear_lift_add_teeth(w, follower, &sd, gear_radius, tooth_half_width, tooth_half_width, tooth_half_height, tooth_radius);
 
     ek_phys2d_joint_create_revolute(w, &(ek_phys2d_revolute_joint_desc_t){

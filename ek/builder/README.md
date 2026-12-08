@@ -26,6 +26,7 @@ mygame/
     main.c          includes ek.h; may include the game's other .c files
     data/           copied to <out>/data/mygame/
     water.slang     compiled to <out>/data/water.spv (or .wgsl)
+    fog.bento       compiled to <out>/data/fog.spv (fog.wgsl on the web) by ek_shaderc
 ```
 
 ```c
@@ -49,6 +50,7 @@ int main(int argc, char **argv) {
 ./build -windows -arm64     # Windows on ARM: out/windows-arm64/
 ./build -release            # out/linux-release/
 ./build -release -no-avx2   # x86-64 builds assume AVX2 (CPUs since ~2013); this one runs on older ones too
+./build -slang              # a .slang shader (slangc) replaces the .bento one (ek_shaderc) of the same name
 ```
 
 The engine compiles once per target and mode; after that a change to the game takes as long as compiling the game.
@@ -56,7 +58,8 @@ The engine compiles once per target and mode; after that a change to the game ta
 another data folder. `assets/` (or `.assets`) holds sources the build cooks into the data: glTF models (`.gltf` with
 its buffers and images beside it, or `.glb`) become `.ekmodel` at the same place (`game/assets/ship/ship.gltf` →
 `data/mygame/ship/ship.ekmodel`), with the cooker (`ek/cook/ek_cook.c`) built for this machine whatever the
-target. `.windows` is what a Windows `.exe` says about itself:
+target. Shaders are Slang (`.slang`, through `slangc`) or Bento (`.bento`, through `ek_shaderc`, `ek/shaders/ek_shaderc.c`,
+built for this machine like the cooker; Shokado's compiler, so no download: SPIR-V for Vulkan, WGSL for the web). Where a shader is written in both, the `.bento` is built (`-slang`: the `.slang`). A build needs slangc only when it compiles a `.slang`. `.windows` is what a Windows `.exe` says about itself:
 
 ```c
 ek_build_game(b, &(ek_build_game_t){

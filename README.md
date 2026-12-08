@@ -165,8 +165,8 @@ only, like a game.
 
 ### What you need
 
-- **clang**, and **[slangc](https://github.com/shader-slang/slang/releases)** (the Slang shader compiler) on `PATH`
-  or in `tools/bin/`;
+- **clang**; the engine's shaders are Bento's, compiled by our own `ek_shaderc`. **[slangc](https://github.com/shader-slang/slang/releases)**
+  (the Slang shader compiler, on `PATH` or in `tools/bin/`) only for `./build -slang` or a game's own `.slang` shaders;
 - **Linux:** nothing else to build (the headers ek needs are in `ek/_vendors` or declared where they are used); to
   run, a GPU driver with Vulkan 1.3. X11 or Wayland, Vulkan, PipeWire or ALSA are loaded when the program starts;
 - **for the web:** `wasm-ld` (part of LLVM's lld), and a browser with WebGPU;
@@ -220,6 +220,7 @@ ek/            the engine: all a game needs
   _vendors/     third-party code and fonts
 samples/       small programs, one per feature
 HOW_TO_USE.md  the guide to the engine and its API
+apps/          bigger programs made with ek (recorder: a voice recorder floating over the desktop)
 tests/         unit tests, replays, builder checks
 tools/         asset cooker, web server, demo renderer
 build.c        what there is to build here

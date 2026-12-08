@@ -166,7 +166,9 @@ struct MeshOut {
   float4 color : TEXCOORD3; // linear, straight alpha: vertex colour times tint
   nointerpolation uint material : TEXCOORD4;
   float4 tangent : TEXCOORD5; // world; w: the bitangent's sign
-  nointerpolation uint tex_override : TEXCOORD6;
+#ifdef EK_BINDLESS
+  nointerpolation uint tex_override : TEXCOORD6; // read by the bindless fragment shader only
+#endif
 };
 
 [shader("vertex")]
@@ -184,7 +186,9 @@ MeshOut mesh_vs(uint vertex_id : SV_VertexID, uint instance_id : SV_InstanceID) 
   o.uv = v.uv * inst.uv_rect.zw + inst.uv_rect.xy;
   o.color = unpack_color(v.color) * unpack_color(inst.tint);
   o.material = inst.material;
+#ifdef EK_BINDLESS
   o.tex_override = inst.flags;
+#endif
   return o;
 }
 

@@ -892,7 +892,10 @@ ek_ui_signal_t ek_ui_signal(ek_ui_t *ui, ek_ui_box_t *b) {
   s.focused = ui->focus.v == key.v || nav;
   if (s.down && !s.pressed) s.drag = (ek_vec2_t){ in->mouse.x - ui->prev_mouse.x, in->mouse.y - ui->prev_mouse.y };
   s.mouse = (ek_vec2_t){ in->mouse.x - b->rect.x, in->mouse.y - b->rect.y };
-  if (s.released && s.hovered) {
+  // A drag's end is no click for double clicks: drag, then click soon after, isn't one.
+  f32 moved = ek_absf(in->mouse.x - ui->press_pos.x) + ek_absf(in->mouse.y - ui->press_pos.y);
+  if (s.released && s.hovered && moved > 4.0f * in->scale) ui->last_click = (ek_ui_key_t){0};
+  else if (s.released && s.hovered) {
     s.double_clicked = ui->last_click.v == key.v && ui->time - ui->last_click_time < 0.35;
     ui->last_click = s.double_clicked ? (ek_ui_key_t){0} : key;
     ui->last_click_time = ui->time;

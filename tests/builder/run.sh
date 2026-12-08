@@ -90,6 +90,19 @@ check "run needs no name with one game, and it reads its data" "[[ $? == 0 ]] &&
 check "cooks the game's glTF assets into its data" "[[ -s out/linux/data/mygame/triangle.ekmodel && -x out/tools/ek_cook ]]"
 run; check "nothing left to do" "[[ \$(steps) =~ ^0\ of ]]"
 run -web; check "builds for the web" "[[ -s out/web/mygame.wasm && -s out/web/mygame-st.wasm && \$(cat out/web/samples.txt) == mygame ]]"
+cp "$REPO/samples/02_triangle/triangle.bento" game/
+run; check "a .bento shader compiles with ek_shaderc" "[[ -x out/tools/ek_shaderc ]] && od -A n -t x4 -N 4 out/linux/data/triangle.spv | grep -q 50534b45"
+run -web; check "and to WGSL for the web" "[[ \$? == 0 ]] && grep -q '@vertex' out/web/data/triangle.wgsl"
+cp "$REPO/samples/02_triangle/triangle.slang" game/
+run; check "a shader in both languages is Bento's" "od -A n -t x4 -N 4 out/linux/data/triangle.spv | grep -q 50534b45"
+run -slang; check "and Slang's with -slang" "[[ \$? == 0 ]] && od -A n -t x4 -N 4 out/linux/data/triangle.spv | grep -q 07230203"
+SLANGC=/nowhere/slangc run; check "a build with no Slang to compile needs no slangc" "[[ \$? == 0 ]]"
+SLANGC=/nowhere/slangc run -slang; check "one with Slang says slangc is missing" "[[ \$? != 0 ]] && grep -q 'needs /nowhere/slangc' $TMP/log"
+rm game/triangle.bento game/triangle.slang
+cp "$REPO/tests/builder/data/tint.bento" game/
+run; check "a .bento that says Ek.Bindless builds both variants" "[[ -s out/linux/data/tint.spv && -s out/linux/data/tint_bindless.spv ]] && ! cmp -s out/linux/data/tint.spv out/linux/data/tint_bindless.spv"
+run -web; check "and the web only the bound one, as WGSL" "[[ -s out/web/data/tint.wgsl && ! -e out/web/data/tint_bindless.wgsl ]]"
+rm game/tint.bento
 if command -v gcc > /dev/null; then
   run -cc gcc -web; check "refuses -cc gcc for web" "[[ \$? != 0 ]] && grep -q 'need clang' $TMP/log"
   EK_HEADLESS=1 EK_LANES=2 EK_QUIT_AFTER=5 ./build run -cc gcc > "$TMP/log" 2>&1

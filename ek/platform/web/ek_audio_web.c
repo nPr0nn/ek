@@ -51,6 +51,7 @@ static void ek_audio_web_main(void *arg) {
 }
 
 static bool ek_audio_web_open(ek_audio_device_t *d) {
+  if (d->input) return false; // getUserMedia: not yet (the null input stands in)
   ek_audio_web_t *s = EK_PUSH(d->arena, ek_audio_web_t);
   if (!s) return false;
   d->state = s;
@@ -78,7 +79,7 @@ static void ek_audio_web_close(ek_audio_device_t *d) {
 #else
 
 static bool ek_audio_web_open(ek_audio_device_t *d) {
-  (void)d;
+  if (d->input) return false;
   EK_LOG(EK_LOG_WARN, "audio", "web: audio needs a cross-origin isolated page (the threaded build); this one runs silent");
   return false;
 }
@@ -89,4 +90,4 @@ static void ek_audio_web_close(ek_audio_device_t *d) {
 
 #endif
 
-static const ek_audio_backend_t ek_audio_web = { "web", ek_audio_web_open, ek_audio_web_close };
+static const ek_audio_backend_t ek_audio_web = { "web", ek_audio_web_open, ek_audio_web_close, NULL };

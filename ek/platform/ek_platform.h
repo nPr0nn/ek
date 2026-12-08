@@ -197,6 +197,8 @@ typedef struct {
 //   hidden        yes              yes      yes      yes    no   no
 //   opacity       with compositor  no       yes      yes    yes  no
 //   icon          yes              offered  yes      no     yes  no
+//   drag          yes (EWMH)       yes      yes      no     no   no
+//   input region  yes (XFixes)     yes      no       no     no   no
 //
 // Window managers can still refuse what the system supports (a tiling window
 // manager places windows itself); that can't be detected.
@@ -208,6 +210,8 @@ enum {
   EK_WINDOW_CAP_HIDDEN        = 1u << 4,
   EK_WINDOW_CAP_OPACITY       = 1u << 5, // ek_platform_window_set_opacity (not an open option)
   EK_WINDOW_CAP_ICON          = 1u << 6, // ek_platform_window_set_icon (the web: the page's favicon)
+  EK_WINDOW_CAP_DRAG          = 1u << 7, // ek_platform_window_drag
+  EK_WINDOW_CAP_INPUT_REGION  = 1u << 8, // ek_platform_window_set_input_region
 };
 
 // The capability bits of the window system in use; 0 before a window opens.
@@ -272,6 +276,22 @@ void ek_platform_window_set_opacity(ek_platform_t *p, f32 opacity);
 // Asks to bring the window to the front with the keyboard focus (window
 // managers may only flash it instead).
 void ek_platform_window_focus(ek_platform_t *p);
+// Hands the window to the window manager to move with the mouse, until the
+// left button comes up: call it while that button is held, right after it
+// went down (Wayland checks the press is the latest input). False where it
+// can't (EK_WINDOW_CAP_DRAG missing, or no press to start from). On Windows
+// the call returns when the move ends.
+bool ek_platform_window_drag(ek_platform_t *p);
+// Where the window takes the mouse (window pixels): elsewhere clicks, the
+// wheel and the pointer go to whatever is under it. count 0: the whole
+// window, as at open; one empty rect: none of it. Needs
+// EK_WINDOW_CAP_INPUT_REGION; without it the whole window keeps the mouse.
+typedef struct {
+  s32 x, y;
+  u32 width, height;
+} ek_window_rect_t;
+#define EK_INPUT_REGION_MAX 16u
+void ek_platform_window_set_input_region(ek_platform_t *p, const ek_window_rect_t *rects, u32 count);
 
 // ---------------------------------------------------------------------------
 // Monitors, in the window system's order. Positions and sizes are desktop
@@ -437,7 +457,8 @@ ek_events_t ek_event_queue_events(const ek_event_queue_t *queue);
 void        ek_platform_poll_events(ek_platform_t *p);
 ek_events_t ek_platform_events(ek_platform_t *p);
 // Sleeps until the window system has an event or timeout_ns passes (then
-// ek_platform_poll_events gets them). True when events are waiting. Gamepads
+// ek_platform_poll_events gets them: a backend reads them here but pushes none,
+// the poll clears the queue first). True when events are waiting. Gamepads
 // don't wake it everywhere (XInput is polled): keep the timeout short while
 // one is connected. The web never waits (the browser drives frames).
 bool        ek_platform_wait_events(ek_platform_t *p, u64 timeout_ns);
@@ -587,6 +608,13 @@ ek_err_t ek_platform_working_dir(ek_platform_t *p, ek_arena_t *arena, sp_str_t *
 // The game's own directory for saves, created if missing:
 // $XDG_DATA_HOME/<org>/<app> (~/.local/share/...) on Linux, %APPDATA%\<org>\<app> on Windows. An empty org is left out.
 ek_err_t ek_platform_user_dir(ek_platform_t *p, ek_arena_t *arena, sp_str_t org, sp_str_t app, sp_str_t *out);
+// The user's own folders: XDG user directories on Linux (~/.config/user-dirs.dirs, else ~/Music and the like),
+// known folders on Windows. Not created; EK_ERR_NOT_FOUND without a home.
+typedef enum {
+  EK_DIR_HOME = 0, EK_DIR_DESKTOP, EK_DIR_DOCUMENTS, EK_DIR_DOWNLOADS, EK_DIR_MUSIC, EK_DIR_PICTURES, EK_DIR_VIDEOS,
+  EK_DIR_COUNT,
+} ek_known_dir_t;
+ek_err_t ek_platform_known_dir(ek_platform_t *p, ek_arena_t *arena, ek_known_dir_t dir, sp_str_t *out);
 
 // ---------------------------------------------------------------------------
 // IO requests: saves and packaged data, read and written off the frame. On
@@ -662,9 +690,11 @@ typedef void ek_audio_callback_t(void *user, f32 *frames, u32 count);
 typedef struct {
   u32 rate;          // 0: 48000
   u32 period_frames; // 0: about 10 ms
+  u32 channels;      // input: 1 or 2 (0: 2); output is always stereo
   ek_audio_callback_t *callback;
   void *user;
   sp_str_t backend;  // a backend's name, or empty: the first that opens (null last)
+  sp_str_t device;   // input: an id from ek_platform_audio_inputs, or empty: the default source
 } ek_audio_desc_t;
 
 typedef struct {
@@ -678,6 +708,25 @@ typedef struct {
 bool ek_platform_audio_open(ek_platform_t *p, const ek_audio_desc_t *desc, ek_audio_format_t *out);
 // Stops the thread (the callback is never called after this returns) and closes the device.
 void ek_platform_audio_close(ek_platform_t *p);
+
+// Audio input: a source (a microphone; desc.device, or the default), one per process, beside
+// the output. The same desc: callback gets count frames as they arrive
+// (interleaved floats, desc.channels of them, at format.rate) on the input's
+// own thread, and must not block. Backends: Linux PipeWire, then ALSA; null
+// everywhere, which hears silence at real-time pace (format.backend says
+// "null": there is no microphone).
+bool ek_platform_audio_input_open(ek_platform_t *p, const ek_audio_desc_t *desc, ek_audio_format_t *out);
+void ek_platform_audio_input_close(ek_platform_t *p);
+
+typedef struct {
+  c8 id[128];      // what ek_audio_desc_t.device takes (PipeWire: the node's name)
+  c8 name[128];    // for people
+  bool is_default; // the one an empty device opens
+} ek_audio_input_t;
+
+// The sources the first backend that can list them knows (`backend` as in ek_audio_desc_t), at most `max`; -1: no
+// backend can (ALSA, WASAPI, the web, null). Blocks for a round trip to the sound server (milliseconds).
+s32 ek_platform_audio_inputs(ek_platform_t *p, sp_str_t backend, ek_audio_input_t *out, u32 max);
 
 // ---------------------------------------------------------------------------
 // Log sink. Gets whole lines, newline included. Callable from any thread,

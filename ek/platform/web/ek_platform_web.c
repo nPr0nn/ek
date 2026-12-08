@@ -151,6 +151,7 @@ struct ek_platform {
   bool text_off;             // ek_platform_text_input_stop
   ek_io_t io;                // save requests (IndexedDB) and data reads
   ek_audio_device_t audio;   // the sound device (ek_platform_audio.c)
+  ek_audio_device_t audio_in; // the input (a microphone)
   // Gamepads: the browser's list (by Gamepad.index), and our slot for each.
   ek_pads_t pads;
   ek_web_pad_raw_t pad_raw[EK_PAD_SLOTS];
@@ -579,6 +580,12 @@ ek_err_t ek_platform_user_dir(ek_platform_t *p, ek_arena_t *arena, sp_str_t org,
   return EK_ERR_UNSUPPORTED;
 }
 
+ek_err_t ek_platform_known_dir(ek_platform_t *p, ek_arena_t *arena, ek_known_dir_t dir, sp_str_t *out) {
+  (void)p, (void)arena, (void)dir;
+  *out = (sp_str_t){0};
+  return EK_ERR_UNSUPPORTED;
+}
+
 ek_err_t ek_platform_read_data(ek_platform_t *p, ek_arena_t *arena, sp_str_t path, sp_mem_slice_t *out) {
   (void)p;
   *out = (sp_mem_slice_t){0};
@@ -926,8 +933,8 @@ static void ek_web_push(ek_platform_t *p, ek_event_t event) {
 // ---------------------------------------------------------------------------
 // IO requests: packaged data is in memory already; saves go to the page.
 
-ek_audio_device_t *ek_platform_audio_device(ek_platform_t *p) {
-  return &p->audio;
+ek_audio_device_t *ek_platform_audio_device(ek_platform_t *p, bool input) {
+  return input ? &p->audio_in : &p->audio;
 }
 
 static ek_io_t *ek_platform_io_state(ek_platform_t *p) {
@@ -990,6 +997,16 @@ void ek_platform_window_set_opacity(ek_platform_t *p, f32 opacity) {
 void ek_platform_window_focus(ek_platform_t *p) {
   (void)p;
   ek_js_focus();
+}
+
+// A page can't move its browser window, nor let clicks through to the desktop.
+bool ek_platform_window_drag(ek_platform_t *p) {
+  (void)p;
+  return false;
+}
+
+void ek_platform_window_set_input_region(ek_platform_t *p, const ek_window_rect_t *rects, u32 count) {
+  (void)p, (void)rects, (void)count;
 }
 
 // One monitor: the screen the page is on.

@@ -1,4 +1,4 @@
-// Character: Box2D's two character movers and ghost culling. Geometric Mover moves a capsule by casts and collision
+// Character: two character movers and ghost culling. Geometric Mover moves a capsule by casts and collision
 // planes (ek_phys2d_world_collide_mover, ek_phys2d_solve_planes), the game in full control; Dynamic Mover is a body
 // driven by a mover joint and held up by a pogo joint rebuilt each step; both walk up steps on a pogo spring. Ghost
 // Culling drops shallow contacts at tile seams in pre-solve. A/D/Space move and jump; Shift/Ctrl sprint and walk.
@@ -8,7 +8,7 @@ enum {
   CHARACTER_MOVER_BIT = 0x0002,
   CHARACTER_DYNAMIC_BIT = 0x0004,
 };
-#define CHARACTER_ALL_BITS 0xFFFFFFFFull // Box2D's sample takes ~0u: 32 bits
+#define CHARACTER_ALL_BITS 0xFFFFFFFFull // 32 bits
 
 static inline ek_color_t character_color(u32 rgb) { return ek_color_hex((rgb << 8) | 0xFFu); }
 

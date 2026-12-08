@@ -1,0 +1,658 @@
+// mesh.slang in Bento (Shokado's language): the 3D renderer's shader (ek/render/ek_render_mesh.c), built instead of
+// mesh.slang by default (./build -slang builds that one). Meshes with glTF's metallic-roughness PBR, see-through transmission, up to 1024
+// lights (first 64 in the scene uniform, the rest in frame memory), shadow atlas, sky, backdrop copy and debug lines,
+// into a scene's HDR image (sprite.slang's KIND_SCENE tonemaps it into the 2D pass).
+//
+// Vertices are pulled from global buffer 1 (every mesh's, 32 bytes each, from the instance's vertex_base: draws pass
+// no base vertex); instances (80 bytes) come per draw through the storage binding; materials, overflow lights and
+// lines are records of f32x4s in the frame's transient memory, found from offsets in the scene uniform. Two variants:
+// 8 texture slots, and Ek.Bindless (handles into the bindless arrays, batching draws across materials).
+import std;
+import ek_shared;
+
+// Must match ek_render_scene_uniform_t.
+[[layout(.Std140)]]
+struct Scene {
+	view_proj: f32x4x4, // the camera's (a shadow view's in the shadow pass)
+	camera:    f32x4,   // xyz: position; w: exposure
+	forward:   f32x4,   // xyz: the camera's forward; w: the view depth where the sun's shadows start fading out
+	sky:       f32x4,   // rgb: ambient from above (linear); w: bindless env texture|sampler word (bits)
+	ground:    f32x4,   // rgb: ambient from below; w: bindless shadow texture|sampler word (bits)
+	viewport:  f32x4,   // width, height, 1 / width, 1 / height
+	splits:    f32x4,   // the cascades' far ends (view depth)
+	atlas:     f32x4,   // xy: shadow atlas texel in uv; z: where sun shadows end; w: bindless backdrop word (bits)
+	info:      u32x4,   // x: lights, y: overflow lights' first f32x4 (frame memory, >= 64), z: materials' first, w: flags
+	info2:     u32x4,   // x: lines' first f32x4 (frame memory); y: shadow views' first f32x4 (data); z: the sun's
+	                    // cascades; w: the environment record's first f32x4 (data) + 1 (0: none)
+	// What every lit pixel reads (ek_render_mesh.c's EK_R3D_DATA_*): the environment's record, the shadow views, the
+	// first 64 lights. Only the main pass's uniform has it: the shadow, copy and line passes' are the header alone.
+	data: [array; 440]f32x4,
+}
+const SCENE_SHADOWS: u32 = 1;
+const DATA_LIGHTS: u32 = 184;   // EK_R3D_DATA_LIGHTS (16 + 28 * 6)
+const UNIFORM_LIGHTS: u32 = 64; // EK_R3D_UNIFORM_LIGHTS
+
+// Must match ek_render_instance_t.
+[[layout(.Std430)]]
+struct Instance {
+	r0: f32x4, r1: f32x4, r2: f32x4, // the model matrix's rows (affine)
+	uv_rect:     f32x4, // uv * zw + xy
+	material:    u32,   // index into the frame's material table
+	tint:        u32,   // sRGB RGBA bytes, straight alpha
+	flags:       u32,   // bindless: 0x80000000 | (tex | smp << 16) when overriding base texture; else 0
+	vertex_base: u32,   // the mesh's first vertex in the mesh buffer
+}
+
+// Material records: 6 f32x4s (ek_render_material_record_t).
+const MATERIAL_FLOAT4S: u32 = 6;
+const MATERIAL_MASK: u32 = 2; // (1: unused)
+const MATERIAL_BLEND: u32 = 4;
+const MATERIAL_UNLIT: u32 = 8;
+const MATERIAL_NORMAL_MAP: u32 = 32;
+const MATERIAL_TRANSMISSIVE: u32 = 64;
+
+// Light records: 4 f32x4s (ek_render_light_record_t).
+const LIGHT_DIRECTIONAL: u32 = 0;
+const LIGHT_POINT: u32 = 1;
+const LIGHT_SPOT: u32 = 2;
+
+// Set 0 (ek_shared.bento).
+struct Data {
+	[[constant(0)]] scene:     Scene,
+	[[storage(0)]]  instances: [array; _]Instance,
+	[[storage(1)]]  frame:     [array; _]f32x4,
+	[[storage(3)]]  vertices:  [array; _]u32x4, // two per vertex
+}
+
+// The 8 slots (white when a material has none; the normal map: flat), unread by the bindless variant.
+struct Maps {
+	[[texture(0)]] tex0: [texture; 2]f32, // base colour: sRGB, premultiplied
+	[[sampler(0)]] smp0: sampler,
+	[[texture(1)]] tex1: [texture; 2]f32, // metal-rough: green roughness, blue metallic
+	[[sampler(1)]] smp1: sampler,
+	[[texture(2)]] tex2: [texture; 2]f32, // normal: tangent space, +Y up the texture
+	[[sampler(2)]] smp2: sampler,
+	[[texture(3)]] tex3: [texture; 2]f32, // occlusion: red
+	[[sampler(3)]] smp3: sampler,
+	[[texture(4)]] tex4: [texture; 2]f32, // emissive: sRGB
+	[[sampler(4)]] smp4: sampler,
+	[[texture(5)]] env_map: [texture; 2]f32, // the scene's radiance: lat-long, level k for roughness k / (levels - 1)
+	[[sampler(5)]] env_smp: sampler,
+	[[texture(6)]] tex6: [texture; 2]f32, // transmission: red
+	[[sampler(6)]] smp6: sampler,
+	[[texture(7)]] backdrop_map: [texture; 2]f32, // opaque scene copy for see-through glass (and copy_fs's source)
+	[[sampler(7)]] backdrop_smp: sampler,
+	[[texture(8)]] shadow_map: [texture; 2]f32,
+	[[sampler(8)]] shadow_cmp: sampler,
+}
+
+const PI: f32 = 3.14159265358979;
+
+fn srgb_to_linear(c: f32x3) -> f32x3 {
+	return std::select(c <= f32x3 { 0.04045, 0.04045, 0.04045 }, c / 12.92,
+		std::pow((c + 0.055) / 1.055, f32x3 { 2.4, 2.4, 2.4 }));
+}
+
+// sRGB bytes, straight alpha -> linear, straight alpha.
+fn unpack_color(c: u32) -> f32x4 {
+	let v = std::unpack_unorm4x8(c);
+	return f32x4 { srgb_to_linear(v.xyz), v.w };
+}
+
+// ek_mesh_oct_decode.
+fn oct_decode(packed: u32) -> f32x3 {
+	let e = std::unpack_snorm2x16(packed);
+	let n = f32x3 { e, 1.0 - std::abs(e.x) - std::abs(e.y) };
+	if n.z < 0.0 {
+		let s = std::select(n.xy >= f32x2 { 0.0, 0.0 }, f32x2 { 1.0, 1.0 }, f32x2 { -1.0, -1.0 });
+		n = f32x3 { (1.0 - std::abs(n.yx)) * s, n.z };
+	}
+	return std::normalize(n);
+}
+
+struct MeshVertex {
+	position: f32x3,
+	normal:   f32x3,
+	tangent:  f32x4, // w: the bitangent's sign
+	uv:       f32x2,
+	color:    u32,
+}
+
+fn load_vertex(vertices: &storage [array; _]u32x4, id: u32) -> MeshVertex {
+	let a = vertices[id * 2];
+	let b = vertices[id * 2 + 1];
+	return MeshVertex {
+		std::uint_bits_to_float(a.xyz),
+		oct_decode(a.w),
+		f32x4 { oct_decode(b.w & ~(1 as u32)), (b.w & 1) != 0 ? -1.0 : 1.0 },
+		std::uint_bits_to_float(b.xy),
+		b.z,
+	};
+}
+
+fn to_world(i: Instance, p: f32x3) -> f32x3 {
+	let h = f32x4 { p, 1.0 };
+	return f32x3 { std::dot(i.r0, h), std::dot(i.r1, h), std::dot(i.r2, h) };
+}
+
+// Normals through the cofactor of the 3x3 part: the inverse transpose up to scale, without an inverse; a mirroring
+// transform flips it back out.
+fn normal_to_world(i: Instance, n: f32x3) -> f32x3 {
+	let c0 = f32x3 { i.r0.x, i.r1.x, i.r2.x };
+	let c1 = f32x3 { i.r0.y, i.r1.y, i.r2.y };
+	let c2 = f32x3 { i.r0.z, i.r1.z, i.r2.z };
+	let x = std::cross(c1, c2);
+	let y = std::cross(c2, c0);
+	let z = std::cross(c0, c1);
+	let det = std::dot(c0, x);
+	return std::normalize(x * n.x + y * n.y + z * n.z) * (det < 0.0 ? -1.0 : 1.0);
+}
+
+struct MeshVaryings {
+	[[location(0)]]                      world:        f32x3,
+	[[location(1)]]                      normal:       f32x3,
+	[[location(2)]]                      uv:           f32x2,
+	[[location(3)]]                      color:        f32x4, // linear, straight alpha: vertex colour times tint
+	[[location(4), interpolate(.Flat)]]  material:     u32,
+	[[location(5)]]                      tangent:      f32x4, // world; w: the bitangent's sign
+	[[location(6), interpolate(.Flat)]]  tex_override: u32,   // the instance's flags (bindless reads them)
+}
+
+struct MeshOut {
+	[[position]] position: f32x4,
+	...MeshVaryings,
+}
+
+[[stage(.Vertex)]]
+fn mesh_vs(b: Data) -> MeshOut with (vert: std::Vertex) {
+	let inst = b.instances[vert.instance as u32];
+	let v = load_vertex(&b.vertices, vert.index as u32 + inst.vertex_base);
+	let world = to_world(inst, v.position);
+	// Tangents follow the surface: the model matrix itself; a mirroring one flips the bitangent.
+	let c0 = f32x3 { inst.r0.x, inst.r1.x, inst.r2.x };
+	let c1 = f32x3 { inst.r0.y, inst.r1.y, inst.r2.y };
+	let c2 = f32x3 { inst.r0.z, inst.r1.z, inst.r2.z };
+	let t = c0 * v.tangent.x + c1 * v.tangent.y + c2 * v.tangent.z;
+	let tangent = f32x4 {
+		std::dot(t, t) > 1e-20 ? std::normalize(t) : f32x3 { 1.0, 0.0, 0.0 },
+		v.tangent.w * (std::dot(c0, std::cross(c1, c2)) < 0.0 ? -1.0 : 1.0),
+	};
+	return {
+		b.scene.view_proj * f32x4 { world, 1.0 },
+		world,
+		normal_to_world(inst, v.normal),
+		v.uv * inst.uv_rect.zw + inst.uv_rect.xy,
+		unpack_color(v.color) * unpack_color(inst.tint),
+		inst.material,
+		tangent,
+		inst.flags,
+	};
+}
+
+// The shadow pass: positions only, no fragment stage.
+struct ShadowOut {
+	[[position]] position: f32x4,
+}
+
+[[stage(.Vertex)]]
+fn shadow_vs(b: Data) -> ShadowOut with (vert: std::Vertex) {
+	let inst = b.instances[vert.instance as u32];
+	let p = load_vertex(&b.vertices, vert.index as u32 + inst.vertex_base).position;
+	return { b.scene.view_proj * f32x4 { to_world(inst, p), 1.0 } };
+}
+
+// Shadow views: 6 f32x4s each (ek_render_mesh.c): the matrix's rows (world to the tile's clip space), the tile in
+// atlas uv (offset, size), then x: a texel's world size (at distance 1 for perspective views), y: perspective.
+const VIEW_FLOAT4S: u32 = 6;
+
+// 1 lit, 0 in shadow, from one view: 3x3 taps of the hardware's 2x2 comparison filter, kept inside the view's tile.
+// The lookup moves along the normal by about a texel's world size there (normal offset).
+fn shadow_view(scene: &constant Scene, shadows: [sampled; 2]f32, view: u32, world: f32x3, n: f32x3) -> f32 {
+	let b = scene.info2.y + view * VIEW_FLOAT4S;
+	let r0 = scene.data[b];
+	let r1 = scene.data[b + 1];
+	let r2 = scene.data[b + 2];
+	let r3 = scene.data[b + 3];
+	let rect = scene.data[b + 4];
+	let info = scene.data[b + 5];
+	let w = std::dot(r3, f32x4 { world, 1.0 });
+	let offset = info.x * (info.y > 0.0 ? std::max(w, 0.0) : 1.0) * 1.5;
+	let h = f32x4 { world + n * offset, 1.0 };
+	let c = f32x4 { std::dot(r0, h), std::dot(r1, h), std::dot(r2, h), std::dot(r3, h) };
+	// One exit (no early returns): inlined inside the light loop, Shokado would wrap returns in a loop of their own.
+	let lit = 1.0;
+	if c.w > 0.0 {
+		let p = c.xyz / c.w;
+		let uv = f32x2 { p.x * 0.5 + 0.5, 0.5 - p.y * 0.5 };
+		if uv.x >= 0.0 && uv.y >= 0.0 && uv.x <= 1.0 && uv.y <= 1.0 && p.z >= 0.0 && p.z <= 1.0 { // else outside: lit
+			let texel = scene.atlas.xy;
+			let lo = rect.xy + texel * 1.5;
+			let hi = rect.xy + rect.zw - texel * 1.5;
+			let at = std::clamp(rect.xy + uv * rect.zw, lo, hi);
+			let sum = 0.0;
+			const for y in -1..=1 { // unrolled: nine taps, no loop
+				const for x in -1..=1 {
+					sum += shadows.compare(at + f32x2 { x as f32, y as f32 } * texel, p.z, std::Level { 0.0 });
+				}
+			}
+			lit = sum / 9.0;
+		}
+	}
+	return lit;
+}
+
+// GGX distribution, height-correlated Smith visibility, Schlick Fresnel.
+fn brdf(n: f32x3, v: f32x3, l: f32x3, albedo: f32x3, metallic: f32, roughness: f32, f0: f32x3,
+        diffuse_scale: f32) -> f32x3 {
+	let h = std::normalize(v + l);
+	let nl = std::saturate(std::dot(n, l));
+	let nv = std::max(std::dot(n, v), 1e-4);
+	let nh = std::saturate(std::dot(n, h));
+	let vh = std::saturate(std::dot(v, h));
+	let a = roughness * roughness;
+	let a2 = a * a;
+	let d = nh * nh * (a2 - 1.0) + 1.0;
+	let dist = a2 / (PI * d * d);
+	let vis = 0.5 / (nl * std::sqrt(nv * nv * (1.0 - a2) + a2) + nv * std::sqrt(nl * nl * (1.0 - a2) + a2) + 1e-5);
+	let f = f0 + (1.0 - f0) * std::pow(1.0 - vh, 5.0);
+	let diffuse = (1.0 - f) * (1.0 - metallic) * diffuse_scale * albedo / PI;
+	return (diffuse + f * (dist * vis)) * nl;
+}
+
+// Karis's analytic fit of the split-sum environment BRDF (mobile).
+fn env_brdf(f0: f32x3, roughness: f32, nv: f32) -> f32x3 {
+	let c0 = f32x4 { -1.0, -0.0275, -0.572, 0.022 };
+	let c1 = f32x4 { 1.0, 0.0425, 1.04, -0.04 };
+	let r = c0 * roughness + c1;
+	let a004 = std::min(r.x * r.x, std::exp2(-9.28 * nv)) * r.x + r.y;
+	let ab = f32x2 { -1.04, 1.04 } * a004 + r.zw;
+	return f0 * ab.x + ab.y;
+}
+
+fn hemisphere(scene: &constant Scene, dir: f32x3) -> f32x3 {
+	let t = dir.y * 0.5 + 0.5;
+	return std::mix(scene.ground.xyz, scene.sky.xyz, f32x3 { t, t, t });
+}
+
+// Environments (render/ek_environment.h): the same lat-long mapping as the C bake, -Z in the middle, up at the top.
+fn env_uv(d: f32x3) -> f32x2 {
+	return f32x2 { std::atan(d.x, -d.z) / (2.0 * PI) + 0.5, std::acos(std::clamp(d.y, -1.0, 1.0)) / PI };
+}
+
+// Irradiance / pi from the record's 9 harmonics (the basis of ek_env_sh_basis).
+fn env_irradiance(scene: &constant Scene, b: u32, n: f32x3) -> f32x3 {
+	let c = scene.data[b].xyz * 0.282095;
+	c += scene.data[b + 1].xyz * (0.488603 * n.y) + scene.data[b + 2].xyz * (0.488603 * n.z)
+	   + scene.data[b + 3].xyz * (0.488603 * n.x);
+	c += scene.data[b + 4].xyz * (1.092548 * n.x * n.y) + scene.data[b + 5].xyz * (1.092548 * n.y * n.z);
+	c += scene.data[b + 6].xyz * (0.315392 * (3.0 * n.z * n.z - 1.0)) + scene.data[b + 7].xyz * (1.092548 * n.x * n.z);
+	c += scene.data[b + 8].xyz * (0.546274 * (n.x * n.x - n.y * n.y));
+	return std::max(c, f32x3 { 0.0, 0.0, 0.0 });
+}
+
+// The sampler repeats (longitude wraps); latitude must not: v stays half a texel of the coarser level read from the
+// poles, or a lookup straight up would blend in the bottom row (the ground). inv_h: 1 / level 0's height.
+fn env_radiance(env: [sampled; 2]f32, d: f32x3, level: f32, inv_h: f32) -> f32x3 {
+	let uv = env_uv(d);
+	let half_texel = 0.5 * std::exp2(std::ceil(level)) * inv_h;
+	uv.y = std::clamp(uv.y, half_texel, 1.0 - half_texel);
+	return env.sample(uv, std::Level { level }).xyz;
+}
+
+fn sample_backdrop(backdrop: [sampled; 2]f32, uv: f32x2) -> f32x3 {
+	return backdrop.sample(std::clamp(uv, f32x2 { 0.001, 0.001 }, f32x2 { 0.999, 0.999 }), std::Level { 0.0 }).xyz;
+}
+
+// Frosted glass: clear glass reads one refracted sample, rough glass blurs over a small disk.
+fn sample_transmission(scene: &constant Scene, backdrop: [sampled; 2]f32, uv: f32x2, roughness: f32) -> f32x3 {
+	let c = sample_backdrop(backdrop, uv);
+	if roughness > 0.04 { // (one exit, as in shadow_view)
+		let r = roughness * roughness * 0.018;
+		let o = f32x2 { scene.viewport.y * scene.viewport.z, 1.0 } * r;
+		c += sample_backdrop(backdrop, uv + f32x2 { o.x, 0.0 });
+		c += sample_backdrop(backdrop, uv + f32x2 { -o.x, 0.0 });
+		c += sample_backdrop(backdrop, uv + f32x2 { 0.0, o.y });
+		c += sample_backdrop(backdrop, uv + f32x2 { 0.0, -o.y });
+		c += sample_backdrop(backdrop, uv + f32x2 { o.x, o.y } * 0.7071);
+		c += sample_backdrop(backdrop, uv + f32x2 { -o.x, o.y } * 0.7071);
+		c += sample_backdrop(backdrop, uv + f32x2 { o.x, -o.y } * 0.7071);
+		c += sample_backdrop(backdrop, uv + f32x2 { -o.x, -o.y } * 0.7071);
+		c /= 9.0;
+	}
+	return c;
+}
+
+// A sky's sun: level 0 leaves it out (a few texels across, it would be a blob), so it is drawn here, a
+// limb-darkened disc like ek_env_sun_disc. x: the distance from its centre in radii (big without a sun or behind).
+fn env_sun_x(scene: &constant Scene, eb: u32, d: f32x3) -> f32 {
+	let s = scene.data[eb + 14];
+	let x = 4.0; // none, behind, or under the ground (one exit, as in shadow_view)
+	if s.w > 0.0 && std::dot(d, s.xyz) > 0.0 && d.y >= 0.0 {
+		x = std::asin(std::min(std::length(std::cross(d, s.xyz)), 1.0)) / s.w; // the sine: precise near the centre
+	}
+	return x;
+}
+
+fn env_sun(scene: &constant Scene, eb: u32, x: f32, edge: f32) -> f32x3 {
+	let cover = std::saturate((1.0 - x) / std::max(edge, 1e-4) + 0.5);
+	let mu = std::sqrt(std::saturate(1.0 - x * x));
+	return scene.data[eb + 15].xyz * (cover * (1.0 - 0.6 * (1.0 - mu)));
+}
+
+// What the fragment shaders see: set 0, the slots, the varyings.
+struct MeshIn {
+	...Data,
+	...Maps,
+	...MeshVaryings,
+}
+
+struct Painted {
+	[[color(0)]] color: f32x4,
+}
+
+[[stage(.Fragment)]]
+fn mesh_fs(i: MeshIn) -> Painted with (frag: std::Fragment) {
+	let mb = i.scene.info.z + i.material * MATERIAL_FLOAT4S;
+	let m0 = i.frame[mb];
+	let m1 = i.frame[mb + 1];
+	let m2 = i.frame[mb + 2];
+	let m3 = i.frame[mb + 3];
+	// Sampled first and always (WGSL wants derivatives in uniform control flow): materials without a texture bind
+	// white (a flat normal map). Bindless: the words in the material's last two f32x4s, the base colour's overridden
+	// by the instance's.
+	let m4 = i.frame[mb + 4];
+	let m5 = i.frame[mb + 5];
+	let base_w = (i.tex_override & 0x80000000) != 0 ? (i.tex_override & 0x7FFFFFFF) : std::float_bits_to_uint(m4.x);
+	let t = ek_shared::sampled(base_w, i.tex0, i.smp0).sample(i.uv); // premultiplied
+	let mr = ek_shared::sampled(std::float_bits_to_uint(m4.y), i.tex1, i.smp1).sample(i.uv);
+	let nt = ek_shared::sampled(std::float_bits_to_uint(m4.z), i.tex2, i.smp2).sample(i.uv).xyz;
+	let ao = ek_shared::sampled(std::float_bits_to_uint(m4.w), i.tex3, i.smp3).sample(i.uv).x;
+	let et = ek_shared::sampled(std::float_bits_to_uint(m5.x), i.tex4, i.smp4).sample(i.uv);
+	let tr_tex = ek_shared::sampled(std::float_bits_to_uint(m5.y), i.tex6, i.smp6).sample(i.uv).x;
+	let env = ek_shared::sampled(std::float_bits_to_uint(i.scene.sky.w), i.env_map, i.env_smp);
+	let backdrop = ek_shared::sampled(std::float_bits_to_uint(i.scene.atlas.w), i.backdrop_map, i.backdrop_smp);
+	let shadows = ek_shared::compared(std::float_bits_to_uint(i.scene.ground.w), i.shadow_map, i.shadow_cmp);
+	let flags = std::float_bits_to_uint(m2.z);
+	let base = m0 * i.color * f32x4 { t.w > 0.0 ? t.xyz / t.w : f32x3 { 0.0, 0.0, 0.0 }, t.w };
+	if (flags & MATERIAL_MASK) != 0 && base.w < m1.w {
+		kill;
+	}
+	let transmission = (flags & MATERIAL_TRANSMISSIVE) != 0 ? std::saturate(m3.y * tr_tex) : 0.0;
+	let alpha = (flags & MATERIAL_BLEND) != 0 ? base.w : 1.0;
+	if (flags & MATERIAL_UNLIT) != 0 {
+		return { f32x4 { base.xyz * alpha, alpha } };
+	}
+
+	let front = frag.front_facing;
+	let n = std::normalize(i.normal);
+	let gn = front ? n : -n; // the surface's own, for shadow offsets
+	if (flags & MATERIAL_NORMAL_MAP) != 0 {
+		let tg = std::normalize(i.tangent.xyz - n * std::dot(n, i.tangent.xyz));
+		let bt = std::cross(n, tg) * i.tangent.w;
+		let m = nt * 2.0 - 1.0;
+		m = f32x3 { m.xy * m2.w, m.z };
+		n = std::normalize(tg * m.x + bt * m.y + n * std::max(m.z, 1e-3));
+	}
+	if !front {
+		n = -n; // double-sided: the back is lit as a front
+	}
+	let v = std::normalize(i.scene.camera.xyz - i.world);
+	let metallic = std::saturate(m2.x * mr.z);
+	let roughness = std::clamp(m2.y * mr.y, 0.02, 1.0);
+	let occlusion = std::mix(1.0, ao, m3.x);
+	let ior = m3.z > 0.0 ? m3.z : 1.5;
+	let f0_diel = (ior - 1.0) / (ior + 1.0);
+	f0_diel = f0_diel * f0_diel;
+	let f0 = std::mix(f32x3 { f0_diel, f0_diel, f0_diel }, base.xyz, f32x3 { metallic, metallic, metallic });
+	let diffuse_scale = 1.0 - transmission;
+
+	let color = f32x3 { 0.0, 0.0, 0.0 };
+	let count = i.scene.info.x;
+	let l: u32 = 0;
+	for ; l < count; l += 1 {
+		let l0: f32x4;
+		let l1: f32x4;
+		let l2: f32x4;
+		let l3: f32x4;
+		if l < UNIFORM_LIGHTS {
+			let lb = DATA_LIGHTS + l * 4;
+			l0 = i.scene.data[lb];
+			l1 = i.scene.data[lb + 1];
+			l2 = i.scene.data[lb + 2];
+			l3 = i.scene.data[lb + 3];
+		} else {
+			let lb = i.scene.info.y + (l - UNIFORM_LIGHTS) * 4;
+			l0 = i.frame[lb];
+			l1 = i.frame[lb + 1];
+			l2 = i.frame[lb + 2];
+			l3 = i.frame[lb + 3];
+		}
+		let kind = std::float_bits_to_uint(l1.w);
+		let views = (i.scene.info.w & SCENE_SHADOWS) != 0 ? std::float_bits_to_uint(l3.z) : 0; // its first view + 1
+		let dir: f32x3;
+		let strength = 1.0;
+		// The shadow view to look up (+ 1; 0: none), found first so the lookup's nine taps are in the shader once
+		// (three copies spilled registers: on Intel the loop cost three times what it does now).
+		let view: u32 = 0;
+		let fade = 0.0; // the sun's shadows fading out over the last tenth of their distance
+		if kind == LIGHT_DIRECTIONAL {
+			dir = -l1.xyz;
+			let depth = std::dot(i.world - i.scene.camera.xyz, i.scene.forward.xyz);
+			if views != 0 && depth < i.scene.atlas.z { // the cascade the view depth falls in
+				let c: u32 = 0;
+				for c + 1 < i.scene.info2.z && depth > i.scene.splits[c] {
+					c += 1;
+				}
+				view = views + c;
+				fade = std::saturate((depth - i.scene.forward.w) / std::max(i.scene.atlas.z - i.scene.forward.w, 1e-4));
+			}
+		} else {
+			let to = l0.xyz - i.world;
+			let d2 = std::max(std::dot(to, to), 1e-4);
+			dir = to * std::inverse_sqrt(d2);
+			// Inverse square, windowed to reach 0 at the range (Karis 2013).
+			let w = std::saturate(1.0 - std::pow(d2 / (l0.w * l0.w), 2.0));
+			strength = w * w / (d2 + 1.0);
+			if kind == LIGHT_SPOT {
+				let cd = std::dot(-dir, l1.xyz);
+				let s = std::saturate((cd - l3.x) * l3.y);
+				strength *= s * s;
+			}
+			if views != 0 {
+				view = views;
+				if kind == LIGHT_POINT { // the cube face (+X -X +Y -Y +Z -Z) the light looks through to here
+					let a = std::abs(to);
+					view += a.x >= a.y && a.x >= a.z ? (to.x <= 0.0 ? 0 : 1)
+					      : a.y >= a.z ? (to.y <= 0.0 ? 2 : 3) : (to.z <= 0.0 ? 4 : 5);
+				}
+			}
+		}
+		// Facing away (brdf would give 0) or out of reach: no light, and no taps.
+		if strength <= 0.0 || std::dot(n, dir) <= 0.0 {
+			continue;
+		}
+		if view != 0 {
+			strength *= std::mix(shadow_view(&i.scene, shadows, view - 1, i.world, gn), 1.0, fade);
+		}
+		// Intensity 1 shows a white surface facing the light at full colour: pi cancels Lambert's 1 / pi.
+		color += brdf(n, v, dir, base.xyz, metallic, roughness, f0, diffuse_scale) * l2.xyz * (strength * PI);
+	}
+	let nv = std::max(std::dot(n, v), 1e-4);
+	let r = std::reflect(-v, n);
+	let diffuse_light: f32x3;
+	let specular_light: f32x3;
+	if i.scene.info2.w != 0 { // image-based: the harmonics, and the level made for this roughness
+		let eb = i.scene.info2.w - 1;
+		let p = i.scene.data[eb + 13];
+		diffuse_light = env_irradiance(&i.scene, eb, n) * p.x;
+		let level = roughness * p.y;
+		specular_light = env_radiance(env, r, level, p.w);
+		// The sun fades as level 0 does (between levels 0 and 1 the sampler blends them; level 1 on has it baked
+		// in). The rim: a tenth of the radius.
+		specular_light += env_sun(&i.scene, eb, env_sun_x(&i.scene, eb, r), 0.1) * std::saturate(1.0 - level);
+		specular_light *= p.x;
+	} else {
+		diffuse_light = hemisphere(&i.scene, n);
+		specular_light = hemisphere(&i.scene, r);
+	}
+	let spec_env = env_brdf(f0, roughness, nv);
+	color += diffuse_light * base.xyz * ((1.0 - metallic) * diffuse_scale * occlusion);
+	color += specular_light * spec_env * occlusion;
+	if transmission > 0.0 {
+		let screen_uv = frag.coord.xy * i.scene.viewport.zw;
+		let refr = std::refract(-v, n, 1.0 / ior);
+		let refr_uv = screen_uv;
+		if std::dot(refr, refr) > 1e-6 {
+			let thickness = m3.w > 0.0 ? m3.w : 0.5;
+			let clip = i.scene.view_proj * f32x4 { i.world + refr * thickness, 1.0 };
+			if clip.w > 1e-4 {
+				let p_uv = f32x2 { clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5 };
+				let delta = p_uv - screen_uv;
+				let max_off = 0.12;
+				let len = std::length(delta);
+				if len > max_off {
+					delta *= max_off / len;
+				}
+				refr_uv = screen_uv + delta;
+			}
+		}
+		let bg = sample_transmission(&i.scene, backdrop, refr_uv, roughness);
+		color += bg * base.xyz * (1.0 - spec_env) * ((1.0 - metallic) * transmission);
+		alpha = std::mix(alpha, 1.0, transmission);
+	}
+	color += m1.xyz * et.xyz; // emissive (white: the texture's opaque, premultiplied)
+	return { f32x4 { color * alpha, alpha } };
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The sky: a full-screen triangle; each pixel looks up the environment along its ray (the inverse view-projection's
+// rows in the record). Opaque.
+
+struct NdcVaryings {
+	[[location(0)]] ndc: f32x2,
+}
+
+struct SkyOut {
+	[[position]] position: f32x4,
+	...NdcVaryings,
+}
+
+[[stage(.Vertex)]]
+fn sky_vs() -> SkyOut with (vert: std::Vertex) {
+	let id = vert.index as u32;
+	let p = f32x2 { ((id << 1) & 2) as f32, (id & 2) as f32 } * 2.0 - 1.0;
+	return { f32x4 { p, 0.0, 1.0 }, p }; // the far plane (reverse-Z)
+}
+
+struct SkyIn {
+	...Data,
+	...Maps,
+	...NdcVaryings,
+}
+
+[[stage(.Fragment)]]
+fn sky_fs(i: SkyIn) -> Painted {
+	let eb = i.scene.info2.w - 1;
+	let h = f32x4 { i.ndc, 1.0, 1.0 }; // a point on the near plane
+	let w = f32x4 { std::dot(i.scene.data[eb + 9], h), std::dot(i.scene.data[eb + 10], h),
+	                std::dot(i.scene.data[eb + 11], h), std::dot(i.scene.data[eb + 12], h) };
+	let d = std::normalize(w.xyz / w.w - i.scene.camera.xyz);
+	let p = i.scene.data[eb + 13];
+	let x = env_sun_x(&i.scene, eb, d);
+	let edge = std::min(std::fwidth(x), 1.0); // a pixel: an antialiased rim
+	let env = ek_shared::sampled(std::float_bits_to_uint(i.scene.sky.w), i.env_map, i.env_smp);
+	let c = env_radiance(env, d, p.z, p.w) + env_sun(&i.scene, eb, x, edge) * std::saturate(1.0 - p.z);
+	return { f32x4 { c * p.x, 1.0 } };
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Backdrop copy: full-screen triangle copying the resolved opaque HDR scene into the backdrop texture before
+// transmissive glass draws.
+
+struct UvVaryings {
+	[[location(0)]] uv: f32x2,
+}
+
+struct CopyOut {
+	[[position]] position: f32x4,
+	...UvVaryings,
+}
+
+[[stage(.Vertex)]]
+fn copy_vs() -> CopyOut with (vert: std::Vertex) {
+	let id = vert.index as u32;
+	let uv = f32x2 { ((id << 1) & 2) as f32, (id & 2) as f32 };
+	return { f32x4 { uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0 }, uv };
+}
+
+struct CopyIn {
+	...Data,
+	...Maps,
+	...UvVaryings,
+}
+
+[[stage(.Fragment)]]
+fn copy_fs(i: CopyIn) -> Painted {
+	let backdrop = ek_shared::sampled(std::float_bits_to_uint(i.scene.atlas.w), i.backdrop_map, i.backdrop_smp);
+	return { backdrop.sample(i.uv, std::Level { 0.0 }) };
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Debug lines: 6 vertices each, a quad width pixels wide (with square caps) around the projected segment. Records:
+// (a.xyz, width), (b.xyz, colour bits).
+
+struct ColorVaryings {
+	[[location(0)]] color: f32x4, // premultiplied
+}
+
+struct LineOut {
+	[[position]] position: f32x4,
+	...ColorVaryings,
+}
+
+[[stage(.Vertex)]]
+fn line_vs(b: Data) -> LineOut with (vert: std::Vertex) {
+	let id = vert.index as u32;
+	let line = id / 6;
+	let corner = id % 6;
+	let base = b.scene.info2.x + line * 2;
+	let r0 = b.frame[base];
+	let r1 = b.frame[base + 1];
+	let pa = b.scene.view_proj * f32x4 { r0.xyz, 1.0 };
+	let pb = b.scene.view_proj * f32x4 { r1.xyz, 1.0 };
+	// Clip to the near plane (reverse-Z: inside where z <= w).
+	let da = pa.w - pa.z;
+	let db = pb.w - pb.z;
+	if da < 0.0 && db < 0.0 {
+		return { f32x4 { 2.0, 2.0, 2.0, 1.0 }, f32x4 { 0.0, 0.0, 0.0, 0.0 } }; // wholly behind: off the screen
+	}
+	if da < 0.0 {
+		let k = da / (da - db);
+		pa = std::mix(pa, pb, f32x4 { k, k, k, k });
+	}
+	if db < 0.0 {
+		let k = db / (db - da);
+		pb = std::mix(pb, pa, f32x4 { k, k, k, k });
+	}
+	pa.w = std::max(pa.w, 1e-6);
+	pb.w = std::max(pb.w, 1e-6);
+	let half_size = b.scene.viewport.xy * 0.5;
+	let sa = pa.xy / pa.w * half_size;
+	let sb = pb.xy / pb.w * half_size;
+	let d = sb - sa;
+	d = std::dot(d, d) > 1e-8 ? std::normalize(d) : f32x2 { 1.0, 0.0 };
+	let side = f32x2 { -d.y, d.x } * (r0.w * 0.5);
+	let along = d * (r0.w * 0.5);
+	let end_b = corner == 2 || corner == 4 || corner == 5;
+	let s = (corner == 1 || corner == 2 || corner == 4) ? 1.0 : -1.0;
+	let p = end_b ? pb : pa;
+	let offset = side * s + (end_b ? along : -along);
+	p = f32x4 { p.xy + offset * b.scene.viewport.zw * (2.0 * p.w), p.zw };
+	let c = unpack_color(std::float_bits_to_uint(r1.w));
+	return { p, f32x4 { c.xyz * c.w, c.w } };
+}
+
+[[stage(.Fragment)]]
+fn line_fs(i: ColorVaryings) -> Painted {
+	return { i.color };
+}

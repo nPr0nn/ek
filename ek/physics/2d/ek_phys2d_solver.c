@@ -55,13 +55,11 @@ static void ek_phys2d_collide_worker(void *vctx, u64 chunk_idx) {
     while (flat >= ctx->spans[sidx].start + ctx->spans[sidx].count) sidx++;
     ek_phys2d_contact_sim_t *cs = ctx->spans[sidx].contacts + (flat - ctx->spans[sidx].start);
 
-    // Box2D v3.2's b2CollideTask.
-    const ek_phys2d_shape_t *sa = &w->shapes[cs->shape_id_a];
-    const ek_phys2d_shape_t *sb = &w->shapes[cs->shape_id_b];
     cs->sim_flags &= ~(u32)(EK_PHYS2D_SIM_DISJOINT | EK_PHYS2D_SIM_STARTED_TOUCHING | EK_PHYS2D_SIM_STOPPED_TOUCHING);
 
-    // Do the proxies still overlap?
-    if (!ek_phys2d_aabb_overlaps(w->fat_aabbs[sa->id], w->fat_aabbs[sb->id])) {
+    // Do the proxies still overlap? (A shape's id is its index; the shapes themselves are read only by contacts that
+    // collide again, so recycled ones never touch them.)
+    if (!ek_phys2d_aabb_overlaps(w->fat_aabbs[cs->shape_id_a], w->fat_aabbs[cs->shape_id_b])) {
       cs->sim_flags |= EK_PHYS2D_SIM_DISJOINT;
       cs->sim_flags &= ~(u32)EK_PHYS2D_SIM_TOUCHING;
       ek_phys_bitset_set(state_bits, (u32)cs->contact_id);
@@ -85,9 +83,9 @@ static void ek_phys2d_collide_worker(void *vctx, u64 chunk_idx) {
     if (had_toi) cs->sim_flags |= EK_PHYS2D_SIM_HAD_TOI;
     else         cs->sim_flags &= ~(u32)EK_PHYS2D_SIM_HAD_TOI;
 
-    // Contact recycling (Erin Catto, Box2D v3.2): keep a touching manifold while the relative pose barely moves.
+    // Contact recycling (Erin Catto): keep a touching manifold while the relative pose barely moves.
     // Recycling non-touching chain segment contacts is risky.
-    bool chain_segment = sa->type == EK_PHYS2D_SHAPE_CHAIN_SEGMENT || sb->type == EK_PHYS2D_SHAPE_CHAIN_SEGMENT;
+    bool chain_segment = (cs->sim_flags & EK_PHYS2D_SIM_CHAIN_SEGMENT) != 0u;
     if ((!had_toi || was_touching) && (!chain_segment || was_touching) && w->recycle_distance > 0.0f &&
         (cs->sim_flags & EK_PHYS2D_SIM_REL_TRANSFORM_VALID) && (cs->sim_flags & EK_PHYS2D_SIM_RECYCLE)) {
       ek_phys2d_rot_t cqa = cs->cached_rot_a, cqb = cs->cached_rot_b;
@@ -128,6 +126,8 @@ static void ek_phys2d_collide_worker(void *vctx, u64 chunk_idx) {
     cs->cached_rel_pose = ek_phys2d_xform_inv_mul(xfa, xfb);
     cs->sim_flags |= EK_PHYS2D_SIM_REL_TRANSFORM_VALID;
 
+    const ek_phys2d_shape_t *sa = &w->shapes[cs->shape_id_a];
+    const ek_phys2d_shape_t *sb = &w->shapes[cs->shape_id_b];
     ek_vec2_t off_a = ek_phys2d_rot_vec(xfa.q, sima->local_center);
     ek_vec2_t off_b = ek_phys2d_rot_vec(xfb.q, simb->local_center);
     bool touching = ek_phys2d_contact_update(w, cs, sa, xfa, off_a, sb, xfb, off_b);
@@ -183,7 +183,7 @@ static void ek_phys2d_end_collide(ek_phys2d_world_t *w, u32 worker_count) {
           };
           EK_PHYS2D_BUCKET_PUSH(&w->slab, w->contact_begin_events, ev);
         }
-        // Box2D's order: link first (this wakes the other body and may grow the awake set), add to the graph, then
+        // Order: link first (this wakes the other body and may grow the awake set), add to the graph, then
         // swap-remove from the awake set's non-touching contacts.
         s32 local = c->local_index;
         ek_phys2d_island_link_contact(w, c);
@@ -290,7 +290,7 @@ static void ek_phys2d_integrate_velocities(ek_phys2d_solve_ctx_t *ctx, u32 start
     ek_phys2d_body_state_t *st = &ctx->states[i];
     const ek_phys2d_body_sim_t *sim = &ctx->sims[i];
 
-    // Box2D's b2IntegrateVelocitiesTask. Damping is the Pade approximation of exp(-c h): v2 = v1 / (1 + c h).
+    // Integrate velocities. Damping is the Pade approximation of exp(-c h): v2 = v1 / (1 + c h).
     ek_vec2_t v = st->linear_velocity;
     f32 w = st->angular_velocity;
     f32 lin_damp = 1.0f / (1.0f + h * sim->linear_damping);
@@ -372,7 +372,7 @@ static void ek_phys2d_exec_block(ek_phys2d_solve_ctx_t *ctx, ek_phys_solver_bloc
         u32 n = (end - flat) < span_rem ? (end - flat) : span_rem;
         ek_phys2d_prepare_contacts_w4(w, col->contact_sims.data, col->contact_sims.count,
                                   col->wide_constraints, local_start, n,
-                                  ctx->states, ctx->contact_soft, ctx->static_soft, &ctx->any_restitution);
+                                  ctx->states, &ctx->any_restitution);
         flat += n;
         ci++;
       }
@@ -407,7 +407,8 @@ static void ek_phys2d_exec_block(ek_phys2d_solve_ctx_t *ctx, ek_phys_solver_bloc
           }
         }
       } else {
-        ek_phys2d_push_contacts_w4(col->wide_constraints, blk.start_index, blk.count, ctx->states, ctx->inv_h, w->contact_speed);
+        ek_phys2d_push_contacts_w4(col->wide_constraints, blk.start_index, blk.count, ctx->states, ctx->inv_h, w->contact_speed,
+                                     ctx->contact_soft, ctx->static_soft);
       }
     } break;
 
@@ -510,7 +511,7 @@ static void ek_phys2d_solve_serial(ek_phys2d_solve_ctx_t *ctx) {
     if (col->wide_count > 0u) {
       ek_phys2d_prepare_contacts_w4(w, col->contact_sims.data, col->contact_sims.count,
                                 col->wide_constraints, 0u, col->wide_count,
-                                ctx->states, ctx->contact_soft, ctx->static_soft, &ctx->any_restitution);
+                                ctx->states, &ctx->any_restitution);
     }
   }
 
@@ -532,7 +533,8 @@ static void ek_phys2d_solve_serial(ek_phys2d_solve_ctx_t *ctx) {
           w->workers[0].has_joint_events = true;
         }
       }
-      if (col->wide_count > 0u) ek_phys2d_push_contacts_w4(col->wide_constraints, 0u, col->wide_count, ctx->states, ctx->inv_h, w->contact_speed);
+      if (col->wide_count > 0u) ek_phys2d_push_contacts_w4(col->wide_constraints, 0u, col->wide_count, ctx->states, ctx->inv_h, w->contact_speed,
+                                     ctx->contact_soft, ctx->static_soft);
     }
 
     ek_phys2d_integrate_positions(ctx, 0u, ctx->awake_count);
@@ -742,7 +744,7 @@ static u32 ek_phys2d_make_blocks(ek_phys_sync_block_t *out, u32 total, u32 min_s
 }
 
 // ---------------------------------------------------------------------------
-// Phase C: Continuous Collision Detection (Box2D v3.2's b2SolveContinuous and b2ContinuousQueryCallback)
+// Phase C: Continuous Collision Detection
 
 #define EK_PHYS2D_MAX_CONTINUOUS_SENSOR_HITS 8u
 #define EK_PHYS2D_CCD_MAX_TOUCHING 32u
@@ -762,11 +764,11 @@ typedef struct {
   ek_phys2d_aabb_t swept;          // the fast shape's tight box over the step, in the world
   ek_phys2d_sweep_t sweep;             // in the base frame
   // Dynamic continuous: every awake body's sim as finalize left it (its whole motion this step), by awake index; the
-  // fast ones' real sims change while they are swept. NULL: Box2D's rule (bullets skipped, others at their end pose).
+  // fast ones' real sims change while they are swept. NULL: the plain rule (bullets skipped, others at their end pose).
   const ek_phys2d_body_sim_t *deferred_sims;
   f32 fast_turn; // dynamic continuous: how far the fast body's rotation moves its farthest point
   // Dynamic continuous: the fast body is jointed to a dynamic body (a chain link, a bridge plank, a limb). It sweeps
-  // against static bodies only, as in Box2D: see ek_phys2d_ccd_query_cb.
+  // against static bodies only: see ek_phys2d_ccd_query_cb.
   bool fast_jointed;
   // Carry (fast_jointed only): the free body hit first, when, and its sweep in the base frame
   s32 carry_target;
@@ -846,7 +848,7 @@ static bool ek_phys2d_ccd_query_cb(s32 proxy_id, u64 user_data, void *vctx) {
   if (ctx->deferred_sims) {
     // A jointed body stopped at its time of impact is held back alone while its joint partners move the whole step:
     // the joints stretch and their correction adds energy (a whipped chain, a bridge plank under a pile). It stops
-    // only at static bodies (Box2D's rule) and carries the free, slower ones it hits; fast free bodies sweep against
+    // only at static bodies (the plain rule) and carries the free, slower ones it hits; fast free bodies sweep against
     // it themselves (ek_phys2d_ccd_carry_t).
     if (ctx->fast_jointed && body->type != EK_PHYS_STATIC && !is_sensor) {
       if (body->type != EK_PHYS_DYNAMIC || body->set_index != EK_PHYS2D_SET_AWAKE) return true;
@@ -858,7 +860,7 @@ static bool ek_phys2d_ccd_query_cb(s32 proxy_id, u64 user_data, void *vctx) {
       body_sim = &ctx->deferred_sims[body->local_index];
       // Moving together: relative to each other they aren't fast, by the rule that makes a body fast against the
       // ground (it moves more than its safety factor times the smaller body's smallest extent). Their contact
-      // handles them, as Box2D's does a slow body and a static one. Stopping such a pair instead (a ball rising on a
+      // handles them, as it does a slow body and a static one. Stopping such a pair instead (a ball rising on a
       // plank touches the ball beside it) leaves them behind whatever carries them, which then swallows them. Bodies
       // in a pile or a tumbler mostly go here.
       ek_vec2_t dc = ek_vec2_sub(ek_vec2_sub(ctx->fast_sim->center, ctx->fast_sim->center0),
@@ -1014,8 +1016,8 @@ static bool ek_phys2d_ccd_query_cb(s32 proxy_id, u64 user_data, void *vctx) {
 }
 
 // Continuous collision of a fast body against static bodies. Deferred bodies (bullets, or every fast body with dynamic
-// continuous) run after finalize and also sweep against kinematic and dynamic bodies: bullets skip other bullets
-// (Box2D), dynamic continuous sweeps against the other deferred bodies' snapshots (deferred_sims).
+// continuous) run after finalize and also sweep against kinematic and dynamic bodies: bullets skip other bullets;
+// dynamic continuous sweeps against the other deferred bodies' snapshots (deferred_sims).
 static void ek_phys2d_solve_continuous(ek_phys2d_world_t *w, ek_phys2d_body_sim_t *sim, ek_phys2d_body_state_t *st, f32 dt,
                                    bool deferred, const ek_phys2d_body_sim_t *deferred_sims,
                                    ek_phys2d_sensor_hit_t *sensor_hits, sp_atomic_u32_t *sensor_hit_count, u32 sensor_hit_cap,
@@ -1415,7 +1417,7 @@ void ek_phys2d_step_solve_and_finalize(ek_phys2d_world_t *w, f32 dt, u32 sub_ste
   ek_phys2d_solver_set_t *awake = &w->solver_sets[EK_PHYS2D_SET_AWAKE];
   u32 awake_count = awake->body_sims.count;
 
-  // Box2D's step timing: inv_h = sub_steps * inv_dt (not 1 / h), kept for force readback.
+  // Step timing: inv_h = sub_steps * inv_dt (not 1 / h), kept for force readback.
   w->inv_dt0 = dt > 0.0f ? (1.0f / dt) : 0.0f;
   w->inv_h0 = (f32)sub_steps * w->inv_dt0;
 

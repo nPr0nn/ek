@@ -1,4 +1,4 @@
-// demo_colors.h: Box2D's named colours (b2HexColor: the CSS colour names, then Box2D's own), as 0xRRGGBB.
+// demo_colors.h: named colours (the CSS colour names, then the demos' own), as 0xRRGGBB.
 #pragma once
 
 enum {
@@ -143,8 +143,8 @@ enum {
   DEMO_COLOR_WHITE_SMOKE = 0xF5F5F5,
   DEMO_COLOR_YELLOW = 0xFFFF00,
   DEMO_COLOR_YELLOW_GREEN = 0x9ACD32,
-  DEMO_COLOR_BOX2D_RED = 0xDC3132,
-  DEMO_COLOR_BOX2D_BLUE = 0x30AEBF,
-  DEMO_COLOR_BOX2D_GREEN = 0x8CC924,
-  DEMO_COLOR_BOX2D_YELLOW = 0xFFEE8C,
+  DEMO_COLOR_LOGO_RED = 0xDC3132,
+  DEMO_COLOR_LOGO_BLUE = 0x30AEBF,
+  DEMO_COLOR_LOGO_GREEN = 0x8CC924,
+  DEMO_COLOR_LOGO_YELLOW = 0xFFEE8C,
 };

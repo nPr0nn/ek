@@ -1,6 +1,6 @@
 // Continuous / Wave Drop and Rough Wave Drop (shared_wave_drop.c): a grid of 1024 small bodies dropped on a wave
 // chain until they sleep. Auto Generate repeats with new seeds, 20 steps a frame, and stops on a tunnel or a pile that
-// stays awake. Box2D seeds a generation from its clock; ek from the run number, so runs repeat (Seed replays one).
+// stays awake. A generation is seeded from the run number, so runs repeat (Seed replays one).
 
 typedef struct {
   wave_drop_settings_t settings;

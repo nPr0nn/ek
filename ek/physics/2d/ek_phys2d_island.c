@@ -79,7 +79,7 @@ bool ek_phys2d_should_bodies_collide(const ek_phys2d_world_t *w, const ek_phys2d
   return true;
 }
 
-// Box2D's b2UpdateBodyMassData.
+// A body's mass data from its shapes.
 void ek_phys2d_update_body_mass(ek_phys2d_world_t *w, ek_phys2d_body_t *b) {
   ek_phys2d_body_sim_t *sim = ek_phys2d_get_body_sim(w, b);
   b->flags &= ~(u32)EK_PHYS2D_BODY_DIRTY_MASS;
@@ -227,7 +227,7 @@ static void ek_phys2d_island_add_body(ek_phys2d_world_t *w, ek_phys2d_island_t *
   EK_PHYS2D_BUCKET_PUSH(&w->slab, isl->bodies, b->id);
 }
 
-// Box2D's b2CreateIslandForBody: every enabled dynamic or kinematic body is in an island.
+// Every enabled dynamic or kinematic body is in an island.
 void ek_phys2d_island_create_for_body(ek_phys2d_world_t *w, s32 set_index, ek_phys2d_body_t *b) {
   EK_ASSERT(b->island_id == EK_PHYS2D_NULL_INDEX);
   s32 iid = ek_phys2d_island_create(w, set_index);
@@ -235,7 +235,7 @@ void ek_phys2d_island_create_for_body(ek_phys2d_world_t *w, s32 set_index, ek_ph
   ek_phys2d_island_add_body(w, &w->islands[iid], b);
 }
 
-// Box2D's b2RemoveBodyFromIsland: an island left empty is destroyed.
+// An island left empty is destroyed.
 void ek_phys2d_island_remove_body(ek_phys2d_world_t *w, ek_phys2d_body_t *b) {
   if (b->island_id == EK_PHYS2D_NULL_INDEX) return;
   s32 iid = b->island_id;
@@ -249,7 +249,7 @@ void ek_phys2d_island_remove_body(ek_phys2d_world_t *w, ek_phys2d_body_t *b) {
   b->island_index = EK_PHYS2D_NULL_INDEX;
 }
 
-// Box2D's b2TransferJoint: move a joint's sim between solver sets (the awake set keeps joints in the graph).
+// Move a joint's sim between solver sets (the awake set keeps joints in the graph).
 void ek_phys2d_transfer_joint(ek_phys2d_world_t *w, s32 target_set, ek_phys2d_joint_t *j) {
   s32 src_set = j->set_index;
   if (target_set == src_set) return;
@@ -320,7 +320,7 @@ void ek_phys2d_island_link_contact(ek_phys2d_world_t *w, ek_phys2d_contact_t *c)
   ek_phys2d_body_t *ba = &w->bodies[c->edges[0].body_id];
   ek_phys2d_body_t *bb = &w->bodies[c->edges[1].body_id];
 
-  // Box2D: wake a sleeping body when the other one is awake.
+  // Wake a sleeping body when the other one is awake.
   if (ba->set_index == EK_PHYS2D_SET_AWAKE && bb->set_index >= EK_PHYS2D_SET_FIRST_SLEEPING) ek_phys2d_wake_solver_set(w, bb->set_index);
   if (bb->set_index == EK_PHYS2D_SET_AWAKE && ba->set_index >= EK_PHYS2D_SET_FIRST_SLEEPING) ek_phys2d_wake_solver_set(w, ba->set_index);
 
@@ -364,7 +364,7 @@ void ek_phys2d_island_link_joint(ek_phys2d_world_t *w, ek_phys2d_joint_t *j) {
   ek_phys2d_body_t *ba = &w->bodies[j->edges[0].body_id];
   ek_phys2d_body_t *bb = &w->bodies[j->edges[1].body_id];
 
-  // Box2D: wake the sleeping side only when the other body is awake.
+  // Wake the sleeping side only when the other body is awake.
   if (ba->set_index == EK_PHYS2D_SET_AWAKE && bb->set_index >= EK_PHYS2D_SET_FIRST_SLEEPING) {
     ek_phys2d_wake_solver_set(w, bb->set_index);
   } else if (bb->set_index == EK_PHYS2D_SET_AWAKE && ba->set_index >= EK_PHYS2D_SET_FIRST_SLEEPING) {
@@ -425,7 +425,7 @@ static inline bool ek_phys2d_uf_union(u32 *parent, u32 *rank, u32 a, u32 b) {
   return true;
 }
 
-// Box2D's b2SplitIsland (union-find): every component becomes a new island, then the base island is destroyed.
+// Splitting an island (union-find): every component becomes a new island, then the base island is destroyed.
 void ek_phys2d_island_split(ek_phys2d_world_t *w, s32 base_id, ek_arena_t *scratch) {
   if (base_id == EK_PHYS2D_NULL_INDEX) return;
   ek_phys2d_island_t *base = &w->islands[base_id];
@@ -527,7 +527,7 @@ void ek_phys2d_free_solver_set(ek_phys2d_world_t *w, s32 idx) {
   ek_pool_free(&w->set_pool, h);
 }
 
-// Box2D's b2MergeSolverSets: the smaller sleeping set moves into the larger one, which keeps sleeping.
+// Merging sleeping sets: the smaller sleeping set moves into the larger one, which keeps sleeping.
 void ek_phys2d_merge_solver_sets(ek_phys2d_world_t *w, s32 set1, s32 set2) {
   EK_ASSERT(set1 >= EK_PHYS2D_SET_FIRST_SLEEPING && set2 >= EK_PHYS2D_SET_FIRST_SLEEPING);
   if (w->solver_sets[set1].body_sims.count < w->solver_sets[set2].body_sims.count) { s32 t = set1; set1 = set2; set2 = t; }
@@ -657,7 +657,7 @@ bool ek_phys2d_wake_body(ek_phys2d_world_t *w, ek_phys2d_body_t *b) {
 void ek_phys2d_try_sleep_island(ek_phys2d_world_t *w, s32 island_id) {
   ek_phys2d_island_t *isl = &w->islands[island_id];
   if (isl->set_index != EK_PHYS2D_SET_AWAKE || isl->bodies.count == 0u) return;
-  // Box2D: an island with a pending split and more than one body cannot sleep. (The caller decides whether the island
+  // An island with a pending split and more than one body cannot sleep. (The caller decides whether the island
   // is sleepy: the finalize pass, or ek_phys2d_body_set_awake forcing it.)
   if (isl->constraint_remove_count > 0u && isl->bodies.count > 1u) return;
 

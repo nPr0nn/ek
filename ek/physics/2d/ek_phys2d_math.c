@@ -436,7 +436,7 @@ ek_phys2d_aabb_t ek_phys2d_segment_aabb(const ek_phys2d_segment_t *shape, ek_phy
   return (ek_phys2d_aabb_t){ ek_phys2d_vec2_min(v1, v2), ek_phys2d_vec2_max(v1, v2) };
 }
 
-// Box2D's fat bounds: built in double and narrowed to float once, so the inflation rounds a single time.
+// Fat bounds: built in double and narrowed to float once, so the inflation rounds a single time.
 static ek_phys2d_aabb_t ek_phys2d_aabb_narrow(f32 lx, f32 ly, f32 ux, f32 uy, double r) {
   return (ek_phys2d_aabb_t){ { (f32)((double)lx - r), (f32)((double)ly - r) }, { (f32)((double)ux + r), (f32)((double)uy + r) } };
 }
@@ -474,7 +474,7 @@ ek_phys2d_aabb_t ek_phys2d_shape_compute_fat_aabb(const ek_phys2d_shape_t *s, ek
   }
 }
 
-// Box2D's b2ComputeShapeMargin: the broadphase margin grows with the shape's size, up to max_margin.
+// The broadphase margin grows with the shape's size, up to max_margin.
 f32 ek_phys2d_shape_compute_margin(const ek_phys2d_shape_t *s, f32 max_margin) {
   f32 margin = 0.0f;
   switch (s->type) {
@@ -928,7 +928,7 @@ ek_phys2d_cast_output_t ek_phys2d_shape_ray_cast_local(const ek_phys2d_ray_input
   return out;
 }
 
-// Box2D's b2ShapeCastShape: the cast proxy moves into the shape's frame; casts that start behind a chain segment miss.
+// Shape casts: the cast proxy moves into the shape's frame; casts that start behind a chain segment miss.
 ek_phys2d_cast_output_t ek_phys2d_shape_cast_local(const ek_phys2d_shape_cast_input_t *in, const ek_phys2d_shape_t *s, ek_phys2d_transform_t xf, f32 linear_slop) {
   ek_phys2d_cast_output_t out = { 0 };
   if (in->proxy.count == 0u) return out;
@@ -965,7 +965,7 @@ ek_phys2d_cast_output_t ek_phys2d_shape_cast_local(const ek_phys2d_shape_cast_in
   return out;
 }
 
-// Box2D's b2CollideMover, except that the point comes back in the frame of xf (Box2D leaves it in the shape's).
+// A mover against a shape; the point comes back in the frame of xf.
 ek_phys2d_plane_result_t ek_phys2d_collide_mover_shape(const ek_phys2d_capsule_t *mover, const ek_phys2d_shape_t *s, ek_phys2d_transform_t xf, f32 linear_slop) {
   (void)linear_slop;
   ek_phys2d_capsule_t m = {

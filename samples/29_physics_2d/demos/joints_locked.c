@@ -136,7 +136,7 @@ static void locked_changed(demo_ctx_t *c, u32 param) {
 
 static void locked_step(demo_ctx_t *c) {
   locked_t *s = DEMO_STATE(locked_t, c);
-  // Box2D reads the key while drawing the controls, before the step
+  // The key is read with the controls, before the step
   if (demo_key_down(c, 'L')) ek_phys2d_body_apply_linear_impulse_to_center(c->world, s->bodies[0], (ek_vec2_t){ 100.0f, 0.0f }, true);
   demo_world_step(c);
 }

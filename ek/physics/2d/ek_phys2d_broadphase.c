@@ -13,7 +13,7 @@
 #define EK_PHYS2D_PROXY_ID(key)       ((key) >> 2)
 
 void ek_phys2d_bp_create_proxy(ek_phys2d_world_t *w, ek_phys2d_shape_t *s, ek_phys_body_type_t type, ek_phys2d_transform_t xf, bool mark_moved) {
-  // Box2D's b2UpdateShapeAABBs: the shape box carries the speculative distance, the fat box adds the margin
+  // Shape boxes: the shape box carries the speculative distance, the fat box adds the margin
   // (the speculative distance for static shapes: smaller, but not zero because of the TOI tolerance).
   f32 spec = w->speculative_distance;
   ek_phys2d_aabb_t aabb = ek_phys2d_shape_compute_fat_aabb(s, xf, spec);

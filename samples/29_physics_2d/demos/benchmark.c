@@ -1,5 +1,5 @@
-// Benchmark: Box2D's benchmark samples, most over shared_benchmarks.c's scenes. Sizes are Box2D's debug ones in dev
-// builds (EK_DEV) and its release ones otherwise: run `./build run -release 29_physics_2d` to time them. Times
+// Benchmark: benchmark scenes, most over shared_benchmarks.c's. Sizes are small in dev builds (EK_DEV) and full
+// otherwise: run `./build run -release 29_physics_2d` to time them. Times
 // come from the world's clock (ek_phys2d_world_clock_ns: 0 where the window doesn't time the world).
 
 static inline f32 bench_ms_since(const demo_ctx_t *c, u64 start) { return (f32)((f64)(ek_phys2d_world_clock_ns(c->world) - start) * 1.0e-6); }
@@ -44,7 +44,7 @@ static void barrel_scene(demo_ctx_t *c, barrel_t *s) {
   f32 centerx = shift * (f32)s->column_count / 2.0f;
   f32 centery = shift / 2.0f;
   ek_phys2d_body_desc_t bd = { .type = EK_PHYS_DYNAMIC };
-  if (s->shape_type == BARREL_MIX) bd.angular_damping = 0.3f; // Box2D: until rolling resistance
+  if (s->shape_type == BARREL_MIX) bd.angular_damping = 0.3f; // until rolling resistance
   ek_phys2d_shape_desc_t sd = { .density = 1.0f, .material = { .friction = 0.5f } };
   ek_phys2d_capsule_t capsule = { { 0.0f, -0.25f }, { 0.0f, 0.25f }, rad };
   ek_phys2d_circle_t circle = { { 0.0f, 0.0f }, rad };
@@ -140,7 +140,7 @@ static const demo_param_t BARREL_PARAMS[] = {
   DEMO_PARAM_BUTTON("Reset Scene"),
 };
 
-// Box2D v2.4's barrel benchmark, to compare: 26 columns of 130 boxes
+// The classic barrel benchmark: 26 columns of 130 boxes
 static void barrel24_create(demo_ctx_t *c) {
   ek_phys2d_world_t *w = c->world;
   c->camera_center = (ek_vec2_t){ 8.0f, 53.0f };
@@ -167,7 +167,7 @@ static void barrel24_create(demo_ctx_t *c) {
   f32 centery = shift / 2.0f;
   ek_phys2d_shape_desc_t sd = { .density = 1.0f, .material = { .friction = 0.5f } };
   ek_phys2d_polygon_t cuboid = ek_phys2d_poly_square(0.5f);
-  s32 numj = 5 * num; // Box2D's 5 is for MSVC debug builds (_DEBUG)
+  s32 numj = 5 * num;
   for (s32 i = 0; i < num; ++i) {
     f32 x = (f32)i * shift - centerx;
     for (s32 j = 0; j < numj; ++j) {
@@ -216,7 +216,7 @@ static void large_pyramid_create(demo_ctx_t *c) {
   bench_large_pyramid(c->world);
 }
 
-// Box2D's m_stepWhilePaused = false: a paused frame doesn't step the world at all
+// A paused frame doesn't step the world at all
 static void large_pyramid_step(demo_ctx_t *c) {
   if (c->time_step > 0.0f) demo_world_step(c);
 }
@@ -349,7 +349,7 @@ static void many_tumblers_create(demo_ctx_t *c) {
   many_tumblers_t *s = DEMO_STATE(many_tumblers_t, c);
   c->camera_center = (ek_vec2_t){ 1.0f, -5.5f };
   c->camera_zoom = 25.0f * 3.4f;
-  ek_phys2d_body_create(c->world, &(ek_phys2d_body_desc_t){ 0 }); // Box2D's ground, unused
+  ek_phys2d_body_create(c->world, &(ek_phys2d_body_desc_t){ 0 }); // a ground body, unused
   s->row_count = BENCHMARK_DEBUG ? 2 : 19;
   s->column_count = BENCHMARK_DEBUG ? 2 : 19;
   s->angular_speed = 25.0f;
@@ -538,7 +538,7 @@ typedef struct {
 
 static void cast_bench_scene(demo_ctx_t *c, cast_bench_t *s) {
   c->seed = 1234u;
-  demo_create_world(c, NULL); // Box2D makes a new world: the default one
+  demo_create_world(c, NULL); // a new world: the default one
   ek_phys2d_world_t *w = c->world;
   if (!w) return;
   u64 ticks = ek_phys2d_world_clock_ns(w);
@@ -558,7 +558,7 @@ static void cast_bench_scene(demo_ctx_t *c, cast_bench_t *s) {
                                                                 : ek_phys2d_poly_box(half_width, ratio * half_width);
         s32 category = demo_random_int_range(c, 0, 2);
         sd.filter = (ek_phys_filter_t){ .category_bits = 1ull << category, .mask_bits = ~0ull };
-        u32 color = category == 0 ? DEMO_COLOR_BOX2D_BLUE : category == 1 ? DEMO_COLOR_BOX2D_YELLOW : DEMO_COLOR_BOX2D_GREEN;
+        u32 color = category == 0 ? DEMO_COLOR_LOGO_BLUE : category == 1 ? DEMO_COLOR_LOGO_YELLOW : DEMO_COLOR_LOGO_GREEN;
         sd.material.custom_color = ek_color_hex((color << 8) | 0xFFu);
         ek_phys2d_shape_create_polygon(w, body, &sd, &box);
       }
@@ -672,7 +672,7 @@ static void cast_bench_step(demo_ctx_t *c) {
     ek_vec2_t zero = { 0.0f, 0.0f };
     ek_phys2d_shape_proxy_t proxy = ek_phys2d_make_proxy(&zero, 1u, s->radius);
     for (s32 i = 0; i < CAST_SAMPLES; ++i) {
-      cast_bench_result_t result = { 0 }; // Box2D's sample leaves this uninitialized
+      cast_bench_result_t result = { 0 };
       ek_phys2d_tree_stats_t stats = ek_phys2d_world_cast_shape(w, s->origins[i], &proxy, s->translations[i], filter, cast_bench_cb, &result);
       if (i == s->draw_index) draw_result = result;
       node_visits += stats.node_visits;
@@ -696,7 +696,7 @@ static void cast_bench_step(demo_ctx_t *c) {
     cast_bench_overlap_t result = { .world = w };
     for (s32 i = 0; i < CAST_SAMPLES; ++i) {
       ek_vec2_t o = s->origins[i];
-      ek_phys2d_aabb_t box = { { o.x + -extent.x, o.y + -extent.y }, { o.x + extent.x, o.y + extent.y } }; // Box2D's box about the origin
+      ek_phys2d_aabb_t box = { { o.x + -extent.x, o.y + -extent.y }, { o.x + extent.x, o.y + extent.y } }; // the box about the origin
       result.count = 0;
       ek_phys2d_tree_stats_t stats = ek_phys2d_world_overlap_aabb(w, box, filter, cast_bench_overlap_cb, &result);
       if (i == s->draw_index) draw_result = result;
@@ -780,7 +780,7 @@ static void shape_distance_bench_step(demo_ctx_t *c) {
     u64 start = ek_phys2d_world_clock_ns(c->world);
     for (s32 i = 0; i < SHAPE_DISTANCE_COUNT; ++i) {
       ek_phys2d_simplex_cache_t cache = { 0 };
-      input.xf_b = ek_phys2d_xform_inv_mul(s->xf_a[i], s->xf_b[i]); // in frame A, as Box2D's
+      input.xf_b = ek_phys2d_xform_inv_mul(s->xf_a[i], s->xf_b[i]); // in frame A
       s->outputs[i] = ek_phys2d_shape_distance(&input, &cache);
       total_iterations += s->outputs[i].iterations;
     }
@@ -796,8 +796,8 @@ static void shape_distance_bench_step(demo_ctx_t *c) {
   ek_vec2_t world_a = ek_phys2d_xform_point(xf_a, output.point_a);
   ek_vec2_t world_b = ek_phys2d_xform_point(xf_a, output.point_b);
   ek_vec2_t world_normal = ek_phys2d_rot_vec(xf_a.q, output.normal);
-  demo_draw_solid_polygon(c, xf_a, s->polygon_a.vertices, s->polygon_a.count, s->polygon_a.radius, DEMO_COLOR_BOX2D_GREEN);
-  demo_draw_solid_polygon(c, xf_b, s->polygon_b.vertices, s->polygon_b.count, s->polygon_b.radius, DEMO_COLOR_BOX2D_BLUE);
+  demo_draw_solid_polygon(c, xf_a, s->polygon_a.vertices, s->polygon_a.count, s->polygon_a.radius, DEMO_COLOR_LOGO_GREEN);
+  demo_draw_solid_polygon(c, xf_b, s->polygon_b.vertices, s->polygon_b.count, s->polygon_b.radius, DEMO_COLOR_LOGO_BLUE);
   demo_draw_segment(c, world_a, world_b, DEMO_COLOR_DIM_GRAY);
   demo_draw_point(c, world_a, 10.0f, DEMO_COLOR_WHITE);
   demo_draw_point(c, world_b, 10.0f, DEMO_COLOR_WHITE);
@@ -932,7 +932,7 @@ static void sensor_bench_step(demo_ctx_t *c) {
     material.custom_color = (ek_color_t){ 0 };
     ek_phys2d_shape_set_material(w, event->visitor_shape, &material);
   }
-  // Box2D keeps them in a std::set: each once, in id order (slot first). A few a step: insertion sort
+  // Each once, in id order (slot first). A few a step: insertion sort
   for (u32 i = 1u; i < zombie_count; ++i) {
     ek_phys2d_body_h h = zombies[i];
     u32 j = i;
@@ -1046,7 +1046,7 @@ static const demo_param_t QUERIES_PARAMS[] = {
 };
 
 // ---------------------------------------------------------------------------
-// Box2D's release sizes outgrow ek's default pools in some: the release worlds say so
+// Release sizes outgrow the default pools in some: the release worlds say so
 
 #if BENCHMARK_DEBUG
 #define BENCH_WORLD(...) { 0 }
@@ -1059,7 +1059,7 @@ static const demo_def_t DEMO_BENCH_BARREL = {
   .state_size = sizeof(barrel_t), .params = DEMO_PARAMS(BARREL_PARAMS), .create = barrel_create, .changed = barrel_changed,
 };
 static const demo_def_t DEMO_BENCH_BARREL24 = {
-  .category = "Benchmark", .name = "Barrel 2.4", .help = "Box2D v2.4's barrel of 3380 boxes, to compare.", .create = barrel24_create,
+  .category = "Benchmark", .name = "Barrel 2.4", .help = "The classic barrel of 3380 boxes.", .create = barrel24_create,
 };
 static const demo_def_t DEMO_BENCH_COMPOUNDS = {
   .category = "Benchmark", .name = "Compounds", .help = "Bodies of two triangles each, in a bin; sleep off.", .create = compounds_create,

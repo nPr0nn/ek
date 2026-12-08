@@ -80,7 +80,7 @@ static void sensor_hits_collect(demo_ctx_t *c, sensor_hits_t *s, ek_phys2d_shape
 static void sensor_hits_step(demo_ctx_t *c) {
   sensor_hits_t *s = DEMO_STATE(sensor_hits_t, c);
   ek_phys2d_world_t *w = c->world;
-  // Box2D polls B while drawing its controls, before the step: it launches every frame the key is down
+  // B is polled with the controls, before the step: it launches every frame the key is down
   if (demo_key_down(c, 'B')) sensor_hits_launch(c, s);
 
   ek_vec2_t p = ek_phys2d_body_get_position(w, s->kinematic_body);

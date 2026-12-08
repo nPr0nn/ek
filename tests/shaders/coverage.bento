@@ -1,0 +1,129 @@
+// tests/shaders/run.sh compiles this to WGSL and has browsers validate it. It covers what ek_shaderc's WGSL target
+// writes: compute with storage writes and workgroup memory, loops with carried values, breaks and continues, integer
+// and bit operations, divisions by constants (wide multiplies), matrices, functions with references, texture
+// sampling of every kind, depth comparisons, discards.
+import std;
+
+[[layout(.Std140)]]
+struct Params {
+	transform: f32x4x4,
+	tint:      f32x4,
+	counts:    u32x4,
+	table:     [array; 8]f32x4,
+}
+
+[[layout(.Std430)]]
+struct Item {
+	position: f32x4,
+	id:       u32,
+	flags:    u32,
+	weight:   f32,
+	pad:      u32,
+}
+
+struct Compute {
+	[[constant(0)]] params: Params,
+	[[storage(0)]]  items:  [array; _]Item,
+	[[storage(1)]]  out:    [array; _]u32x4,
+}
+
+const SQUARES = [array; 4]u32 { 1, 4, 9, 16 };
+
+fn accumulate(acc: &thread u32, value: u32) {
+	*acc = *acc + value * 3;
+}
+
+fn mix_bits(x: u32, y: i32) -> u32 {
+	let a = std::find_lsb(x) + std::bit_count(x) + std::bitfield_reverse(x);
+	let b = std::bitfield_extract(x, 3, 5) ^ std::bitfield_insert(x, 7, 4, 3);
+	let c = std::find_msb(y) as u32 + std::find_msb(x);
+	return a + b + c + (x << ((y & 7) as u32)) + (y >> 2) as u32 + x / 7 + x % 13 + (y / 5) as u32 + (y % 3) as u32;
+}
+
+[[stage(.Compute), workgroup_size(64, 1, 1)]]
+fn cs_main(c: Compute) with (d: std::Dispatch, g: std::WorkGroup) {
+	let shared: workgroup [array; 64]u32;
+	let i = d.thread.id.x;
+	shared[g.thread.index] = i * 2;
+	std::barrier(.Workgroup, .Workgroup, 0x108);
+	let acc: u32 = 0;
+	let k: u32 = 0;
+	for ; k < c.params.counts.x; k += 1 {
+		if (k & 1) == 1 { continue; }
+		if k > 40 { break; }
+		accumulate(&acc, SQUARES[k & 3] + shared[(k + g.thread.index) & 63]);
+	}
+	let item = c.items[i];
+	let m = c.params.transform * item.position;
+	let (fl0, fl1) = std::modf(m.x);
+	let (fr0, fr1) = std::frexp(m.y);
+	let p = std::pack_unorm4x8(std::saturate(m)) + std::pack_half2x16(m.xy);
+	let h = std::unpack_snorm2x16(p);
+	let mm = c.params.transform * std::transpose(c.params.transform);
+	let det = std::determinant(mm);
+	let v = std::abs(fl0 + fl1 + fr0 + fr1 as f32 + h.x + det + c.params.table[i & 7].y) as u32;
+	c.out[i] = u32x4 { acc, mix_bits(item.id, item.flags as i32), v, std::min(std::max(acc, 3), 100) };
+	if i == 0 {
+		c.items[0].weight = std::clamp(item.weight * 0.5, 0.0, 1.0);
+	}
+}
+
+struct Maps {
+	[[texture(0)]] color: [texture; 2]f32,
+	[[sampler(0)]] smp:   sampler,
+	[[texture(1)]] layers: [texture; 3]f32,
+	[[sampler(1)]] smp1:  sampler,
+	[[texture(2)]] cube:  [texture; 6]f32,
+	[[sampler(2)]] smp2:  sampler,
+	[[texture(3)]] depth: [texture; 2]f32,
+	[[sampler(3)]] cmp:   sampler,
+	[[texture(4)]] ints:  [texture; 2]u32,
+	[[constant(0)]] params: Params,
+}
+
+struct Varyings {
+	[[location(0)]] uv: f32x2,
+	[[location(1), interpolate(.Flat)]] index: u32,
+	[[location(2), interpolate(.NoPerspective)]] fade: f32,
+}
+
+struct FragIn {
+	...Varyings,
+	...Maps,
+}
+
+struct VertexOut {
+	[[position]] position: f32x4,
+	...Varyings,
+}
+
+[[stage(.Vertex)]]
+fn vs_main(m: Maps) -> VertexOut with (vert: std::Vertex) {
+	let corner = f32x2 { (vert.index & 1) as f32, (vert.index >> 1) as f32 };
+	return { m.params.transform * f32x4 { corner, 0.0, 1.0 }, corner, vert.instance as u32, corner.x };
+}
+
+struct Painted {
+	[[color(0)]] color: f32x4,
+}
+
+[[stage(.Fragment)]]
+fn fs_main(i: FragIn) -> Painted with (frag: std::Fragment) {
+	let a = [sampled; 2]f32 { i.color, i.smp }.sample(i.uv);
+	let b = [sampled; 2]f32 { i.color, i.smp }.sample(i.uv, std::Bias { 0.5 });
+	let c = [sampled; 2]f32 { i.color, i.smp }.sample(i.uv, std::Level { 2.0 }, std::Offset { i32x2 { 1, -1 } });
+	let d = [sampled; 2]f32 { i.color, i.smp }.gather(i.uv, .G);
+	let e = [sampled; 3]f32 { i.layers, i.smp1 }.sample(f32x3 { i.uv, 2.0 });
+	let f = [sampled; 6]f32 { i.cube, i.smp2 }.sample(f32x3 { i.uv, 1.0 });
+	let s = [sampled; 2]f32 { i.depth, i.cmp }.compare(i.uv, 0.5);
+	let t = i.ints[3, 4];
+	let size = i.color.dimensions(0);
+	if a.w < 0.01 { kill; }
+	let total = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	let k: u32 = 0;
+	for ; k < i.index; k += 1 {
+		total += i.params.table[k & 7] * i.fade;
+	}
+	let n = std::normalize(f32x3 { std::dpdx(i.uv.x), std::dpdy(i.uv.y), 1.0 });
+	return { (a + b + c + d + e + f + total) * s + f32x4 { n, (t.x + size.x) as f32 } + frag.coord };
+}

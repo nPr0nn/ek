@@ -1,6 +1,6 @@
 // Collision / Dynamic Tree: the bounding volume hierarchy on its own, as a spatial structure. A grid of boxes (some
 // moving each step) in a tree; the mouse casts a ray through it, with shift it queries a box. Boxes the ray or the
-// query reached turn green. Box2D's debug build has 100 rows and columns (1000 in release); so does this one.
+// query reached turn green. Dev builds have 100 rows and columns (1000 in release).
 
 typedef struct {
   ek_phys2d_aabb_t box, fat_box;

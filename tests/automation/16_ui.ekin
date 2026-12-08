@@ -1,6 +1,8 @@
 # Sample 16 driven like a person would: open the File menu and its Recent submenu, a dropdown and a choice in it,
 # the colour picker, navigate with the keyboard, drag the Notes window onto the console to dock it, and drag a tab
 # out to float it. Screenshots along the way.
+0 resize 1280 780
+0 scale 1
 5 mouse_move 25 14
 6 click left 25 14
 9 mouse_move 58 122

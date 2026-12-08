@@ -1,4 +1,4 @@
-// Bodies / Bad: a dynamic body with no mass behaves like a kinematic body (a user bug: Box2D makes no promises).
+// Bodies / Bad: a dynamic body with no mass behaves like a kinematic body (a user bug: no promises).
 typedef struct {
   ek_phys2d_body_h bad_body;
 } bad_body_t;

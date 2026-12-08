@@ -1,4 +1,4 @@
-// demos.c: every demo, one file each, in Box2D's categories.
+// demos.c: every demo, one file each, by category.
 #include "shared_human.c"
 #include "shared_donut.c"
 #include "shared_car.c"

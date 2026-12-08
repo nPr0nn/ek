@@ -45,7 +45,7 @@ static void contact_event_spawn_debris(demo_ctx_t *c, contact_event_t *s) {
   }
   if (index == -1) return;
 
-  // One random number per statement: Box2D draws them in this order
+  // One random number per statement, in this order
   ek_phys2d_body_desc_t bd = { .type = EK_PHYS_DYNAMIC, .zero_gravity_scale = true, .user_data = &s->debris_data[index] };
   bd.position.x = demo_random_float_range(c, -38.0f, 38.0f);
   bd.position.y = demo_random_float_range(c, -38.0f, 38.0f);

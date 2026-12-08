@@ -12,17 +12,18 @@
 //   EK_STORAGE(MyItem) items;
 //   EK_FRAME_STORAGE(MyItem) all; // all[transient offset / sizeof(MyItem)]
 //
-// Group (set) 1 is the draw's 8 textures and samplers (ek_gpu_bind_textures),
-// then a depth texture and a comparison sampler (shadow maps):
+// Group (set) 1 is the draw's 8 textures then a depth texture (shadow maps), group 2 their 8 samplers then a
+// comparison sampler (ek_gpu_bind_textures): textures and samplers in sets of their own, numbered from 0, as
+// Shokado (Bento shaders) places them.
 //
 //   EK_TEXTURE(0) tex0;  ...  EK_TEXTURE(7) tex7;
 //   EK_SAMPLER(0) smp0;  ...  EK_SAMPLER(7) smp7;
 //   EK_DEPTH_TEXTURE shadow_map;  EK_COMPARE_SAMPLER shadow_cmp;
 //     shadow_map.SampleCmpLevelZero(shadow_cmp, uv, depth): 1 where depth >= stored
 //
-// Matrices are column-major in memory (ek_mat4_t): mul(m, v) transforms v.
+// Group 3 is the bindless arrays (below).
 //
-// Groups 2 and 3 come with materials.
+// Matrices are column-major in memory (ek_mat4_t): mul(m, v) transforms v.
 
 #define EK_UNIFORM(T) [[vk::binding(0, 0)]] ConstantBuffer<T>
 #define EK_STORAGE(T) [[vk::binding(1, 0)]] StructuredBuffer<T>
@@ -30,16 +31,18 @@
 #define EK_GLOBAL_STORAGE(T) [[vk::binding(3, 0)]] StructuredBuffer<T>
 #define EK_GLOBAL_STORAGE_1(T) [[vk::binding(4, 0)]] StructuredBuffer<T>
 #define EK_TEXTURE(slot) [[vk::binding(slot, 1)]] Texture2D
-#define EK_SAMPLER(slot) [[vk::binding(8 + slot, 1)]] SamplerState
-#define EK_DEPTH_TEXTURE [[vk::binding(16, 1)]] DepthTexture2D
-#define EK_COMPARE_SAMPLER [[vk::binding(17, 1)]] SamplerComparisonState
-// Bindless textures (ek_gpu_bindless; built with -DEK_BINDLESS, Vulkan only): group 1 is every texture and every
-// sampler, indexed (NonUniformResourceIndex where the index varies in a draw). Must match ek_gpu.h.
+#define EK_SAMPLER(slot) [[vk::binding(slot, 2)]] SamplerState
+#define EK_DEPTH_TEXTURE [[vk::binding(8, 1)]] DepthTexture2D
+#define EK_COMPARE_SAMPLER [[vk::binding(8, 2)]] SamplerComparisonState
+// Bindless textures (ek_gpu_bindless; built with -DEK_BINDLESS, Vulkan only): group 3 is every texture (binding 0)
+// and every sampler (binding 2), indexed (NonUniformResourceIndex where the index varies in a draw). Comparison
+// samplers are in the sampler array too: the two declarations below are one binding seen as two types. Must match
+// ek_gpu.h.
 #define EK_BINDLESS_TEXTURES 4096
 #define EK_BINDLESS_SAMPLERS 64
-#define EK_BINDLESS_TEXTURE_ARRAY [[vk::binding(0, 1)]] Texture2D
-#define EK_BINDLESS_SAMPLER_ARRAY [[vk::binding(1, 1)]] SamplerState
-#define EK_BINDLESS_COMPARE_SAMPLER_ARRAY [[vk::binding(2, 1)]] SamplerComparisonState
+#define EK_BINDLESS_TEXTURE_ARRAY [[vk::binding(0, 3)]] Texture2D
+#define EK_BINDLESS_SAMPLER_ARRAY [[vk::binding(2, 3)]] SamplerState
+#define EK_BINDLESS_COMPARE_SAMPLER_ARRAY [[vk::binding(2, 3)]] SamplerComparisonState
 
 // Clip space is y-up with depth 0..1 on every backend (the Vulkan backend
 // flips its viewport). Screen space is pixels from the top left, y down.

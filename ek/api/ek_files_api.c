@@ -241,3 +241,7 @@ ek_err_t ek_fs_list(ek_t *e, ek_arena_t *arena, const char *dir, ek_file_info_t 
 ek_err_t ek_fs_working_dir(ek_t *e, ek_arena_t *arena, sp_str_t *out) {
   return ek_platform_working_dir(e->platform, arena, out);
 }
+
+ek_err_t ek_fs_known_dir(ek_t *e, ek_arena_t *arena, ek_known_dir_t dir, sp_str_t *out) {
+  return ek_platform_known_dir(e->platform, arena, dir, out);
+}

@@ -52,6 +52,8 @@ struct ek {
   f32 wait_seconds;   // ek_frame_wait_events; 0: never wait
   bool text_input_off;
   bool mouse_relative; // ek_mouse_set_relative: deltas are device motion, left unscaled
+  ek_window_rect_t input_region[EK_INPUT_REGION_MAX]; // ek_window_set_input_region's, as last sent (window pixels)
+  u32 input_region_count;
   u32 open_width, open_height; // the window's size as asked for, logical: a canvas's default size
   c8 key_labels[EK_KEY_COUNT][24];
   // Request handles over the platform's IO slots (ek_files_api.c).
@@ -580,6 +582,7 @@ bool ek_window_open_pro(ek_t *e, const ek_window_config_t *config) {
       .present = present,
       .no_pacing = sp_str_equal_cstr(ek_platform_env(e->platform, "EK_PRESENT_WAIT"), "0"),
       .no_bindless = sp_str_equal_cstr(ek_platform_env(e->platform, "EK_BINDLESS"), "0"),
+      .shader_stats = sp_str_equal_cstr(ek_platform_env(e->platform, "EK_SHADER_STATS"), "1"),
 #if defined(EK_DEV)
       .validation = true,
 #endif
@@ -975,6 +978,45 @@ void ek_window_set_opacity(ek_t *e, f32 opacity) {
 void ek_window_focus(ek_t *e) {
   EK_ASSERT(ek_lane_idx() == 0);
   ek_platform_window_focus(e->platform);
+}
+
+bool ek_window_drag(ek_t *e) {
+  EK_ASSERT(ek_lane_idx() == 0);
+  bool replaying = e->automation.replaying && !e->automation.replay_done; // the script's mouse isn't the pointer
+  if (!(ek_platform_window_caps(e->platform) & EK_WINDOW_CAP_DRAG) || replaying) return false;
+  return ek_platform_window_drag(e->platform);
+}
+
+// Draw coordinates to window pixels (the other way from ek_window_to_draw), rounded outwards; only sent when changed.
+bool ek_window_set_input_region(ek_t *e, const ek_rect_t *rects, u32 count) {
+  EK_ASSERT(ek_lane_idx() == 0);
+  if (!(ek_platform_window_caps(e->platform) & EK_WINDOW_CAP_INPUT_REGION)) return false;
+  if (!rects) count = 0;
+  if (count > EK_INPUT_REGION_MAX) {
+    EK_LOG(EK_LOG_WARN, "window", "an input region of {} rects: only the first {} count", sp_fmt_uint(count),
+           sp_fmt_uint(EK_INPUT_REGION_MAX));
+    count = EK_INPUT_REGION_MAX;
+  }
+  f32 box[4] = { 0, 0, 1, 1 };
+  f32 sx = 1, sy = 1;
+  if (ek_canvas_box(e, box)) {
+    sx = box[2] / (f32)ek_canvas_width(e);
+    sy = box[3] / (f32)ek_canvas_height(e);
+  } else {
+    box[0] = box[1] = 0;
+  }
+  ek_window_rect_t out[EK_INPUT_REGION_MAX];
+  for (u32 i = 0; i < count; i++) {
+    ek_rect_t r = rects[i];
+    f32 x0 = ek_floorf(box[0] + r.x * sx), y0 = ek_floorf(box[1] + r.y * sy);
+    f32 x1 = ek_ceilf(box[0] + (r.x + EK_MAX(r.width, 0.0f)) * sx), y1 = ek_ceilf(box[1] + (r.y + EK_MAX(r.height, 0.0f)) * sy);
+    out[i] = (ek_window_rect_t){ (s32)x0, (s32)y0, (u32)EK_MAX(x1 - x0, 0.0f), (u32)EK_MAX(y1 - y0, 0.0f) };
+  }
+  if (count == e->input_region_count && EK_MEM_EQ(out, e->input_region, count * sizeof(out[0]))) return true;
+  EK_MEM_COPY(e->input_region, out, count * sizeof(out[0]));
+  e->input_region_count = count;
+  ek_platform_window_set_input_region(e->platform, out, count);
+  return true;
 }
 
 u32 ek_monitor_count(ek_t *e) {

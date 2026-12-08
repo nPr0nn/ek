@@ -1,0 +1,14 @@
+--- a/src/lib/shokado/skd_opt_ifconv.c
++++ b/src/lib/shokado/skd_opt_ifconv.c
+@@ -17,6 +17,11 @@
+ 	if (skd_ir_effect(inst) != SKD_IR_EFFECT_PURE || opcode == SKD_IR_IMGLOAD) {
+ 		return false;
+ 	}
++	// ek patch 0001: texture samples at an explicit level and gathers are pure but cost a texture fetch each, so a
++	// branch picking one of several textures became every texture sampled on every pixel. Keep them in their arm.
++	if (opcode == SKD_IR_SAMPLELOD || opcode == SKD_IR_GATHER) {
++		return false;
++	}
+ 	switch (opcode) {
+ 	// Check whether a pointer can be read on a path that didn't ask for it. Every step has to be at a
+ 	// constant index and none into an array of unknown length.

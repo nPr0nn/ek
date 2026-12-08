@@ -1,4 +1,4 @@
-// A donut: 7 capsules welded in a ring with soft angular welds (Box2D's sample donut).
+// A donut: 7 capsules welded in a ring with soft angular welds.
 
 #define DONUT_SIDES 7
 

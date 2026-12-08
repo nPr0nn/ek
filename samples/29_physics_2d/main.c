@@ -1,5 +1,4 @@
-// Sample 29: 2D physics (ek_phys2d). Box2D's samples, ported one per file in demos/ (demo.c says what a demo is),
-// in a window like Box2D's sample app.
+// Sample 29: 2D physics (ek_phys2d). One demo per file in demos/ (demo.c says what a demo is), in categories.
 //
 //   Left drag: grab a body   Right drag: pan   Wheel, Z/X: zoom   Arrows: pan   Home: the demo's view
 //   P pause   . step   R restart   [ ] previous / next demo   Tab: hide the panel   Middle click: explosion
@@ -31,7 +30,7 @@ static const draw_flag_t DRAW_FLAGS[] = {
 };
 #define DRAW_FLAG_COUNT (sizeof(DRAW_FLAGS) / sizeof(DRAW_FLAGS[0]))
 
-// Box2D's sample categories, in its order
+// The demo categories, in order
 static const c8 *const CATEGORIES[] = {
   "Benchmark", "Bodies", "Character", "Collision", "Continuous", "Determinism", "Events", "Geometry",
   "Issues", "Joints", "Restitution", "Robustness", "Shapes", "Stacking", "World",
@@ -48,7 +47,7 @@ typedef struct {
   u32 single_step;
   bool show_panel;
 
-  // Camera: the centre and the half-height of the view in metres (Box2D's zoom)
+  // Camera: the centre and the half-height of the view in metres (the zoom)
   ek_vec2_t cam_center;
   f32 cam_zoom;
   bool panning;
@@ -152,7 +151,7 @@ static void app_keys(ek_t *e, app_t *a) {
   if (ek_key_pressed(e, EK_KEY_TAB)) a->show_panel = !a->show_panel;
   if (ek_key_pressed(e, EK_KEY_HOME)) { a->cam_center = c->camera_center; a->cam_zoom = c->camera_zoom; }
 
-  // Held camera keys (Box2D's: arrows pan, Z and X zoom)
+  // Held camera keys (arrows pan, Z and X zoom)
   f32 dt = EK_MIN(ek_frame_dt(e), 0.05f);
   f32 pan = 2.0f * a->cam_zoom * dt;
   if (ek_key_down(e, EK_KEY_LEFT)) a->cam_center.x -= pan;
@@ -218,7 +217,7 @@ static void app_step(ek_t *e, app_t *a) {
     a->single_step -= 1u;
   }
   ek_vec2_t view = c->camera_center;
-  if (steps == 0u && c->pause) demo_frame(c, 0.0f); // Box2D steps a paused world with a zero time step
+  if (steps == 0u && c->pause) demo_frame(c, 0.0f); // a paused world steps with a zero time step
   for (u32 i = 0u; i < steps; i++) {
     demo_frame(c, 1.0f / c->hertz);
     profile_add(a);

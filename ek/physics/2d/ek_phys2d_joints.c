@@ -1,17 +1,17 @@
-// 2D Joints: All 10 Box2D v3 joint types (distance, filter, motor, mover, pogo,
+// 2D Joints: all 10 joint types (distance, filter, motor, mover, pogo,
 // prismatic, revolute, weld, wheel, motion_lock) — lifecycle, TGS prepare/warm-start/solve,
 // threshold events, reaction forces/torques, runtime controls, and debug draw.
 // Unity fragment included via ek_phys2d.c / ek_engine.c.
 
 #include "physics/2d/ek_phys2d_internal.h"
 
-// Box2D takes local frames as given; ek maps a zeroed rotation to identity (and fixes ones that are not unit).
+// A zeroed rotation in a local frame maps to identity (and fixes ones that are not unit).
 static inline ek_phys2d_transform_t ek_phys2d_frame_default(ek_phys2d_transform_t f) {
   f.q = ek_phys2d_rot_sanitize(f.q);
   return f;
 }
 
-// Box2D's b2Normalize.
+// Normalize (zero below epsilon).
 static inline ek_vec2_t ek_phys2d_safe_norm(ek_vec2_t v) { return ek_phys2d_normalize(v); }
 
 static inline ek_phys2d_body_state_t ek_phys2d_dummy_state(void) {
@@ -160,13 +160,13 @@ static ek_phys2d_joint_pair_t ek_phys2d_joint_create_common(ek_phys2d_world_t *w
     EK_PHYS2D_BUCKET_PUSH(&w->slab, set->joint_sims, init_sim);
     js = &set->joint_sims.data[j->local_index];
   } else if (ba->set_index == EK_PHYS2D_SET_AWAKE || bb->set_index == EK_PHYS2D_SET_AWAKE) {
-    // Box2D: a sleeping body joined to an awake one wakes.
+    // A sleeping body joined to an awake one wakes.
     s32 max_set = ba->set_index > bb->set_index ? ba->set_index : bb->set_index;
     if (max_set >= EK_PHYS2D_SET_FIRST_SLEEPING) ek_phys2d_wake_solver_set(w, max_set);
     j->set_index = EK_PHYS2D_SET_AWAKE;
     js = ek_phys2d_graph_add_joint(w, &init_sim, j);
   } else {
-    // Between sleeping and/or static bodies: the joint sleeps too, and two sleeping sets merge (Box2D).
+    // Between sleeping and/or static bodies: the joint sleeps too, and two sleeping sets merge.
     s32 set_index = ba->set_index > bb->set_index ? ba->set_index : bb->set_index;
     ek_phys2d_solver_set_t *set = &w->solver_sets[set_index];
     j->set_index = set_index;
@@ -266,7 +266,7 @@ ek_phys2d_joint_h ek_phys2d_joint_create_distance(ek_phys2d_world_t *w, const ek
     dj->lower_spring_force = -FLT_MAX;
     dj->upper_spring_force = FLT_MAX;
   }
-  // Box2D's: the minimum at least the slop, the maximum at least the minimum (as given: a maximum below it is raised)
+  // The minimum at least the slop, the maximum at least the minimum (as given: a maximum below it is raised)
   f32 max_length = d->max_length > 0.0f ? d->max_length : EK_PHYS2D_HUGE(w->length_units_per_meter);
   dj->min_length = ek_phys_maxf(d->min_length, w->linear_slop);
   dj->max_length = ek_phys_maxf(d->min_length, max_length);
@@ -413,7 +413,7 @@ ek_phys2d_joint_h ek_phys2d_joint_create_motion_lock(ek_phys2d_world_t *w, const
 // Prepare (Runs once per step before sub-step loop)
 
 void ek_phys2d_joint_prepare(ek_phys2d_world_t *w, ek_phys2d_joint_sim_t *base, f32 h, f32 inv_h) {
-  // Box2D: clamp the joint stiffness by the time step to reduce jitter.
+  // Clamp the joint stiffness by the time step to reduce jitter.
   f32 hertz = ek_phys_minf(base->constraint_hertz, 0.25f * inv_h);
   base->constraint_softness = ek_phys_make_soft(hertz, base->constraint_damping_ratio, h);
   if (base->type == EK_PHYS2D_JOINT_FILTER) return;
@@ -1630,7 +1630,7 @@ ek_vec2_t ek_phys2d_joint_get_constraint_force(const ek_phys2d_world_t *w, ek_ph
 
   switch (base->type) {
     case EK_PHYS2D_JOINT_DISTANCE: {
-      // Box2D measures in A's frame (relative to A's origin) before taking the axis.
+      // Measured in A's frame (relative to A's origin) before taking the axis.
       ek_phys2d_transform_t xa = { { 0.0f, 0.0f }, sima->transform.q };
       ek_phys2d_transform_t xb = { ek_vec2_sub(simb->transform.p, sima->transform.p), simb->transform.q };
       ek_vec2_t pA = ek_phys2d_xform_point(xa, base->local_frame_a.p);
@@ -1701,7 +1701,7 @@ void ek_phys2d_joint_set_user_data(ek_phys2d_world_t *w, ek_phys2d_joint_h h, vo
   if (j) j->user_data = user_data;
 }
 
-// Box2D's b2Joint_SetCollideConnected: turning it on marks the dynamic body's proxies (the one with fewer shapes
+// Collide connected: turning it on marks the dynamic body's proxies (the one with fewer shapes
 // when both are) as moved so the broadphase finds their pairs again.
 void ek_phys2d_joint_set_collide_connected(ek_phys2d_world_t *w, ek_phys2d_joint_h h, bool collide) {
   ek_phys2d_joint_t *j = ek_phys2d_joint_resolve(w, h);
@@ -1737,7 +1737,7 @@ f32 ek_phys2d_joint_get_linear_separation(const ek_phys2d_world_t *w, ek_phys2d_
   const ek_phys2d_joint_t *j = ek_phys2d_joint_resolve_const(w, h);
   if (!j) return 0.0f;
   const ek_phys2d_joint_sim_t *b = ek_phys2d_joint_get_sim_const(w, j);
-  // Relative to anchor A, as Box2D does.
+  // Relative to anchor A.
   ek_phys2d_transform_t wxa = ek_phys2d_get_body_sim_const(w, &w->bodies[j->edges[0].body_id])->transform;
   ek_phys2d_transform_t wxb = ek_phys2d_get_body_sim_const(w, &w->bodies[j->edges[1].body_id])->transform;
   ek_vec2_t origin = ek_phys2d_xform_point(wxa, b->local_frame_a.p);
@@ -1791,7 +1791,7 @@ f32 ek_phys2d_joint_get_angular_separation(const ek_phys2d_world_t *w, ek_phys2d
   const ek_phys2d_joint_t *j = ek_phys2d_joint_resolve_const(w, h);
   if (!j) return 0.0f;
   const ek_phys2d_joint_sim_t *b = ek_phys2d_joint_get_sim_const(w, j);
-  // The bodies' angle, not their frames' (Box2D's).
+  // The bodies' angle, not their frames'.
   ek_phys2d_rot_t qA = ek_phys2d_get_body_sim_const(w, &w->bodies[j->edges[0].body_id])->transform.q;
   ek_phys2d_rot_t qB = ek_phys2d_get_body_sim_const(w, &w->bodies[j->edges[1].body_id])->transform.q;
   f32 angle = ek_phys2d_rot_rel_angle(qA, qB);
@@ -1856,7 +1856,7 @@ static const ek_phys2d_joint_sim_t *ek_phys2d_joint_sim_of_const(const ek_phys2d
   return j && j->type == type ? ek_phys2d_joint_get_sim_const(w, j) : NULL;
 }
 
-// The bodies' transforms relative to body A's origin (Box2D measures there, so far from the world origin the
+// The bodies' transforms relative to body A's origin (measured there, so far from the world origin the
 // difference keeps its precision).
 static void ek_phys2d_joint_relative_transforms(const ek_phys2d_world_t *w, const ek_phys2d_joint_sim_t *b,
                                             ek_phys2d_transform_t *xa, ek_phys2d_transform_t *xb) {

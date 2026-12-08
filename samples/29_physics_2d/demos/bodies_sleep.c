@@ -98,7 +98,7 @@ static void sleep_changed(demo_ctx_t *c, u32 param) {
     ek_phys2d_body_set_awake(w, s->pendulum, true);
     break;
   case SLEEP_P_DAMPING: ek_phys2d_body_set_angular_damping(w, s->pendulum, s->angular_damping); break;
-  // One button in Box2D: "Create" while there is no static body, "Destroy" while there is one
+  // One button: "Create" while there is no static body, "Destroy" while there is one
   case SLEEP_P_CREATE: if (ek_phys2d_body_is_null(s->static_body)) sleep_toggle_invoker(c); break;
   case SLEEP_P_DESTROY: if (!ek_phys2d_body_is_null(s->static_body)) sleep_toggle_invoker(c); break;
   }

@@ -115,7 +115,7 @@ enum {
   EK_R3D_MATERIAL_TEXTURES,
 };
 
-// Group 1 slots in 8-slot mode (WebGPU and EK_BINDLESS=0).
+// Texture slots (groups 1 and 2) in 8-slot mode (WebGPU and EK_BINDLESS=0).
 enum {
   EK_R3D_SLOT_BASE = 0,
   EK_R3D_SLOT_METAL_ROUGH = 1,
@@ -1778,7 +1778,7 @@ static void ek_render3d_prepare(ek_render_t *r, ek_render3d_t *d) {
   r->stats.prepare3d_ns = ek_platform_time_ns() - t0;
 }
 
-// Binds group 1 for a material (8-slot mode; in bindless mode binds the arrays once).
+// Binds groups 1 and 2 for a material (8-slot mode; in bindless mode binds the arrays once).
 static void ek_render3d_bind(ek_render_t *r, ek_render3d_t *d, ek_gpu_cmd_t *cmd, u32 material, u32 texture, ek_gpu_texture_h shadow,
                              ek_gpu_texture_h environment, ek_gpu_texture_h backdrop) {
   if (d->bindless) {

@@ -1,5 +1,5 @@
 // 2D Contact Solver: Scalar Overflow + 4-Wide SoA SIMD (SSE2/NEON/wasm_simd128/scalar-4)
-// Exact Box2D v3 Soft Step TGS equations:
+// Soft step TGS equations:
 // - Prepare (contact_softness vs static_softness, TOI rigid separation, normal/tangent/rolling masses)
 // - WarmStart (normal + tangent + rolling impulses)
 // - PushContacts (non-penetration ONLY: soft bias when s <= 0, speculative s*inv_h when s > 0)
@@ -64,34 +64,62 @@ EK_PHYS_INLINE ek_fw_t ek_phys2d_sym_clamp_w4(ek_fw_t a, ek_fw_t b) {
   } while (0)
 #endif
 
+_Static_assert(sizeof(ek_phys2d_body_state_t) == 32, "body states are loaded and stored 32 bytes at a time");
+_Static_assert(EK_PHYS2D_BODY_DYNAMIC_FLAG == (1u << 9), "scatter masks test bit 9 of the gathered flags");
+
+#if defined(EK_PHYS_SIMD_AVX2)
+// An 8x8 transpose: rows to columns, and back (it is its own inverse).
+EK_PHYS_INLINE void ek_phys2d_transpose8(__m256 r[8]) {
+  __m256 t0 = _mm256_unpacklo_ps(r[0], r[1]), t1 = _mm256_unpackhi_ps(r[0], r[1]);
+  __m256 t2 = _mm256_unpacklo_ps(r[2], r[3]), t3 = _mm256_unpackhi_ps(r[2], r[3]);
+  __m256 t4 = _mm256_unpacklo_ps(r[4], r[5]), t5 = _mm256_unpackhi_ps(r[4], r[5]);
+  __m256 t6 = _mm256_unpacklo_ps(r[6], r[7]), t7 = _mm256_unpackhi_ps(r[6], r[7]);
+  __m256 u0 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(1, 0, 1, 0)), u1 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(3, 2, 3, 2));
+  __m256 u2 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(1, 0, 1, 0)), u3 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(3, 2, 3, 2));
+  __m256 u4 = _mm256_shuffle_ps(t4, t6, _MM_SHUFFLE(1, 0, 1, 0)), u5 = _mm256_shuffle_ps(t4, t6, _MM_SHUFFLE(3, 2, 3, 2));
+  __m256 u6 = _mm256_shuffle_ps(t5, t7, _MM_SHUFFLE(1, 0, 1, 0)), u7 = _mm256_shuffle_ps(t5, t7, _MM_SHUFFLE(3, 2, 3, 2));
+  r[0] = _mm256_permute2f128_ps(u0, u4, 0x20); r[4] = _mm256_permute2f128_ps(u0, u4, 0x31);
+  r[1] = _mm256_permute2f128_ps(u1, u5, 0x20); r[5] = _mm256_permute2f128_ps(u1, u5, 0x31);
+  r[2] = _mm256_permute2f128_ps(u2, u6, 0x20); r[6] = _mm256_permute2f128_ps(u2, u6, 0x31);
+  r[3] = _mm256_permute2f128_ps(u3, u7, 0x20); r[7] = _mm256_permute2f128_ps(u3, u7, 0x31);
+}
+
+// Which lanes hold a dynamic body, from the gathered flags (the identity state's are zero).
+EK_PHYS_INLINE u32 ek_phys2d_dynamic_lanes(ek_fw_t flags) {
+  return (u32)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_slli_epi32(_mm256_castps_si256(flags), 31 - 9)));
+}
+#elif defined(EK_PHYS_SIMD_SSE2)
+EK_PHYS_INLINE u32 ek_phys2d_dynamic_lanes(ek_fw_t flags) {
+  return (u32)_mm_movemask_ps(_mm_castsi128_ps(_mm_slli_epi32(_mm_castps_si128(flags), 31 - 9)));
+}
+#endif
+
+// Lanes where either body is static or absent (index 0): they take the static softness.
+EK_PHYS_INLINE ek_fw_t ek_phys2d_static_lanes(const s32 *index_a, const s32 *index_b) {
+#if defined(EK_PHYS_SIMD_AVX2)
+  __m256i zero = _mm256_setzero_si256();
+  __m256i a = _mm256_cmpeq_epi32(_mm256_loadu_si256((const __m256i *)index_a), zero);
+  __m256i b = _mm256_cmpeq_epi32(_mm256_loadu_si256((const __m256i *)index_b), zero);
+  return _mm256_castsi256_ps(_mm256_or_si256(a, b));
+#elif defined(EK_PHYS_SIMD_SSE2)
+  __m128i zero = _mm_setzero_si128();
+  __m128i a = _mm_cmpeq_epi32(_mm_loadu_si128((const __m128i *)index_a), zero);
+  __m128i b = _mm_cmpeq_epi32(_mm_loadu_si128((const __m128i *)index_b), zero);
+  return _mm_castsi128_ps(_mm_or_si128(a, b));
+#else
+  f32 m[EK_PHYS_SIMD_WIDTH];
+  for (u32 k = 0u; k < EK_PHYS_SIMD_WIDTH; k++) m[k] = (index_a[k] == 0 || index_b[k] == 0) ? 1.0f : 0.0f;
+  return ek_fw_gt(ek_fw_load(m), ek_fw_zero());
+#endif
+}
+
 EK_PHYS_INLINE ek_phys2d_state_w4_t ek_phys2d_gather_w4(const ek_phys2d_body_state_t *states, const s32 indices[EK_PHYS_SIMD_WIDTH]) {
 #if defined(EK_PHYS_SIMD_AVX2)
-  __m128 id_a = _mm_setzero_ps();
-  __m128 id_b = _mm_setr_ps(0.0f, 0.0f, 1.0f, 0.0f);
-  s32 i0 = indices[0] - 1, i1 = indices[1] - 1, i2 = indices[2] - 1, i3 = indices[3] - 1;
-  s32 i4 = indices[4] - 1, i5 = indices[5] - 1, i6 = indices[6] - 1, i7 = indices[7] - 1;
-
-  __m256 a0 = _mm256_insertf128_ps(_mm256_castps128_ps256(i0 < 0 ? id_a : _mm_loadu_ps(&states[i0].linear_velocity.x)),
-                                   i4 < 0 ? id_a : _mm_loadu_ps(&states[i4].linear_velocity.x), 1);
-  __m256 a1 = _mm256_insertf128_ps(_mm256_castps128_ps256(i1 < 0 ? id_a : _mm_loadu_ps(&states[i1].linear_velocity.x)),
-                                   i5 < 0 ? id_a : _mm_loadu_ps(&states[i5].linear_velocity.x), 1);
-  __m256 a2 = _mm256_insertf128_ps(_mm256_castps128_ps256(i2 < 0 ? id_a : _mm_loadu_ps(&states[i2].linear_velocity.x)),
-                                   i6 < 0 ? id_a : _mm_loadu_ps(&states[i6].linear_velocity.x), 1);
-  __m256 a3 = _mm256_insertf128_ps(_mm256_castps128_ps256(i3 < 0 ? id_a : _mm_loadu_ps(&states[i3].linear_velocity.x)),
-                                   i7 < 0 ? id_a : _mm_loadu_ps(&states[i7].linear_velocity.x), 1);
-
-  __m256 b0 = _mm256_insertf128_ps(_mm256_castps128_ps256(i0 < 0 ? id_b : _mm_loadu_ps(&states[i0].delta_position.x)),
-                                   i4 < 0 ? id_b : _mm_loadu_ps(&states[i4].delta_position.x), 1);
-  __m256 b1 = _mm256_insertf128_ps(_mm256_castps128_ps256(i1 < 0 ? id_b : _mm_loadu_ps(&states[i1].delta_position.x)),
-                                   i5 < 0 ? id_b : _mm_loadu_ps(&states[i5].delta_position.x), 1);
-  __m256 b2 = _mm256_insertf128_ps(_mm256_castps128_ps256(i2 < 0 ? id_b : _mm_loadu_ps(&states[i2].delta_position.x)),
-                                   i6 < 0 ? id_b : _mm_loadu_ps(&states[i6].delta_position.x), 1);
-  __m256 b3 = _mm256_insertf128_ps(_mm256_castps128_ps256(i3 < 0 ? id_b : _mm_loadu_ps(&states[i3].delta_position.x)),
-                                   i7 < 0 ? id_b : _mm_loadu_ps(&states[i7].delta_position.x), 1);
-
-  EK_AVX2_TRANSPOSE4_PS(a0, a1, a2, a3);
-  EK_AVX2_TRANSPOSE4_PS(b0, b1, b2, b3);
-  return (ek_phys2d_state_w4_t){ .v = { a0, a1 }, .w = a2, .flags = a3, .dp = { b0, b1 }, .dq = { b2, b3 } };
+  __m256 id = _mm256_setr_ps(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f);
+  __m256 r[8];
+  for (u32 k = 0u; k < 8u; k++) r[k] = indices[k] == 0 ? id : _mm256_loadu_ps(&states[indices[k] - 1].linear_velocity.x);
+  ek_phys2d_transpose8(r);
+  return (ek_phys2d_state_w4_t){ .v = { r[0], r[1] }, .w = r[2], .flags = r[3], .dp = { r[4], r[5] }, .dq = { r[6], r[7] } };
 #elif defined(EK_PHYS_SIMD_SSE2)
   s32 i0 = indices[0] - 1, i1 = indices[1] - 1, i2 = indices[2] - 1, i3 = indices[3] - 1;
   __m128 id_a = _mm_setzero_ps();
@@ -127,28 +155,23 @@ EK_PHYS_INLINE ek_phys2d_state_w4_t ek_phys2d_gather_w4(const ek_phys2d_body_sta
 #endif
 }
 
+// Writes the velocities of the dynamic bodies back (the rest of a state goes back as it was gathered).
 EK_PHYS_INLINE void ek_phys2d_scatter_w4(ek_phys2d_body_state_t *states, const s32 indices[EK_PHYS_SIMD_WIDTH], const ek_phys2d_state_w4_t *sw) {
 #if defined(EK_PHYS_SIMD_AVX2)
-  __m256 r0 = sw->v.x, r1 = sw->v.y, r2 = sw->w, r3 = sw->flags;
-  EK_AVX2_TRANSPOSE4_PS(r0, r1, r2, r3);
-  s32 i0 = indices[0] - 1, i1 = indices[1] - 1, i2 = indices[2] - 1, i3 = indices[3] - 1;
-  s32 i4 = indices[4] - 1, i5 = indices[5] - 1, i6 = indices[6] - 1, i7 = indices[7] - 1;
-  if (i0 >= 0 && (states[i0].flags & EK_PHYS2D_BODY_DYNAMIC_FLAG)) _mm_storeu_ps(&states[i0].linear_velocity.x, _mm256_castps256_ps128(r0));
-  if (i1 >= 0 && (states[i1].flags & EK_PHYS2D_BODY_DYNAMIC_FLAG)) _mm_storeu_ps(&states[i1].linear_velocity.x, _mm256_castps256_ps128(r1));
-  if (i2 >= 0 && (states[i2].flags & EK_PHYS2D_BODY_DYNAMIC_FLAG)) _mm_storeu_ps(&states[i2].linear_velocity.x, _mm256_castps256_ps128(r2));
-  if (i3 >= 0 && (states[i3].flags & EK_PHYS2D_BODY_DYNAMIC_FLAG)) _mm_storeu_ps(&states[i3].linear_velocity.x, _mm256_castps256_ps128(r3));
-  if (i4 >= 0 && (states[i4].flags & EK_PHYS2D_BODY_DYNAMIC_FLAG)) _mm_storeu_ps(&states[i4].linear_velocity.x, _mm256_extractf128_ps(r0, 1));
-  if (i5 >= 0 && (states[i5].flags & EK_PHYS2D_BODY_DYNAMIC_FLAG)) _mm_storeu_ps(&states[i5].linear_velocity.x, _mm256_extractf128_ps(r1, 1));
-  if (i6 >= 0 && (states[i6].flags & EK_PHYS2D_BODY_DYNAMIC_FLAG)) _mm_storeu_ps(&states[i6].linear_velocity.x, _mm256_extractf128_ps(r2, 1));
-  if (i7 >= 0 && (states[i7].flags & EK_PHYS2D_BODY_DYNAMIC_FLAG)) _mm_storeu_ps(&states[i7].linear_velocity.x, _mm256_extractf128_ps(r3, 1));
+  __m256 r[8] = { sw->v.x, sw->v.y, sw->w, sw->flags, sw->dp.x, sw->dp.y, sw->dq.c, sw->dq.s };
+  u32 dynamic = ek_phys2d_dynamic_lanes(sw->flags);
+  ek_phys2d_transpose8(r);
+  for (u32 k = 0u; k < 8u; k++) {
+    if (dynamic & (1u << k)) _mm256_storeu_ps(&states[indices[k] - 1].linear_velocity.x, r[k]);
+  }
 #elif defined(EK_PHYS_SIMD_SSE2)
   __m128 r0 = sw->v.x, r1 = sw->v.y, r2 = sw->w, r3 = sw->flags;
+  u32 dynamic = ek_phys2d_dynamic_lanes(sw->flags);
   _MM_TRANSPOSE4_PS(r0, r1, r2, r3);
-  s32 i0 = indices[0] - 1, i1 = indices[1] - 1, i2 = indices[2] - 1, i3 = indices[3] - 1;
-  if (i0 >= 0 && (states[i0].flags & EK_PHYS2D_BODY_DYNAMIC_FLAG)) _mm_storeu_ps(&states[i0].linear_velocity.x, r0);
-  if (i1 >= 0 && (states[i1].flags & EK_PHYS2D_BODY_DYNAMIC_FLAG)) _mm_storeu_ps(&states[i1].linear_velocity.x, r1);
-  if (i2 >= 0 && (states[i2].flags & EK_PHYS2D_BODY_DYNAMIC_FLAG)) _mm_storeu_ps(&states[i2].linear_velocity.x, r2);
-  if (i3 >= 0 && (states[i3].flags & EK_PHYS2D_BODY_DYNAMIC_FLAG)) _mm_storeu_ps(&states[i3].linear_velocity.x, r3);
+  if (dynamic & 1u) _mm_storeu_ps(&states[indices[0] - 1].linear_velocity.x, r0);
+  if (dynamic & 2u) _mm_storeu_ps(&states[indices[1] - 1].linear_velocity.x, r1);
+  if (dynamic & 4u) _mm_storeu_ps(&states[indices[2] - 1].linear_velocity.x, r2);
+  if (dynamic & 8u) _mm_storeu_ps(&states[indices[3] - 1].linear_velocity.x, r3);
 #else
   f32 vx[4], vy[4], w[4];
   ek_fw_store(vx, sw->v.x); ek_fw_store(vy, sw->v.y); ek_fw_store(w, sw->w);
@@ -163,19 +186,16 @@ EK_PHYS_INLINE void ek_phys2d_scatter_w4(ek_phys2d_body_state_t *states, const s
 #endif
 }
 
+// Velocities only (warm starting, sampling relative velocities).
 EK_PHYS_INLINE ek_phys2d_vel_w4_t ek_phys2d_gather_vel_w4(const ek_phys2d_body_state_t *states, const s32 indices[EK_PHYS_SIMD_WIDTH]) {
 #if defined(EK_PHYS_SIMD_AVX2)
   __m128 id_a = _mm_setzero_ps();
-  s32 i0 = indices[0] - 1, i1 = indices[1] - 1, i2 = indices[2] - 1, i3 = indices[3] - 1;
-  s32 i4 = indices[4] - 1, i5 = indices[5] - 1, i6 = indices[6] - 1, i7 = indices[7] - 1;
-  __m256 a0 = _mm256_insertf128_ps(_mm256_castps128_ps256(i0 < 0 ? id_a : _mm_loadu_ps(&states[i0].linear_velocity.x)),
-                                   i4 < 0 ? id_a : _mm_loadu_ps(&states[i4].linear_velocity.x), 1);
-  __m256 a1 = _mm256_insertf128_ps(_mm256_castps128_ps256(i1 < 0 ? id_a : _mm_loadu_ps(&states[i1].linear_velocity.x)),
-                                   i5 < 0 ? id_a : _mm_loadu_ps(&states[i5].linear_velocity.x), 1);
-  __m256 a2 = _mm256_insertf128_ps(_mm256_castps128_ps256(i2 < 0 ? id_a : _mm_loadu_ps(&states[i2].linear_velocity.x)),
-                                   i6 < 0 ? id_a : _mm_loadu_ps(&states[i6].linear_velocity.x), 1);
-  __m256 a3 = _mm256_insertf128_ps(_mm256_castps128_ps256(i3 < 0 ? id_a : _mm_loadu_ps(&states[i3].linear_velocity.x)),
-                                   i7 < 0 ? id_a : _mm_loadu_ps(&states[i7].linear_velocity.x), 1);
+  __m128 l[8];
+  for (u32 k = 0u; k < 8u; k++) l[k] = indices[k] == 0 ? id_a : _mm_loadu_ps(&states[indices[k] - 1].linear_velocity.x);
+  __m256 a0 = _mm256_insertf128_ps(_mm256_castps128_ps256(l[0]), l[4], 1);
+  __m256 a1 = _mm256_insertf128_ps(_mm256_castps128_ps256(l[1]), l[5], 1);
+  __m256 a2 = _mm256_insertf128_ps(_mm256_castps128_ps256(l[2]), l[6], 1);
+  __m256 a3 = _mm256_insertf128_ps(_mm256_castps128_ps256(l[3]), l[7], 1);
   EK_AVX2_TRANSPOSE4_PS(a0, a1, a2, a3);
   return (ek_phys2d_vel_w4_t){ .v = { a0, a1 }, .w = a2, .flags = a3 };
 #elif defined(EK_PHYS_SIMD_SSE2)
@@ -203,25 +223,21 @@ EK_PHYS_INLINE ek_phys2d_vel_w4_t ek_phys2d_gather_vel_w4(const ek_phys2d_body_s
 EK_PHYS_INLINE void ek_phys2d_scatter_vel_w4(ek_phys2d_body_state_t *states, const s32 indices[EK_PHYS_SIMD_WIDTH], const ek_phys2d_vel_w4_t *sw) {
 #if defined(EK_PHYS_SIMD_AVX2)
   __m256 r0 = sw->v.x, r1 = sw->v.y, r2 = sw->w, r3 = sw->flags;
+  u32 dynamic = ek_phys2d_dynamic_lanes(sw->flags);
   EK_AVX2_TRANSPOSE4_PS(r0, r1, r2, r3);
-  s32 i0 = indices[0] - 1, i1 = indices[1] - 1, i2 = indices[2] - 1, i3 = indices[3] - 1;
-  s32 i4 = indices[4] - 1, i5 = indices[5] - 1, i6 = indices[6] - 1, i7 = indices[7] - 1;
-  if (i0 >= 0 && (states[i0].flags & EK_PHYS2D_BODY_DYNAMIC_FLAG)) _mm_storeu_ps(&states[i0].linear_velocity.x, _mm256_castps256_ps128(r0));
-  if (i1 >= 0 && (states[i1].flags & EK_PHYS2D_BODY_DYNAMIC_FLAG)) _mm_storeu_ps(&states[i1].linear_velocity.x, _mm256_castps256_ps128(r1));
-  if (i2 >= 0 && (states[i2].flags & EK_PHYS2D_BODY_DYNAMIC_FLAG)) _mm_storeu_ps(&states[i2].linear_velocity.x, _mm256_castps256_ps128(r2));
-  if (i3 >= 0 && (states[i3].flags & EK_PHYS2D_BODY_DYNAMIC_FLAG)) _mm_storeu_ps(&states[i3].linear_velocity.x, _mm256_castps256_ps128(r3));
-  if (i4 >= 0 && (states[i4].flags & EK_PHYS2D_BODY_DYNAMIC_FLAG)) _mm_storeu_ps(&states[i4].linear_velocity.x, _mm256_extractf128_ps(r0, 1));
-  if (i5 >= 0 && (states[i5].flags & EK_PHYS2D_BODY_DYNAMIC_FLAG)) _mm_storeu_ps(&states[i5].linear_velocity.x, _mm256_extractf128_ps(r1, 1));
-  if (i6 >= 0 && (states[i6].flags & EK_PHYS2D_BODY_DYNAMIC_FLAG)) _mm_storeu_ps(&states[i6].linear_velocity.x, _mm256_extractf128_ps(r2, 1));
-  if (i7 >= 0 && (states[i7].flags & EK_PHYS2D_BODY_DYNAMIC_FLAG)) _mm_storeu_ps(&states[i7].linear_velocity.x, _mm256_extractf128_ps(r3, 1));
+  __m128 l[8] = { _mm256_castps256_ps128(r0), _mm256_castps256_ps128(r1), _mm256_castps256_ps128(r2), _mm256_castps256_ps128(r3),
+                  _mm256_extractf128_ps(r0, 1), _mm256_extractf128_ps(r1, 1), _mm256_extractf128_ps(r2, 1), _mm256_extractf128_ps(r3, 1) };
+  for (u32 k = 0u; k < 8u; k++) {
+    if (dynamic & (1u << k)) _mm_storeu_ps(&states[indices[k] - 1].linear_velocity.x, l[k]);
+  }
 #elif defined(EK_PHYS_SIMD_SSE2)
   __m128 r0 = sw->v.x, r1 = sw->v.y, r2 = sw->w, r3 = sw->flags;
+  u32 dynamic = ek_phys2d_dynamic_lanes(sw->flags);
   _MM_TRANSPOSE4_PS(r0, r1, r2, r3);
-  s32 i0 = indices[0] - 1, i1 = indices[1] - 1, i2 = indices[2] - 1, i3 = indices[3] - 1;
-  if (i0 >= 0 && (states[i0].flags & EK_PHYS2D_BODY_DYNAMIC_FLAG)) _mm_storeu_ps(&states[i0].linear_velocity.x, r0);
-  if (i1 >= 0 && (states[i1].flags & EK_PHYS2D_BODY_DYNAMIC_FLAG)) _mm_storeu_ps(&states[i1].linear_velocity.x, r1);
-  if (i2 >= 0 && (states[i2].flags & EK_PHYS2D_BODY_DYNAMIC_FLAG)) _mm_storeu_ps(&states[i2].linear_velocity.x, r2);
-  if (i3 >= 0 && (states[i3].flags & EK_PHYS2D_BODY_DYNAMIC_FLAG)) _mm_storeu_ps(&states[i3].linear_velocity.x, r3);
+  if (dynamic & 1u) _mm_storeu_ps(&states[indices[0] - 1].linear_velocity.x, r0);
+  if (dynamic & 2u) _mm_storeu_ps(&states[indices[1] - 1].linear_velocity.x, r1);
+  if (dynamic & 4u) _mm_storeu_ps(&states[indices[2] - 1].linear_velocity.x, r2);
+  if (dynamic & 8u) _mm_storeu_ps(&states[indices[3] - 1].linear_velocity.x, r3);
 #else
   f32 vx[4], vy[4], w[4];
   ek_fw_store(vx, sw->v.x); ek_fw_store(vy, sw->v.y); ek_fw_store(w, sw->w);
@@ -236,152 +252,173 @@ EK_PHYS_INLINE void ek_phys2d_scatter_vel_w4(ek_phys2d_body_state_t *states, con
 #endif
 }
 
+// The eight floats from anchor_a of manifold point p in each lane's contact (anchor a, anchor b, separation, normal
+// and tangent impulses, total normal impulse), as wide values in that order.
+_Static_assert(offsetof(ek_phys2d_manifold_point_t, anchor_b) == offsetof(ek_phys2d_manifold_point_t, anchor_a) + 8, "point layout");
+_Static_assert(offsetof(ek_phys2d_manifold_point_t, separation) == offsetof(ek_phys2d_manifold_point_t, anchor_a) + 16, "point layout");
+_Static_assert(offsetof(ek_phys2d_manifold_point_t, normal_impulse) == offsetof(ek_phys2d_manifold_point_t, anchor_a) + 20, "point layout");
+_Static_assert(offsetof(ek_phys2d_manifold_point_t, tangent_impulse) == offsetof(ek_phys2d_manifold_point_t, anchor_a) + 24, "point layout");
+_Static_assert(offsetof(ek_phys2d_manifold_point_t, total_normal_impulse) == offsetof(ek_phys2d_manifold_point_t, anchor_a) + 28, "point layout");
+
+EK_PHYS_INLINE void ek_phys2d_gather_points_w4(const ek_phys2d_contact_sim_t *const lanes[EK_PHYS_SIMD_WIDTH], u32 p, ek_fw_t out[8]) {
+#if defined(EK_PHYS_SIMD_AVX2)
+  for (u32 k = 0u; k < 8u; k++) out[k] = _mm256_loadu_ps(&lanes[k]->manifold.points[p].anchor_a.x);
+  ek_phys2d_transpose8(out);
+#elif defined(EK_PHYS_SIMD_SSE2)
+  __m128 a0 = _mm_loadu_ps(&lanes[0]->manifold.points[p].anchor_a.x), b0 = _mm_loadu_ps(&lanes[0]->manifold.points[p].separation);
+  __m128 a1 = _mm_loadu_ps(&lanes[1]->manifold.points[p].anchor_a.x), b1 = _mm_loadu_ps(&lanes[1]->manifold.points[p].separation);
+  __m128 a2 = _mm_loadu_ps(&lanes[2]->manifold.points[p].anchor_a.x), b2 = _mm_loadu_ps(&lanes[2]->manifold.points[p].separation);
+  __m128 a3 = _mm_loadu_ps(&lanes[3]->manifold.points[p].anchor_a.x), b3 = _mm_loadu_ps(&lanes[3]->manifold.points[p].separation);
+  _MM_TRANSPOSE4_PS(a0, a1, a2, a3);
+  _MM_TRANSPOSE4_PS(b0, b1, b2, b3);
+  out[0] = a0; out[1] = a1; out[2] = a2; out[3] = a3;
+  out[4] = b0; out[5] = b1; out[6] = b2; out[7] = b3;
+#else
+  f32 v[8][EK_PHYS_SIMD_WIDTH];
+  for (u32 k = 0u; k < EK_PHYS_SIMD_WIDTH; k++) {
+    const ek_phys2d_manifold_point_t *mp = &lanes[k]->manifold.points[p];
+    v[0][k] = mp->anchor_a.x; v[1][k] = mp->anchor_a.y; v[2][k] = mp->anchor_b.x; v[3][k] = mp->anchor_b.y;
+    v[4][k] = mp->separation; v[5][k] = mp->normal_impulse; v[6][k] = mp->tangent_impulse; v[7][k] = mp->total_normal_impulse;
+  }
+  for (u32 r = 0u; r < 8u; r++) out[r] = ek_fw_load(v[r]);
+#endif
+}
+
+
 // ---------------------------------------------------------------------------
 // 4-Wide Contact Prepare / WarmStart / Push / Solve / Restitution / Store
 
-// Box2D's contact_solver_wide.inl, operation for operation (so results match it bit for bit).
+// Lanes past a color's last contact read this one: zero masses, so they do nothing.
+static const ek_phys2d_contact_sim_t ek_phys2d_zero_contact_sim;
+
+// One wide value from a field of each lane's contact.
+#define EK_PHYS2D_LANES_W4(dst, expr)                                                       \
+  do {                                                                                      \
+    f32 lanes_v_[EK_PHYS_SIMD_WIDTH];                                                       \
+    for (u32 lane_k_ = 0u; lane_k_ < EK_PHYS_SIMD_WIDTH; lane_k_++) lanes_v_[lane_k_] = (f32)(lanes[lane_k_]->expr); \
+    (dst) = ek_fw_load(lanes_v_);                                                           \
+  } while (0)
+
+// The effective mass along a direction: 1 / (mA + mB + iA rA^2 + iB rB^2), zero where that is not positive.
+EK_PHYS_INLINE ek_fw_t ek_phys2d_effective_mass_w4(const ek_phys2d_contact_w4_t *c, ek_fw_t ra, ek_fw_t rb) {
+  ek_fw_t k = ek_fw_add(c->inv_mass_a, c->inv_mass_b);
+  k = ek_fw_mul_add(k, c->inv_ia, ek_fw_mul(ra, ra));
+  k = ek_fw_mul_add(k, c->inv_ib, ek_fw_mul(rb, rb));
+  return ek_fw_select(ek_fw_gt(k, ek_fw_zero()), ek_fw_div(ek_fw_splat(1.0f), k), ek_fw_zero());
+}
+
 static void ek_phys2d_prepare_contacts_w4(const ek_phys2d_world_t *w, ek_phys2d_contact_sim_t *sims, u32 sim_count,
                                       ek_phys2d_contact_w4_t *wide, u32 wide_start, u32 wide_count,
-                                      const ek_phys2d_body_state_t *states, ek_phys_softness_t contact_soft,
-                                      ek_phys_softness_t static_soft, sp_atomic_u32_t *any_restitution) {
-  f32 warm_scale = w->enable_warm_starting ? 1.0f : 0.0f;
+                                      const ek_phys2d_body_state_t *states, sp_atomic_u32_t *any_restitution) {
+  ek_fw_t zero = ek_fw_zero();
+  ek_fw_t warm = ek_fw_splat(w->enable_warm_starting ? 1.0f : 0.0f);
   f32 toi_sep_floor = EK_PHYS2D_TOI_RIGID_SEP(w->length_units_per_meter);
-  f32 toi_sep_limit = EK_PHYS2D_TOI_RIGID_SEP_LIMIT(w->length_units_per_meter);
+  ek_fw_t toi_sep_limit = ek_fw_splat(EK_PHYS2D_TOI_RIGID_SEP_LIMIT(w->length_units_per_meter));
   bool any_rest = false;
 
   for (u32 wi = wide_start; wi < wide_start + wide_count; wi++) {
     ek_phys2d_contact_w4_t *c = wide + wi;
-    for (u32 k = 0u; k < EK_PHYS_SIMD_WIDTH; k++) { c->index_a[k] = 0; c->index_b[k] = 0; }
-    c->total_normal_impulse1 = ek_fw_zero();
-    c->total_normal_impulse2 = ek_fw_zero();
-    c->rest_impulse1 = ek_fw_zero();
-    c->rest_impulse2 = ek_fw_zero();
-
-    f32 inv_ma[EK_PHYS_SIMD_WIDTH] = { 0 }, inv_mb[EK_PHYS_SIMD_WIDTH] = { 0 }, inv_ia[EK_PHYS_SIMD_WIDTH] = { 0 }, inv_ib[EK_PHYS_SIMD_WIDTH] = { 0 };
-    f32 nx[EK_PHYS_SIMD_WIDTH] = { 0 }, ny[EK_PHYS_SIMD_WIDTH] = { 0 };
-    f32 fric[EK_PHYS_SIMD_WIDTH] = { 0 }, tspeed[EK_PHYS_SIMD_WIDTH] = { 0 }, rres[EK_PHYS_SIMD_WIDTH] = { 0 }, rimp[EK_PHYS_SIMD_WIDTH] = { 0 };
-    f32 br[EK_PHYS_SIMD_WIDTH] = { 0 }, ms[EK_PHYS_SIMD_WIDTH] = { 0 }, is[EK_PHYS_SIMD_WIDTH] = { 0 };
-    f32 ax[2][EK_PHYS_SIMD_WIDTH] = { { 0 } }, ay[2][EK_PHYS_SIMD_WIDTH] = { { 0 } }, bx[2][EK_PHYS_SIMD_WIDTH] = { { 0 } }, by[2][EK_PHYS_SIMD_WIDTH] = { { 0 } };
-    f32 nm[2][EK_PHYS_SIMD_WIDTH] = { { 0 } }, tm[2][EK_PHYS_SIMD_WIDTH] = { { 0 } }, bs[2][EK_PHYS_SIMD_WIDTH] = { { 0 } };
-    f32 ni[2][EK_PHYS_SIMD_WIDTH] = { { 0 } }, ti[2][EK_PHYS_SIMD_WIDTH] = { { 0 } }, rv[2][EK_PHYS_SIMD_WIDTH] = { { 0 } };
-    f32 rest[EK_PHYS_SIMD_WIDTH] = { 0 };
-    bool sample = false;
-
+    const ek_phys2d_contact_sim_t *lanes[EK_PHYS_SIMD_WIDTH];
+    u32 flags = 0u;
     u32 base = wi * EK_PHYS_SIMD_WIDTH;
     for (u32 lane = 0u; lane < EK_PHYS_SIMD_WIDTH; lane++) {
       u32 si = base + lane;
-      if (si >= sim_count) continue;
-      ek_phys2d_contact_sim_t *cs = sims + si;
-      if ((cs->sim_flags & EK_PHYS2D_SIM_ENABLE_HIT_EVENT) || cs->restitution > 0.0f) sample = true;
+      if (si < sim_count) {
+        const ek_phys2d_contact_sim_t *cs = sims + si;
+        lanes[lane] = cs;
+        c->index_a[lane] = ek_phys2d_decode_awake_idx(cs->encoded_body_sim_a) + 1;
+        c->index_b[lane] = ek_phys2d_decode_awake_idx(cs->encoded_body_sim_b) + 1;
+        flags |= cs->sim_flags;
+      } else {
+        lanes[lane] = &ek_phys2d_zero_contact_sim;
+        c->index_a[lane] = 0;
+        c->index_b[lane] = 0;
+      }
     }
 
-    for (u32 lane = 0u; lane < EK_PHYS_SIMD_WIDTH; lane++) {
-      u32 si = base + lane;
-      if (si >= sim_count) continue;
-      ek_phys2d_contact_sim_t *cs = sims + si;
-      ek_phys2d_manifold_t *m = &cs->manifold;
+    EK_PHYS2D_LANES_W4(c->inv_mass_a, inv_mass_a);
+    EK_PHYS2D_LANES_W4(c->inv_mass_b, inv_mass_b);
+    EK_PHYS2D_LANES_W4(c->inv_ia, inv_ia);
+    EK_PHYS2D_LANES_W4(c->inv_ib, inv_ib);
+    EK_PHYS2D_LANES_W4(c->normal_x, manifold.normal.x);
+    EK_PHYS2D_LANES_W4(c->normal_y, manifold.normal.y);
+    EK_PHYS2D_LANES_W4(c->friction, friction);
+    EK_PHYS2D_LANES_W4(c->tangent_speed, tangent_speed);
+    EK_PHYS2D_LANES_W4(c->rolling_resistance, rolling_resistance);
+    EK_PHYS2D_LANES_W4(c->rolling_impulse, manifold.rolling_impulse);
+    c->rolling_impulse = ek_fw_mul(warm, c->rolling_impulse);
+    EK_PHYS2D_LANES_W4(c->restitution, restitution);
+    ek_fw_t point_count;
+    EK_PHYS2D_LANES_W4(point_count, manifold.point_count);
+    ek_fw_t two_points = ek_fw_gt(point_count, ek_fw_splat(1.0f));
 
-      s32 idx_a = ek_phys2d_decode_awake_idx(cs->encoded_body_sim_a);
-      s32 idx_b = ek_phys2d_decode_awake_idx(cs->encoded_body_sim_b);
-      c->index_a[lane] = idx_a + 1;
-      c->index_b[lane] = idx_b + 1;
+    // Separation tweak to make contacts more rigid after a time of impact.
+    bool had_toi = (flags & EK_PHYS2D_SIM_HAD_TOI) != 0u;
+    ek_fw_t sep_floor = ek_fw_splat(-FLT_MAX);
+    if (had_toi) {
+      EK_PHYS2D_LANES_W4(sep_floor, sim_flags & EK_PHYS2D_SIM_HAD_TOI ? toi_sep_floor : -FLT_MAX);
+    }
 
-      f32 mA = cs->inv_mass_a, iA = cs->inv_ia;
-      f32 mB = cs->inv_mass_b, iB = cs->inv_ib;
-      inv_ma[lane] = mA; inv_mb[lane] = mB;
-      inv_ia[lane] = iA; inv_ib[lane] = iB;
-
-      ek_vec2_t normal = m->normal;
-      ek_vec2_t tangent = ek_phys2d_right_perp(normal);
-      nx[lane] = normal.x; ny[lane] = normal.y;
-      fric[lane] = cs->friction;
-      tspeed[lane] = cs->tangent_speed;
-      rres[lane] = cs->rolling_resistance;
-      rimp[lane] = warm_scale * m->rolling_impulse;
-      rest[lane] = cs->restitution;
-      if (cs->restitution > 0.0f) any_rest = true;
-
-      // Static softness when either body is static (no awake index).
-      ek_phys_softness_t soft = (idx_a == EK_PHYS2D_NULL_INDEX || idx_b == EK_PHYS2D_NULL_INDEX) ? static_soft : contact_soft;
-      br[lane] = soft.bias_rate;
-      ms[lane] = soft.mass_scale;
-      is[lane] = soft.impulse_scale;
-
-      // Separation tweak to make contacts more rigid after a TOI event.
-      f32 sep_floor = (cs->sim_flags & EK_PHYS2D_SIM_HAD_TOI) ? toi_sep_floor : -FLT_MAX;
-
-      ek_vec2_t vA = { 0.0f, 0.0f }, vB = { 0.0f, 0.0f };
-      f32 wA = 0.0f, wB = 0.0f;
-      if (sample) {
-        if (idx_a >= 0) { vA = states[idx_a].linear_velocity; wA = states[idx_a].angular_velocity; }
-        if (idx_b >= 0) { vB = states[idx_b].linear_velocity; wB = states[idx_b].angular_velocity; }
+    ek_v2w_t n = { c->normal_x, c->normal_y };
+    ek_v2w_t t = { n.y, ek_fw_neg(n.x) };
+    ek_fw_t m[2][8];
+    for (u32 p = 0u; p < 2u; p++) {
+      ek_phys2d_gather_points_w4(lanes, p, m[p]);
+      ek_v2w_t rA = { m[p][0], m[p][1] }, rB = { m[p][2], m[p][3] };
+      ek_fw_t sep = m[p][4];
+      if (had_toi) sep = ek_fw_select(ek_fw_gt(sep, toi_sep_limit), ek_fw_max(sep, sep_floor), sep);
+      ek_fw_t offset = ek_phys2d_dot_w4((ek_v2w_t){ ek_fw_sub(rB.x, rA.x), ek_fw_sub(rB.y, rA.y) }, n);
+      ek_fw_t base_sep = ek_fw_sub(sep, offset);
+      ek_fw_t nm = ek_phys2d_effective_mass_w4(c, ek_phys2d_cross_w4(rA, n), ek_phys2d_cross_w4(rB, n));
+      ek_fw_t tm = ek_phys2d_effective_mass_w4(c, ek_phys2d_cross_w4(rA, t), ek_phys2d_cross_w4(rB, t));
+      if (p == 0u) {
+        c->anchor_a1_x = rA.x; c->anchor_a1_y = rA.y; c->anchor_b1_x = rB.x; c->anchor_b1_y = rB.y;
+        c->base_sep1 = base_sep;
+        c->normal_impulse1 = ek_fw_mul(warm, m[p][5]);
+        c->tangent_impulse1 = ek_fw_mul(warm, m[p][6]);
+        c->normal_mass1 = nm;
+        c->tangent_mass1 = tm;
+      } else {
+        c->anchor_a2_x = rA.x; c->anchor_a2_y = rA.y; c->anchor_b2_x = rB.x; c->anchor_b2_y = rB.y;
+        c->base_sep2 = base_sep;
+        c->normal_impulse2 = ek_fw_mul(warm, m[p][5]);
+        c->tangent_impulse2 = ek_fw_mul(warm, m[p][6]);
+        c->normal_mass2 = ek_fw_select(two_points, nm, zero); // zero effective mass on lanes with one point
+        c->tangent_mass2 = ek_fw_select(two_points, tm, zero);
       }
+    }
+    c->total_normal_impulse1 = zero; c->total_normal_impulse2 = zero;
+    c->rest_impulse1 = zero; c->rest_impulse2 = zero;
+    c->rel_vel1 = zero; c->rel_vel2 = zero;
 
-      // Box2D gathers both manifold points (the manifold is zeroed past its point count).
+    // Relative normal velocities at the points, for restitution and hit events.
+    bool have_rest = ek_fw_any_gt_zero(c->restitution);
+    any_rest = any_rest || have_rest;
+    if ((flags & EK_PHYS2D_SIM_ENABLE_HIT_EVENT) || have_rest) {
+      ek_phys2d_vel_w4_t bA = ek_phys2d_gather_vel_w4(states, c->index_a);
+      ek_phys2d_vel_w4_t bB = ek_phys2d_gather_vel_w4(states, c->index_b);
       for (u32 p = 0u; p < 2u; p++) {
-        ek_phys2d_manifold_point_t *mp = &m->points[p];
-        ek_vec2_t rA = mp->anchor_a, rB = mp->anchor_b;
-        ax[p][lane] = rA.x; ay[p][lane] = rA.y;
-        bx[p][lane] = rB.x; by[p][lane] = rB.y;
-        f32 sep = mp->separation;
-        if (sep > toi_sep_limit) sep = ek_phys_maxf(sep, sep_floor);
-        f32 offset = (rB.x - rA.x) * normal.x + (rB.y - rA.y) * normal.y;
-        bs[p][lane] = sep - offset;
-        ni[p][lane] = warm_scale * mp->normal_impulse;
-        ti[p][lane] = warm_scale * mp->tangent_impulse;
-
-        f32 rnA = rA.x * normal.y - rA.y * normal.x;
-        f32 rnB = rB.x * normal.y - rB.y * normal.x;
-        f32 k = mA + mB;
-        k = k + iA * (rnA * rnA);
-        k = k + iB * (rnB * rnB);
-        nm[p][lane] = k > 0.0f ? 1.0f / k : 0.0f;
-
-        f32 rtA = rA.x * tangent.y - rA.y * tangent.x;
-        f32 rtB = rB.x * tangent.y - rB.y * tangent.x;
-        k = mA + mB;
-        k = k + iA * (rtA * rtA);
-        k = k + iB * (rtB * rtB);
-        tm[p][lane] = k > 0.0f ? 1.0f / k : 0.0f;
-
-        if (sample) {
-          // Relative normal velocity at the contact (restitution and hit events).
-          f32 dvx = (vB.x - wB * rB.y) - (vA.x - wA * rA.y);
-          f32 dvy = (vB.y + wB * rB.x) - (vA.y + wA * rA.x);
-          f32 vn = dvx * normal.x + dvy * normal.y;
-          rv[p][lane] = vn;
-          if (m->point_count > p) mp->normal_velocity = vn;
+        ek_v2w_t rA = { m[p][0], m[p][1] }, rB = { m[p][2], m[p][3] };
+        ek_fw_t dvx = ek_fw_sub(ek_fw_sub(bB.v.x, ek_fw_mul(bB.w, rB.y)), ek_fw_sub(bA.v.x, ek_fw_mul(bA.w, rA.y)));
+        ek_fw_t dvy = ek_fw_sub(ek_fw_add(bB.v.y, ek_fw_mul(bB.w, rB.x)), ek_fw_add(bA.v.y, ek_fw_mul(bA.w, rA.x)));
+        ek_fw_t vn = ek_fw_add(ek_fw_mul(dvx, n.x), ek_fw_mul(dvy, n.y));
+        if (p == 0u) c->rel_vel1 = vn;
+        else c->rel_vel2 = vn;
+        f32 vns[EK_PHYS_SIMD_WIDTH];
+        ek_fw_store(vns, vn);
+        for (u32 lane = 0u; lane < EK_PHYS_SIMD_WIDTH; lane++) {
+          if (base + lane < sim_count && sims[base + lane].manifold.point_count > p) {
+            sims[base + lane].manifold.points[p].normal_velocity = vns[lane];
+          }
         }
       }
-      // Zero effective mass on lanes with only one point.
-      if (m->point_count < 2u) { nm[1][lane] = 0.0f; tm[1][lane] = 0.0f; }
     }
-
-    c->inv_mass_a = ek_fw_load(inv_ma); c->inv_mass_b = ek_fw_load(inv_mb);
-    c->inv_ia = ek_fw_load(inv_ia);     c->inv_ib = ek_fw_load(inv_ib);
-    c->normal_x = ek_fw_load(nx);       c->normal_y = ek_fw_load(ny);
-    c->friction = ek_fw_load(fric);     c->tangent_speed = ek_fw_load(tspeed);
-    c->rolling_resistance = ek_fw_load(rres);
-    c->rolling_impulse = ek_fw_load(rimp);
-    c->bias_rate = ek_fw_load(br);
-    c->mass_scale = ek_fw_load(ms);
-    c->impulse_scale = ek_fw_load(is);
-    c->anchor_a1_x = ek_fw_load(ax[0]);  c->anchor_a1_y = ek_fw_load(ay[0]);
-    c->anchor_b1_x = ek_fw_load(bx[0]);  c->anchor_b1_y = ek_fw_load(by[0]);
-    c->normal_mass1 = ek_fw_load(nm[0]); c->tangent_mass1 = ek_fw_load(tm[0]);
-    c->base_sep1 = ek_fw_load(bs[0]);
-    c->normal_impulse1 = ek_fw_load(ni[0]); c->tangent_impulse1 = ek_fw_load(ti[0]);
-    c->anchor_a2_x = ek_fw_load(ax[1]);  c->anchor_a2_y = ek_fw_load(ay[1]);
-    c->anchor_b2_x = ek_fw_load(bx[1]);  c->anchor_b2_y = ek_fw_load(by[1]);
-    c->normal_mass2 = ek_fw_load(nm[1]); c->tangent_mass2 = ek_fw_load(tm[1]);
-    c->base_sep2 = ek_fw_load(bs[1]);
-    c->normal_impulse2 = ek_fw_load(ni[1]); c->tangent_impulse2 = ek_fw_load(ti[1]);
-    c->restitution = ek_fw_load(rest);
-    c->rel_vel1 = ek_fw_load(rv[0]);     c->rel_vel2 = ek_fw_load(rv[1]);
   }
 
   if (any_rest) sp_atomic_u32_store(any_restitution, 1u, SP_ATOMIC_RELAXED);
 }
+
+#undef EK_PHYS2D_LANES_W4
 
 // Current separation of a point from its fixed anchors and the bodies' substep motion.
 EK_PHYS_INLINE ek_fw_t ek_phys2d_current_sep_w4(const ek_phys2d_state_w4_t *bA, const ek_phys2d_state_w4_t *bB, ek_v2w_t dp, ek_v2w_t n,
@@ -427,18 +464,27 @@ static void ek_phys2d_warm_start_w4(ek_phys2d_contact_w4_t *wide, u32 start, u32
 
 // Push: the normal constraint only, soft (overlap bias limited by the contact speed) or speculative.
 static void ek_phys2d_push_contacts_w4(ek_phys2d_contact_w4_t *wide, u32 start, u32 count, ek_phys2d_body_state_t *states,
-                                   f32 inv_h, f32 contact_speed) {
+                                   f32 inv_h, f32 contact_speed, ek_phys_softness_t contact_soft,
+                                   ek_phys_softness_t static_soft) {
   ek_fw_t zero = ek_fw_zero();
   ek_fw_t one = ek_fw_splat(1.0f);
   ek_fw_t v_inv_h = ek_fw_splat(inv_h);
   ek_fw_t neg_speed = ek_fw_splat(-contact_speed);
+  // Contacts with a static body are stiffer.
+  ek_fw_t dyn_bias = ek_fw_splat(contact_soft.mass_scale * contact_soft.bias_rate);
+  ek_fw_t dyn_mass = ek_fw_splat(contact_soft.mass_scale), dyn_imp = ek_fw_splat(contact_soft.impulse_scale);
+  ek_fw_t sta_bias = ek_fw_splat(static_soft.mass_scale * static_soft.bias_rate);
+  ek_fw_t sta_mass = ek_fw_splat(static_soft.mass_scale), sta_imp = ek_fw_splat(static_soft.impulse_scale);
 
   for (u32 i = start; i < start + count; i++) {
     ek_phys2d_contact_w4_t *c = wide + i;
     ek_phys2d_state_w4_t bA = ek_phys2d_gather_w4(states, c->index_a);
     ek_phys2d_state_w4_t bB = ek_phys2d_gather_w4(states, c->index_b);
 
-    ek_fw_t bias_rate = ek_fw_mul(c->mass_scale, c->bias_rate);
+    ek_fw_t is_static = ek_phys2d_static_lanes(c->index_a, c->index_b);
+    ek_fw_t bias_rate = ek_fw_select(is_static, sta_bias, dyn_bias);
+    ek_fw_t mass_scale = ek_fw_select(is_static, sta_mass, dyn_mass);
+    ek_fw_t impulse_scale = ek_fw_select(is_static, sta_imp, dyn_imp);
     ek_v2w_t n = { c->normal_x, c->normal_y };
     ek_v2w_t dp = { ek_fw_sub(bB.dp.x, bA.dp.x), ek_fw_sub(bB.dp.y, bA.dp.y) };
     ek_v2w_t rA1 = { c->anchor_a1_x, c->anchor_a1_y }, rB1 = { c->anchor_b1_x, c->anchor_b1_y };
@@ -450,16 +496,16 @@ static void ek_phys2d_push_contacts_w4(ek_phys2d_contact_w4_t *wide, u32 start, 
       ek_fw_t separated = ek_fw_gt(s, zero);
       ek_fw_t overlap = ek_fw_max(ek_fw_mul(bias_rate, s), neg_speed);
       bias1 = ek_fw_select(separated, ek_fw_mul(s, v_inv_h), overlap);
-      mscale1 = ek_fw_select(separated, one, c->mass_scale);
-      iscale1 = ek_fw_select(separated, zero, c->impulse_scale);
+      mscale1 = ek_fw_select(separated, one, mass_scale);
+      iscale1 = ek_fw_select(separated, zero, impulse_scale);
     }
     {
       ek_fw_t s = ek_phys2d_current_sep_w4(&bA, &bB, dp, n, rA2, rB2, c->base_sep2);
       ek_fw_t separated = ek_fw_gt(s, zero);
       ek_fw_t overlap = ek_fw_max(ek_fw_mul(bias_rate, s), neg_speed);
       bias2 = ek_fw_select(separated, ek_fw_mul(s, v_inv_h), overlap);
-      mscale2 = ek_fw_select(separated, one, c->mass_scale);
-      iscale2 = ek_fw_select(separated, zero, c->impulse_scale);
+      mscale2 = ek_fw_select(separated, one, mass_scale);
+      iscale2 = ek_fw_select(separated, zero, impulse_scale);
     }
 
     ek_fw_t rnA1 = ek_phys2d_cross_w4(rA1, n), rnB1 = ek_phys2d_cross_w4(rB1, n);
@@ -848,7 +894,7 @@ static void ek_phys2d_warm_start_overflow(ek_phys2d_graph_color_t *col, ek_phys2
   }
 }
 
-// The overflow color: Box2D's scalar contact solver (contact_solver.c), operation for operation.
+// The overflow color: the scalar contact solver, operation for operation as the wide one (same bits).
 static void ek_phys2d_push_overflow(ek_phys2d_graph_color_t *col, ek_phys2d_body_state_t *states, f32 inv_h, f32 contact_speed) {
   u32 n = col->contact_sims.count;
   ek_phys2d_contact_constraint_t *cons = col->overflow_constraints;

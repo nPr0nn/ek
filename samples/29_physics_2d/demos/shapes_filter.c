@@ -1,5 +1,5 @@
-// Shapes / Filter: three players on teams; collision bits decide who collides with whom. (Box2D's panel returns
-// early, so only player 1's checkboxes show: the same here.)
+// Shapes / Filter: three players on teams; collision bits decide who collides with whom (only player 1's
+// checkboxes show).
 enum { FILTER_GROUND = 0x1, FILTER_TEAM1 = 0x2, FILTER_TEAM2 = 0x4, FILTER_TEAM3 = 0x8 };
 
 typedef struct {

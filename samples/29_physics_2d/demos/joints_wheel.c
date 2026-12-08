@@ -53,7 +53,7 @@ static bool wheel_visible(const demo_ctx_t *c, u32 param) {
   return true;
 }
 
-// Box2D's sample doesn't wake the bodies here
+// The bodies aren't woken here
 static void wheel_changed(demo_ctx_t *c, u32 param) {
   wheel_t *s = DEMO_STATE(wheel_t, c);
   ek_phys2d_world_t *w = c->world;

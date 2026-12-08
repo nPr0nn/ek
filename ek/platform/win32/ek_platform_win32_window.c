@@ -787,7 +787,8 @@ ek_window_state_t ek_platform_window_state(ek_platform_t *p) {
 
 u32 ek_platform_window_caps(ek_platform_t *p) {
   return p->win ? EK_WINDOW_CAP_POSITION | EK_WINDOW_CAP_UNDECORATED | EK_WINDOW_CAP_TRANSPARENT |
-                  EK_WINDOW_CAP_ALWAYS_ON_TOP | EK_WINDOW_CAP_HIDDEN | EK_WINDOW_CAP_OPACITY | EK_WINDOW_CAP_ICON
+                  EK_WINDOW_CAP_ALWAYS_ON_TOP | EK_WINDOW_CAP_HIDDEN | EK_WINDOW_CAP_OPACITY | EK_WINDOW_CAP_ICON |
+                  EK_WINDOW_CAP_DRAG
                 : 0;
 }
 
@@ -1065,6 +1066,26 @@ void ek_platform_window_set_opacity(ek_platform_t *p, f32 opacity) {
     SetWindowLongW(w->hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED);
     SetLayeredWindowAttributes(w->hwnd, 0, (BYTE)(opacity * 255.0f + 0.5f), LWA_ALPHA);
   }
+}
+
+// The system's move loop, as a title bar starts it: SendMessage returns when the button comes up. The loop takes the
+// release, so we make one.
+bool ek_platform_window_drag(ek_platform_t *p) {
+  ek_win32_window_t *w = p->win;
+  if (!w || !(GetKeyState(VK_LBUTTON) & 0x8000)) return false;
+  POINT at;
+  if (!GetCursorPos(&at)) return false;
+  ReleaseCapture();
+  SendMessageW(w->hwnd, WM_NCLBUTTONDOWN, HTCAPTION, MAKELPARAM(at.x, at.y));
+  ek_event_push(&w->pending, (ek_event_t){ .type = EK_EVENT_MOUSE_UP,
+                                           .mouse = { .x = w->mouse_x, .y = w->mouse_y, .button = EK_MOUSE_LEFT } });
+  return true;
+}
+
+// Not yet (EK_WINDOW_CAP_INPUT_REGION is missing): a transparent window here composes through DWM, and the click-
+// through styles (WS_EX_LAYERED | WS_EX_TRANSPARENT) would take its swapchain's alpha away.
+void ek_platform_window_set_input_region(ek_platform_t *p, const ek_window_rect_t *rects, u32 count) {
+  (void)p, (void)rects, (void)count;
 }
 
 void ek_platform_window_focus(ek_platform_t *p) {

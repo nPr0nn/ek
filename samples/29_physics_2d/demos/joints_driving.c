@@ -15,7 +15,7 @@ static void driving_create(demo_ctx_t *c) {
   {
     ek_vec2_t points[25];
     s32 count = 24;
-    // the chain is wound clockwise, as Box2D's: filled from the end
+    // the chain is wound clockwise: filled from the end
     points[count--] = (ek_vec2_t){ -20.0f, -20.0f };
     points[count--] = (ek_vec2_t){ -20.0f, 0.0f };
     points[count--] = (ek_vec2_t){ 20.0f, 0.0f };

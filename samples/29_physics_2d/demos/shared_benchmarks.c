@@ -1,7 +1,5 @@
-// Box2D's shared benchmark scenes (shared/benchmarks.c), the ones its samples show: each builds a world the
-// Benchmark demos run. Box2D keeps their data in globals; here it is the demo's state. Sizes follow Box2D's debug
-// build in ek's dev builds (EK_DEV) and its release build otherwise, as its NDEBUG does. Box2D's tree cast and tile
-// world benchmarks have no sample and are left out.
+// Benchmark scenes: each builds a world the Benchmark demos run; their data is the demo's state. Sizes are small in
+// dev builds (EK_DEV) and full in release builds.
 
 #ifdef EK_DEV
 #define BENCHMARK_DEBUG 1
@@ -274,7 +272,7 @@ static void bench_tumbler(ek_phys2d_world_t *w) {
 
 // A kinematic drum with paddles churning small boxes, hit events on: pairs change constantly
 static void bench_washer(ek_phys2d_world_t *w) {
-  ek_phys2d_body_create(w, &(ek_phys2d_body_desc_t){ 0 }); // Box2D's ground, unused while the drum is kinematic
+  ek_phys2d_body_create(w, &(ek_phys2d_body_desc_t){ 0 }); // a ground body, unused while the drum is kinematic
   {
     const f32 motor_speed = 25.0f;
     ek_phys2d_body_h body = ek_phys2d_body_create(w, &(ek_phys2d_body_desc_t){
@@ -535,8 +533,8 @@ static void bench_queries(ek_phys2d_world_t *w, query_data_t *d) {
     ek_phys2d_shape_create_segment(w, ground, &sd, &(ek_phys2d_segment_t){ { pile_x - 10.0f, pile_y }, { pile_x + 50.0f, pile_y } });
   }
   {
-    // Static sensors in the pile. Box2D leaves their events off; ek turns a sensor's on when it is made, and these
-    // touching ones would see each other
+    // Static sensors in the pile, with their events off: a sensor's are on when it is made, and these touching ones
+    // would see each other
     ek_phys2d_polygon_t sensor_box = ek_phys2d_poly_square(2.0f);
     for (s32 i = 0; i < 8; ++i) {
       bd.position = (ek_vec2_t){ pile_x + 4.0f * (f32)i, pile_y + 2.0f };
@@ -629,7 +627,7 @@ static s32 bench_queries_step(ek_phys2d_world_t *w, query_data_t *d) {
     for (s32 i = 0; i < QUERY_COUNT; ++i) {
       s32 overlap_count = 0;
       ek_vec2_t o = d->origins[i];
-      ek_phys2d_aabb_t box = { { o.x + -5.0f, o.y + -5.0f }, { o.x + 5.0f, o.y + 5.0f } }; // Box2D's box about the origin
+      ek_phys2d_aabb_t box = { { o.x + -5.0f, o.y + -5.0f }, { o.x + 5.0f, o.y + 5.0f } }; // the box about the origin
       ek_phys2d_tree_stats_t overlap = ek_phys2d_world_overlap_aabb(w, box, filter, bench_query_overlap_count, &overlap_count);
       stats.node_visits += overlap.node_visits;
       stats.leaf_visits += overlap.leaf_visits;

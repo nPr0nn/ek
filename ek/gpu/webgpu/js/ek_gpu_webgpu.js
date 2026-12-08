@@ -27,11 +27,12 @@ const INDEX = ['uint32', 'uint16'];
 /** EK_GPU_GLOBAL_BUFFERS: group 0 bindings 3 and 4. */
 const GLOBALS = 2;
 /**
- * EK_GPU_TEXTURE_SLOTS: group 1 holds this many textures (bindings 0..7) and
- * samplers (8..15), then a depth texture (16) and a comparison sampler (17).
+ * EK_GPU_TEXTURE_SLOTS: group 1 holds this many textures (bindings 0..7) then a
+ * depth texture (8); group 2 their samplers (0..7) then a comparison sampler (8).
+ * Textures and samplers in groups of their own, as Shokado places them.
  */
 const SLOTS = 8;
-const DEPTH_BINDING = 2 * SLOTS;
+const DEPTH_BINDING = SLOTS;
 /** @type {GPUAddressMode[]} by ek_gpu_wrap_t */
 const WRAP = ['clamp-to-edge', 'repeat', 'mirror-repeat'];
 /**
@@ -191,18 +192,24 @@ export async function createGpu(canvas) {
   let defaultDepthView = null;
   /** @type {GPUSampler | null} */
   let defaultCompare = null;
-  // Group 1 bind groups by their 16 slots, dropped whenever a texture or a
-  // sampler goes away.
+  // Group 1 bind groups by their 9 textures, group 2 by their 9 samplers, dropped
+  // whenever a texture or a sampler goes away.
   /** @type {Map<string, GPUBindGroup>} */
   const textureGroups = new Map();
+  /** @type {Map<string, GPUBindGroup>} */
+  const samplerGroups = new Map();
   /** @type {(GPUSampler | undefined)[]} */
   const samplers = [];
-  // Group 1: textures and samplers (ek_gpu_bind_textures). Every pass starts
-  // with a 1x1 white texture in every slot, for pipelines that never sample.
+  // Groups 1 and 2: textures and samplers (ek_gpu_bind_textures). Every pass
+  // starts with a 1x1 white texture in every slot, for pipelines that never sample.
   /** @type {GPUBindGroupLayout | null} */
   let textureLayout = null;
+  /** @type {GPUBindGroupLayout | null} */
+  let samplerLayout = null;
   /** @type {GPUBindGroup | null} */
   let defaultTextureGroup = null;
+  /** @type {GPUBindGroup | null} */
+  let defaultSamplerGroup = null;
   let canvasSlot = -1;
   /**
    * A texture's copy on its way to the program. state: 0 not here yet, 1 mapped, 2 failed.
@@ -379,13 +386,16 @@ export async function createGpu(canvas) {
       makeBindGroup();
       /** @type {GPUBindGroupLayoutEntry[]} */
       const textureEntries = [];
+      /** @type {GPUBindGroupLayoutEntry[]} */
+      const samplerEntries = [];
       for (let i = 0; i < SLOTS; i++) {
         textureEntries.push({ binding: i, visibility, texture: { sampleType: 'float', viewDimension: '2d' } });
-        textureEntries.push({ binding: SLOTS + i, visibility, sampler: { type: 'filtering' } });
+        samplerEntries.push({ binding: i, visibility, sampler: { type: 'filtering' } });
       }
       textureEntries.push({ binding: DEPTH_BINDING, visibility, texture: { sampleType: 'depth', viewDimension: '2d' } });
-      textureEntries.push({ binding: DEPTH_BINDING + 1, visibility, sampler: { type: 'comparison' } });
+      samplerEntries.push({ binding: DEPTH_BINDING, visibility, sampler: { type: 'comparison' } });
       textureLayout = device.createBindGroupLayout({ entries: textureEntries });
+      samplerLayout = device.createBindGroupLayout({ entries: samplerEntries });
       // WebGPU zero-fills new textures: depth 0.
       defaultDepthView = device.createTexture({
         size: [1, 1], format: 'depth32float', usage: GPUTextureUsage.TEXTURE_BINDING,
@@ -399,13 +409,17 @@ export async function createGpu(canvas) {
       const defaultSampler = device.createSampler();
       /** @type {GPUBindGroupEntry[]} */
       const defaults = [];
+      /** @type {GPUBindGroupEntry[]} */
+      const defaultSamplers = [];
       for (let i = 0; i < SLOTS; i++) {
-        defaults.push({ binding: i, resource: whiteView }, { binding: SLOTS + i, resource: defaultSampler });
+        defaults.push({ binding: i, resource: whiteView });
+        defaultSamplers.push({ binding: i, resource: defaultSampler });
       }
-      defaults.push({ binding: DEPTH_BINDING, resource: defaultDepthView },
-        { binding: DEPTH_BINDING + 1, resource: defaultCompare });
+      defaults.push({ binding: DEPTH_BINDING, resource: defaultDepthView });
+      defaultSamplers.push({ binding: DEPTH_BINDING, resource: defaultCompare });
       defaultTextureGroup = device.createBindGroup({ layout: textureLayout, entries: defaults });
-      pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [layout, textureLayout] });
+      defaultSamplerGroup = device.createBindGroup({ layout: samplerLayout, entries: defaultSamplers });
+      pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [layout, textureLayout, samplerLayout] });
       // Canvases only take unorm formats; an sRGB view makes the hardware encode
       // like the Vulkan backend's sRGB swapchain.
       const format = navigator.gpu.getPreferredCanvasFormat();
@@ -582,7 +596,7 @@ export async function createGpu(canvas) {
     /** @param {number} slot */
     ek_js_gpu_sampler_destroy(slot) {
       samplers[slot] = undefined;
-      textureGroups.clear();
+      samplerGroups.clear();
     },
 
     /**
@@ -601,6 +615,11 @@ export async function createGpu(canvas) {
       let canvasView = null;
       let passWidth = 0;
       let passHeight = 0;
+      // The pass's groups 1 and 2, so an unchanged one isn't set again.
+      /** @type {GPUBindGroup | null} */
+      let boundTextures = null;
+      /** @type {GPUBindGroup | null} */
+      let boundSamplers = null;
       /** @type {Read[]} */
       const mapped = [];
       const ints = new Int32Array(buffer(), ptr, count);
@@ -680,33 +699,56 @@ export async function createGpu(canvas) {
             // ones the shader never reads; until ek_gpu_bind, offsets are 0.
             pass.setBindGroup(0, /** @type {GPUBindGroup} */ (bindGroup), [0, 0]);
             pass.setBindGroup(1, /** @type {GPUBindGroup} */ (defaultTextureGroup));
+            pass.setBindGroup(2, /** @type {GPUBindGroup} */ (defaultSamplerGroup));
+            boundTextures = defaultTextureGroup;
+            boundSamplers = defaultSamplerGroup;
             break;
           }
           case OP.BIND_TEXTURES: {
-            const key = words.subarray(i, i + 2 * SLOTS + 2).join(',');
-            let group = textureGroups.get(key);
+            // Words: 8 textures, 8 samplers, the depth texture and the comparison sampler (handle + 1, 0: default).
+            const depth = words[i + 2 * SLOTS];
+            const compare = words[i + 2 * SLOTS + 1];
+            const textureKey = words.subarray(i, i + SLOTS).join(',') + ',' + depth;
+            let group = textureGroups.get(textureKey);
             if (!group) {
               /** @type {GPUBindGroupEntry[]} */
               const entries = [];
               let ok = true;
               for (let s = 0; s < SLOTS; s++) {
                 const t = textures[words[i + s]];
-                const sampler = samplers[words[i + SLOTS + s]];
-                if (!t || !sampler) ok = false;
-                else entries.push({ binding: s, resource: t.view }, { binding: SLOTS + s, resource: sampler });
+                if (!t) ok = false;
+                else entries.push({ binding: s, resource: t.view });
               }
-              const depth = words[i + 2 * SLOTS];
-              const compare = words[i + 2 * SLOTS + 1];
               const depthView = depth ? textures[depth - 1]?.view : defaultDepthView;
-              const compareSampler = compare ? samplers[compare - 1] : defaultCompare;
-              if (!depthView || !compareSampler) ok = false;
-              else entries.push({ binding: DEPTH_BINDING, resource: depthView }, { binding: DEPTH_BINDING + 1, resource: compareSampler });
+              if (!depthView) ok = false;
+              else entries.push({ binding: DEPTH_BINDING, resource: depthView });
               if (ok) {
                 group = d.createBindGroup({ layout: /** @type {GPUBindGroupLayout} */ (textureLayout), entries });
-                textureGroups.set(key, group);
+                textureGroups.set(textureKey, group);
               }
             }
-            if (group) /** @type {GPURenderPassEncoder} */ (pass).setBindGroup(1, group);
+            const samplerKey = words.subarray(i + SLOTS, i + 2 * SLOTS).join(',') + ',' + compare;
+            let samplerGroup = samplerGroups.get(samplerKey);
+            if (!samplerGroup) {
+              /** @type {GPUBindGroupEntry[]} */
+              const entries = [];
+              let ok = true;
+              for (let s = 0; s < SLOTS; s++) {
+                const sampler = samplers[words[i + SLOTS + s]];
+                if (!sampler) ok = false;
+                else entries.push({ binding: s, resource: sampler });
+              }
+              const compareSampler = compare ? samplers[compare - 1] : defaultCompare;
+              if (!compareSampler) ok = false;
+              else entries.push({ binding: DEPTH_BINDING, resource: compareSampler });
+              if (ok) {
+                samplerGroup = d.createBindGroup({ layout: /** @type {GPUBindGroupLayout} */ (samplerLayout), entries });
+                samplerGroups.set(samplerKey, samplerGroup);
+              }
+            }
+            const p = /** @type {GPURenderPassEncoder} */ (pass);
+            if (group && group !== boundTextures) { p.setBindGroup(1, group); boundTextures = group; }
+            if (samplerGroup && samplerGroup !== boundSamplers) { p.setBindGroup(2, samplerGroup); boundSamplers = samplerGroup; }
             i += 2 * SLOTS + 2;
             break;
           }

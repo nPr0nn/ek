@@ -38,7 +38,7 @@ typedef struct {
 // A game, sample or test. At least dir or source; the rest has defaults.
 typedef struct {
   const c8 *name;   // the folder's name
-  const c8 *dir;    // its folder: main.c, data/ and shaders (*.slang)
+  const c8 *dir;    // its folder: main.c, data/ and shaders (*.bento, *.slang)
   const c8 *source; // dir/main.c; it may include the game's other .c files
   const c8 *sources[EK_BUILD_MAX]; // more .c files, compiled on their own
   const c8 *data;   // dir/data; copied to <out>/data/<name>/

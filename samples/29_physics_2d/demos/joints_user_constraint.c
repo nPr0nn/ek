@@ -26,7 +26,7 @@ static void user_constraint_step(demo_ctx_t *c) {
 
   f32 time_step = c->time_step;
   if (time_step == 0.0f) return; // paused
-  f32 inv_time_step = c->hertz; // Box2D shows the forces with the hertz setting
+  f32 inv_time_step = c->hertz; // the forces with the hertz setting
 
   f32 hertz = 3.0f, zeta = 0.7f, max_force = 1000.0f;
   f32 omega = 2.0f * EK_PI * hertz;

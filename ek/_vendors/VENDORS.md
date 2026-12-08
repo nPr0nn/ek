@@ -7,7 +7,6 @@ A credits file generated from this list ships with every build.
 | Library            | Folder     | Used for                  | Ships in                  | Licence                          | Commit / version | Local patches |
 | ------------------ | ---------- | ------------------------- | ------------------------- | -------------------------------- | ---------------- | ------------- |
 | sp.h               | `sp/`      | standard library          | runtime + tools           | MIT                              | copied 2026-11-19, commit not recorded | see below |
-| Box2D              | `box2d/`   | 2D physics                | runtime                   | MIT                              | not vendored yet | none          |
 | Box3D              | `box3d/`   | 3D physics                | runtime                   | MIT                              | not vendored yet | none          |
 | Vulkan headers     | `vulkan/`  | Vulkan API; the backend's function tables (`ek/gpu/vulkan/ek_vk_fns.h/.c`) are generated from the same tag's `registry/vk.xml` (not vendored: `tools/vulkan/vk_fns.py VK_XML`) | runtime (Vulkan builds) | Apache-2.0 or MIT | KhronosGroup/Vulkan-Headers v1.4.358 (C headers + `vk_video/` only) | none |
 | Wayland protocols  | `wayland/` | Wayland protocol descriptions; `ek/platform/linux/ek_wayland_protocols.h` is made from them by `tools/wayland/protocols.py` | runtime (Linux) | MIT (in each file; their notices are copied into the generated header) | wayland 1.26.0 (`wayland.xml`), wayland-protocols 1.49 (the rest) | none |
@@ -23,6 +22,7 @@ A credits file generated from this list ships with every build.
 | minih264e.h        | `minih264/` | H.264 encoding (video capture: `.mov`, `.mp4`) | runtime (desktop capture) | CC0 1.0 (public domain; `minih264/LICENSE`) | lieff/minih264 @ 207dee34 (2026-11-16) | see below |
 | pl_mpeg.h          | `pl_mpeg/` | MPEG-1 video + MP2 audio decoding (video playback) | runtime | MIT (in the header) | phoboslab/pl_mpeg @ c871f2be (2025-12-30) | see below |
 | cgltf.h            | `cgltf/`   | glTF import (`ek/cook/ek_cook.c`) | the builder's cooker, never games | MIT                              | v1.15            | none          |
+| Shokado + Bento    | `shokado/` | shader compiling: `.bento` to SPIR-V (`ek/shaders/ek_shaderc.c`) | the builder's `ek_shaderc`, never games | MIT (`shokado/COPYRIGHT`; its math is musl's, MIT, and its half floats Berkeley SoftFloat's, BSD-3: both notices are in that file) | shokado/shokado @ ed55454a2b2d75c206f8ef81c160c72f53d369e1 (2026-12-04, 0.1.0-alpha): `src/lib/` whole, `src/bin/skd_host.{c,h}` (the C-library glue of its tools), `std/std.bento`, `COPYRIGHT`, `VERSION`; sha256 of the files' `sha256sum` list (sorted, from inside `shokado/`): 2deef5f8198bb64d395244523286086a8158db27a08735a3133ac4e487e84470 | 0001 |
 | slangc             | `../../tools/bin/` | shader compiling     | tools (binary, not committed) | confirm before shipping      | not installed    | none          |
 | OpenXR loader      | (later)    | VR                        | runtime (VR builds)       | Apache-2.0                       | later            | none          |
 
@@ -33,6 +33,7 @@ was before that patch. Re-apply them in order after updating a library; offer th
 
 | Library | Patch | What and why | Upstream |
 | ------- | ----- | ------------ | -------- |
+| Shokado | [0001-no-speculative-samples](_patches/shokado/0001-no-speculative-samples.patch) | `skd_opt_ifconv`: explicit-level samples (`samplelod`) and gathers are no longer hoisted out of a branch into a `select`. They are pure, so an `if` picking one of the 8 bound textures (sprite.bento) sampled all 8 on every pixel; GPU compilers keep samples in their branch. (The sha256 above is of the files before this patch.) | to offer |
 | sp.h | [0001-mem-fill-memset](_patches/sp/0001-mem-fill-memset.patch) | `sp_mem_fill`, `sp_mem_fill_u8`, `sp_mem_zero`: one `memset` for byte fills and a doubling copy for longer patterns, instead of one (indirect) `memcpy` call per repetition. Zeroing 48 KB was 49 152 calls; 20 000 quads a frame cost ~4 ms in arena pushes. | to offer |
 | sp.h | [0002-wasm-futex](_patches/sp/0002-wasm-futex.patch) | `sp_sys_futex_wait/wake/wake_all` on wasm with threads (`__wasm_atomics__`): `memory.atomic.wait32/notify`. Was a no-op returning false, so sp's mutex, condition variable and semaphore couldn't block on wasm. | to offer |
 | sp.h | [0003-wasm-tls](_patches/sp/0003-wasm-tls.patch) | On wasm, `sp_tls_block` (sp's whole TLS there) is `SP_THREAD_LOCAL`, and `sp_tls_once` is an atomic 0/1/2 state machine instead of a plain flag. Both were shared across threads. | to offer |

@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html><body><script type="module">
+// tests/shaders/run.sh's page: compiles each ?f= WGSL file with the browser's WebGPU and builds a pipeline for every
+// vertex and compute entry point (a vertex entry with its fragment twin: mesh_vs/mesh_fs, vs_main/fs_main), layout
+// auto. Prints OK or FAIL lines, then DONE.
+const files = new URLSearchParams(location.search).getAll('f');
+const adapter = await navigator.gpu?.requestAdapter();
+if (!adapter) { console.log('FAIL no WebGPU adapter'); console.log('DONE'); throw new Error('no adapter'); }
+const device = await adapter.requestDevice();
+device.addEventListener('uncapturederror', e => console.log('FAIL uncaptured: ' + e.error.message));
+for (const f of files) {
+  const code = await (await fetch(f)).text();
+  device.pushErrorScope('validation');
+  const module = device.createShaderModule({ code });
+  const info = await module.getCompilationInfo();
+  const compiled = await device.popErrorScope();
+  for (const m of info.messages) {
+    console.log(`${m.type === 'error' ? 'FAIL' : 'NOTE'} ${f}:${m.lineNum}:${m.linePos}: ${m.type}: ${m.message}`);
+  }
+  if (compiled) { console.log(`FAIL ${f}: ${compiled.message}`); continue; }
+  const entries = [...code.matchAll(/@(vertex|fragment|compute)[^\n]*\nfn (\w+)/g)].map(m => [m[1], m[2]]);
+  for (const [stage, name] of entries) {
+    if (stage === 'fragment') continue;
+    device.pushErrorScope('validation');
+    if (stage === 'compute') {
+      device.createComputePipeline({ layout: 'auto', compute: { module, entryPoint: name } });
+    } else {
+      const twin = name.replace(/_vs$/, '_fs').replace(/^vs_/, 'fs_').replace(/^vertex_/, 'fragment_');
+      const fragment = entries.some(e => e[0] === 'fragment' && e[1] === twin)
+        ? { module, entryPoint: twin, targets: [{ format: 'rgba16float' }] } : undefined;
+      device.createRenderPipeline({ layout: 'auto', vertex: { module, entryPoint: name }, fragment,
+        depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'greater' } });
+    }
+    const error = await device.popErrorScope();
+    console.log(error ? `FAIL ${f} ${name}: ${error.message}` : `OK ${f} ${name}`);
+  }
+}
+console.log('DONE');
+</script></body></html>

@@ -167,7 +167,7 @@ static inline f32 ek_phys_clampf(f32 x, f32 lo, f32 hi) {
 }
 
 // ---------------------------------------------------------------------------
-// Soft Step constraint parameters & implicit spring-damper (Erin Catto, Box2D v3 / Box3D)
+// Soft Step constraint parameters & implicit spring-damper (Erin Catto's soft step)
 
 typedef struct {
   f32 bias_rate;
@@ -192,7 +192,7 @@ static inline ek_phys_softness_t ek_phys_make_soft(f32 hertz, f32 zeta, f32 h) {
 }
 
 // Implicit Euler spring-damper step (used by Pogo joints).
-// Box2D's b2SpringDamper: the new velocity of a damped spring after one step h.
+// A spring-damper: the new velocity of a damped spring after one step h.
 static inline f32 ek_phys_spring_damper(f32 hertz, f32 zeta, f32 position, f32 velocity, f32 h) {
   f32 omega = 2.0f * EK_PI * hertz;
   f32 omega_h = omega * h;

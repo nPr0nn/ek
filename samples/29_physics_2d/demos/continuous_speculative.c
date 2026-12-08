@@ -1,5 +1,5 @@
 // Continuous / Speculative Fallback, Speculative Sliver, Speculative Ghost: the cases speculative contacts get
-// wrong and how Box2D's solver copes. A thin fast box onto a ledge (a fallback keeps it from tunnelling; its shape
+// wrong and how the solver copes. A thin fast box onto a ledge (a fallback keeps it from tunnelling; its shape
 // sits far from its body's origin), a sliver of a triangle at 100 m/s, and a box passing a corner closer than the
 // speculative distance without catching on it.
 

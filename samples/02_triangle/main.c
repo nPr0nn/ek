@@ -1,6 +1,8 @@
 // Sample 02: a triangle. One pipeline and no vertex buffer; the vertex shader
-// (triangle.slang, cooked by the build script to data/triangle.spv for Vulkan
+// (triangle.bento, compiled by the build script to data/triangle.spv for Vulkan
 // and data/triangle.wgsl for WebGPU) places the corners itself. Esc quits.
+// triangle.slang is the same shader in Slang: ./build -slang 02_triangle
+// compiles it instead, to the same pixels.
 //
 // Like sample 01, this is its own unity root and uses engine internals.
 #include "ek_engine.c"

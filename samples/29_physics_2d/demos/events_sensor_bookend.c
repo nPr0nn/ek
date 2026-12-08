@@ -55,7 +55,7 @@ enum {
   BOOKEND_SENSOR2_EVENTS, BOOKEND_SENSOR2_ENABLE, BOOKEND_SENSOR2_DESTROY, BOOKEND_SENSOR2_CREATE,
 };
 
-// Each control acts only while Box2D's sample shows it: create while the body is gone, the rest while it exists.
+// Each control acts only while it shows: create while the body is gone, the rest while it exists.
 static void sensor_bookend_changed(demo_ctx_t *c, u32 param) {
   sensor_bookend_t *s = DEMO_STATE(sensor_bookend_t, c);
   ek_phys2d_world_t *w = c->world;

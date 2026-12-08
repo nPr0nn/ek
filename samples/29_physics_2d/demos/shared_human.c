@@ -1,5 +1,5 @@
-// A ragdoll: 11 capsule bones joined by revolute joints with limits, friction motors and springs (Box2D's shared
-// human, used by several demos). Bones of one human share a negative group index so they never collide.
+// A ragdoll: 11 capsule bones joined by revolute joints with limits, friction motors and springs (used by
+// several demos). Bones of one human share a negative group index so they never collide.
 
 typedef enum {
   BONE_HIP,
@@ -31,7 +31,7 @@ typedef struct {
   bool is_spawned;
 } human_t;
 
-// Each bone as Box2D builds it, in its order; heights and sizes are multiples of the scale.
+// Each bone in order; heights and sizes are multiples of the scale.
 typedef struct {
   const c8 *name;
   s32 parent;

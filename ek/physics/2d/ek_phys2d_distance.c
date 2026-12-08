@@ -287,7 +287,7 @@ static ek_phys2d_distance_output_t ek_phys2d_distance_local_pro(const ek_phys2d_
         }
       }
       ek_phys2d_witness_points(&s, &out.point_a, &out.point_b);
-      out.distance = 0.0f; // overlap: no normal, iterations or simplex count (as Box2D)
+      out.distance = 0.0f; // overlap: no normal, iterations or simplex count
       return out;
     }
 
@@ -304,7 +304,7 @@ static ek_phys2d_distance_output_t ek_phys2d_distance_local_pro(const ek_phys2d_
         }
       }
       ek_phys2d_witness_points(&s, &out.point_a, &out.point_b);
-      out.distance = 0.0f; // overlap: no normal, iterations or simplex count (as Box2D)
+      out.distance = 0.0f; // overlap: no normal, iterations or simplex count
       return out;
     }
 

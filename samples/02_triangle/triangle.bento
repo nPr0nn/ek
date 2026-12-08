@@ -1,0 +1,30 @@
+// The triangle of triangle.slang in Bento (Shokado's language), for Vulkan and the web: the builder compiles it with
+// ek_shaderc instead of triangle.slang (./build -slang compiles the Slang one). No vertex buffer: the vertex shader picks each corner by
+// its index. Clip space is y-up on every backend.
+
+import std;
+
+struct Varyings {
+	[[location(0)]] color: f32x3,
+}
+
+struct VertexOut {
+	[[position]] position: f32x4,
+	...Varyings,
+}
+
+[[stage(.Vertex)]]
+fn vertex_main() -> VertexOut with (vert: std::Vertex) {
+	let positions = [array; 3]f32x2 { f32x2 { 0.0, 0.6 }, f32x2 { -0.6, -0.6 }, f32x2 { 0.6, -0.6 } };
+	let colors = [array; 3]f32x3 { f32x3 { 1.0, 0.0, 0.0 }, f32x3 { 0.0, 1.0, 0.0 }, f32x3 { 0.0, 0.0, 1.0 } };
+	return { f32x4 { positions[vert.index], 0.0, 1.0 }, colors[vert.index] };
+}
+
+struct Painted {
+	[[color(0)]] color: f32x4,
+}
+
+[[stage(.Fragment)]]
+fn fragment_main(i: Varyings) -> Painted {
+	return { f32x4 { i.color, 1.0 } };
+}

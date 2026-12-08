@@ -1,0 +1,58 @@
+// What every engine shader in Bento shares (ek_shared.slang's twin): `import ek_shared;`. Include-only: the builder
+// compiles it into the shaders that import it, never alone.
+//
+// Bindings (ek_gpu.h), as Shokado places them. Set 0 is per-draw data from the frame's transient memory; a shader
+// declares [[constant(0)]] (binding 0) even when it reads none, so that storage(n) is binding n + 1:
+//   [[constant(0)]]  uniform buffer, at most EK_GPU_UNIFORM_RANGE (8192) bytes
+//   [[storage(0)]]   read-only storage buffer, at most EK_GPU_STORAGE_RANGE (1 MB)
+//   [[storage(1)]]   read-only storage buffer: the frame's whole transient memory
+//   [[storage(2)]]   global buffer 0 (persistent; glyph curves)
+//   [[storage(3)]]   global buffer 1 (persistent; mesh vertices)
+// Set 1 is the draw's 8 textures then a depth texture, set 2 their 8 samplers then a comparison sampler
+// (ek_gpu_bind_textures):
+//   [[texture(0)]] tex0: [texture; 2]f32  ...  [[texture(8)]] shadow_map: [texture; 2]f32
+//   [[sampler(0)]] smp0: sampler          ...  [[sampler(8)]] shadow_cmp: sampler
+// and [sampled; 2]f32 { tex0, smp0 } samples. Set 3 is the bindless arrays, reached through handles (below).
+// Matrices are column-major in memory (ek_mat4_t): m * v transforms v.
+module ek_shared;
+
+import std;
+
+// The engine's variants. The builder compiles a shader that imports this module with Bindless false, and one that
+// says Ek.Bindless a second time with it true (<stem>_bindless.spv: devices with bindless textures).
+export feature Ek {
+	Bindless: b8,
+}
+
+// A bindless texture and its sampler from a word (ek_gpu_bindless): the texture's index in the low 16 bits, the
+// sampler's in the high 16. Comparison samplers are in the sampler array too: bindless_compare for shadow maps.
+export fn bindless_sampled(word: u32) -> [sampled; 2]f32 {
+	return std::nuri(u32x4 { word & 0xFFFF, 0, word >> 16, 0 } as [sampled; 2]f32);
+}
+
+export fn bindless_compare(word: u32) -> [sampled; 2]f32 {
+	let tex = u32x2 { word & 0xFFFF, 0 } as [texture; 2]f32;
+	return std::nuri([sampled; 2]f32 { tex, u32x2 { word >> 16, 0 } as sampler });
+}
+
+// A texture for either variant: the bindless one for word, or the bound tex and smp (the one the variant doesn't use
+// is never read).
+export fn sampled(word: u32, tex: [texture; 2]f32, smp: sampler) -> [sampled; 2]f32 {
+	const if (Ek.Bindless) {
+		return bindless_sampled(word);
+	}
+	return [sampled; 2]f32 { tex, smp };
+}
+
+export fn compared(word: u32, tex: [texture; 2]f32, smp: sampler) -> [sampled; 2]f32 {
+	const if (Ek.Bindless) {
+		return bindless_compare(word);
+	}
+	return [sampled; 2]f32 { tex, smp };
+}
+
+// Clip space is y-up with depth 0..1 on every backend (the Vulkan backend flips its viewport). Screen space is
+// pixels from the top left, y down.
+export fn screen_to_clip(p: f32x2, screen_size: f32x2) -> f32x4 {
+	return f32x4 { p.x / screen_size.x * 2.0 - 1.0, 1.0 - p.y / screen_size.y * 2.0, 0.0, 1.0 };
+}

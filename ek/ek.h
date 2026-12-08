@@ -230,6 +230,19 @@ void ek_window_set_position(ek_t *e, s32 x, s32 y);
 void ek_window_set_icon(ek_t *e, const void *rgba, u32 width, u32 height);
 void ek_window_set_opacity(ek_t *e, f32 opacity); // 0..1; X11 needs a compositor
 void ek_window_focus(ek_t *e);                    // to the front, if the window manager agrees
+// Floating tools, widgets and overlays (an undecorated, transparent window):
+// the window manager moves the window with the mouse until the left button
+// comes up. Call it in the frame the button went down on what drags the
+// window (a title bar of your own, a panel's background). False where the
+// window system can't (the web, replays). On Windows frames pause while it moves.
+bool ek_window_drag(ek_t *e);
+// Where the window takes the mouse, in draw coordinates: everywhere else,
+// clicks, the wheel and the pointer go to the windows under it (the desktop,
+// through a transparent window). NULL or 0 rects: the whole window (the
+// default); up to 16. Set it again when what is drawn moves (the same rects
+// again cost nothing). False where the window system can't: Wayland and X11
+// (with XFixes) can; Windows and the web not yet.
+bool ek_window_set_input_region(ek_t *e, const ek_rect_t *rects, u32 count);
 
 // Monitors (ek_platform.h's ek_monitor_t: name, desktop rect, work area,
 // scale, refresh rate, primary). Rects are logical units, like window
@@ -398,6 +411,9 @@ ek_err_t ek_fs_make_dir(ek_t *e, const char *path);                        // an
 ek_err_t ek_fs_info(ek_t *e, const char *path, ek_file_info_t *out);       // EK_ERR_NOT_FOUND: nothing there
 ek_err_t ek_fs_list(ek_t *e, ek_arena_t *arena, const char *dir, ek_file_info_t **out, u32 *count);
 ek_err_t ek_fs_working_dir(ek_t *e, ek_arena_t *arena, sp_str_t *out);
+// The user's folders (EK_DIR_HOME, _DESKTOP, _DOCUMENTS, _DOWNLOADS, _MUSIC, _PICTURES, _VIDEOS): where the
+// desktop keeps them (XDG user directories, Windows' known folders). Not created: ek_fs_make_dir before writing.
+ek_err_t ek_fs_known_dir(ek_t *e, ek_arena_t *arena, ek_known_dir_t dir, sp_str_t *out);
 
 bool      ek_mouse_down(ek_t *e, ek_mouse_button_t button);
 bool      ek_mouse_pressed(ek_t *e, ek_mouse_button_t button);
@@ -579,6 +595,40 @@ bool      ek_audio_ready(ek_t *e); // a device (maybe the null one) is running
 u32       ek_audio_rate(ek_t *e);  // frames per second
 u64       ek_audio_clock(ek_t *e);
 ek_vec2_t ek_audio_peak(ek_t *e);  // the loudest sample, left and right, in the last mix
+
+// The microphone: the default input (or one from ek_mic_devices), heard on a thread of its own at
+// ek_audio_rate in 1 or 2 channels. What it hears waits in a ring of about 5
+// seconds until ek_mic_read takes it: read every frame. Linux has PipeWire,
+// then ALSA; elsewhere (and headless runs, EK_AUDIO=null, EK_AUDIO_DUMP) the
+// null input, which hears silence: backend "null" means there is no
+// microphone. Outside game time: a replay hears today's room. Lane 0.
+typedef struct {
+  bool open;
+  const char *backend; // "pipewire", "alsa", "null"; "" when closed
+  u32 rate, channels;
+  u64 frames;          // read since the start
+  u32 waiting;         // frames heard, not read yet
+  u32 dropped;         // frames lost: the ring was full (reads came too late)
+  f32 peak;            // the loudest sample of the latest period heard, 0..1
+} ek_mic_info_t;
+typedef struct {
+  char id[128];    // what ek_mic_desc_t.device takes
+  char name[128];  // for people: "Built-in Audio Analog Stereo"
+  bool is_default; // the one ek_mic_start opens
+} ek_mic_device_t;
+typedef struct {
+  u32 channels;       // 1 (mono) or 2 (0: 2)
+  const char *device; // an id from ek_mic_devices; NULL or "": the default
+} ek_mic_desc_t;
+bool          ek_mic_start(ek_t *e, u32 channels); // 1 (mono) or 2; true once it runs (maybe the null input)
+bool          ek_mic_start_pro(ek_t *e, const ek_mic_desc_t *desc);
+void          ek_mic_stop(ek_t *e);
+// The inputs there are, at most max (PipeWire; none where they can't be listed, or with the null input). Asks the
+// sound server: milliseconds, so not every frame.
+u32           ek_mic_devices(ek_t *e, ek_mic_device_t *out, u32 max);
+// Takes up to max frames (max * channels floats, interleaved) in the order heard; returns how many.
+u32           ek_mic_read(ek_t *e, f32 *frames, u32 max);
+ek_mic_info_t ek_mic_info(ek_t *e);
 
 // Textures: 2D images the GPU samples. Loading decodes PNG, JPEG, BMP, TGA,
 // GIF (first frame), PSD, PIC or PNM from packaged data (data/ next to the

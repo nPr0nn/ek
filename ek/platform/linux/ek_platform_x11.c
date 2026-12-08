@@ -1,6 +1,6 @@
 // X11 window system. libX11 is loaded at runtime, with libXcursor (themed
-// cursors), libXi (raw mouse motion) and libXrandr (monitors) as optional
-// extras. Their headers are
+// cursors), libXi (raw mouse motion), libXrandr (monitors) and libXfixes
+// (input regions) as optional extras. Their headers are
 // only used for types; every call goes through the function tables below.
 
 #include <X11/Xlib.h>
@@ -12,6 +12,7 @@
 #include <X11/Xcursor/Xcursor.h>
 #include <X11/extensions/XInput2.h>
 #include <X11/extensions/Xrandr.h>
+#include <X11/extensions/Xfixes.h>
 #include <limits.h>
 #include <locale.h>
 #include <poll.h>
@@ -42,6 +43,10 @@
   X(XRRQueryExtension) X(XRRQueryVersion) X(XRRGetMonitors) X(XRRFreeMonitors) X(XRRSelectInput)     \
   X(XRRGetScreenResourcesCurrent) X(XRRFreeScreenResources) X(XRRGetOutputInfo) X(XRRFreeOutputInfo) \
   X(XRRGetCrtcInfo) X(XRRFreeCrtcInfo)
+#define EK_XFIXES_FUNCTIONS(X)                                                                      \
+  X(XFixesQueryExtension) X(XFixesQueryVersion) X(XFixesCreateRegion) X(XFixesDestroyRegion)        \
+  X(XFixesSetWindowShapeRegion)
+#define EK_X11_SHAPE_INPUT 2 // ShapeInput (X11/extensions/shape.h)
 
 #define EK_X11_ATOMS(A)                                                                             \
   A(wm_delete_window, "WM_DELETE_WINDOW") A(wm_state, "WM_STATE")                                   \
@@ -58,7 +63,7 @@
   A(xdnd_position, "XdndPosition") A(xdnd_status, "XdndStatus") A(xdnd_leave, "XdndLeave")           \
   A(xdnd_drop, "XdndDrop") A(xdnd_finished, "XdndFinished") A(xdnd_selection, "XdndSelection")       \
   A(xdnd_type_list, "XdndTypeList") A(xdnd_action_copy, "XdndActionCopy") A(uri_list, "text/uri-list") \
-  A(ek_drop, "EK_DROP")
+  A(ek_drop, "EK_DROP") A(net_wm_moveresize, "_NET_WM_MOVERESIZE")
 
 // The largest size X11 accepts for a window side.
 #define EK_X11_MAX_SIDE 32767u
@@ -69,12 +74,16 @@ struct ek_x11 {
   void *lib_xcursor; // optional
   void *lib_xi;      // optional
   void *lib_xrandr;  // optional
+  void *lib_xfixes;  // optional
 #define EK_X11_MEMBER(name) EK_TYPEOF(name) *name;
   EK_X11_FUNCTIONS(EK_X11_MEMBER)
   EK_XCURSOR_FUNCTIONS(EK_X11_MEMBER)
   EK_XI_FUNCTIONS(EK_X11_MEMBER)
   EK_XRANDR_FUNCTIONS(EK_X11_MEMBER)
+  EK_XFIXES_FUNCTIONS(EK_X11_MEMBER)
 #undef EK_X11_MEMBER
+  bool xfixes;       // XFixes 2 on the server: input regions
+  bool drag_release; // a move took the left button's release: the next poll makes one
 
   Display *display;
   int screen;
@@ -478,6 +487,14 @@ static bool ek_x11_open(ek_platform_t *p, const ek_window_desc_t *desc) {
 #undef EK_X11_LOAD
     if (!xrandr_ok) x->XRRGetMonitors = NULL;
   }
+  x->lib_xfixes = ek_platform_library_open("libXfixes.so.3");
+  if (x->lib_xfixes) {
+    bool xfixes_ok = true;
+#define EK_X11_LOAD(name) x->name = (EK_TYPEOF(name) *)ek_x11_load(x->lib_xfixes, "libXfixes.so.3", #name, &xfixes_ok);
+    EK_XFIXES_FUNCTIONS(EK_X11_LOAD)
+#undef EK_X11_LOAD
+    if (!xfixes_ok) x->XFixesQueryExtension = NULL;
+  }
 
   // Must be the first Xlib call: the GPU driver and later the lanes use the
   // display connection from other threads.
@@ -704,6 +721,7 @@ static void ek_x11_close(ek_platform_t *p) {
   }
   if (x->lib_xkbcommon) ek_platform_library_close(x->lib_xkbcommon);
   if (x->lib_xrandr) ek_platform_library_close(x->lib_xrandr);
+  if (x->lib_xfixes) ek_platform_library_close(x->lib_xfixes);
   if (x->lib_xi) ek_platform_library_close(x->lib_xi);
   if (x->lib_xcursor) ek_platform_library_close(x->lib_xcursor);
   if (x->lib) ek_platform_library_close(x->lib);
@@ -1172,6 +1190,67 @@ static void ek_x11_focus(ek_platform_t *p) {
   ek_x11_send_wm_message(x, x->atom.net_active_window, 1 /* from an application */, (long)x->time, 0);
 }
 
+// EWMH's _NET_WM_MOVERESIZE: the window manager moves the window until the button comes up. Our implicit grab from
+// the press goes first, or the window manager can't take the pointer.
+static bool ek_x11_drag(ek_platform_t *p) {
+  ek_x11_t *x = p->x11;
+  Window root_ret, child;
+  int rx, ry, wx, wy;
+  unsigned int mask;
+  if (!x->XQueryPointer(x->display, x->root, &root_ret, &child, &rx, &ry, &wx, &wy, &mask) || !(mask & Button1Mask)) {
+    return false;
+  }
+  x->XUngrabPointer(x->display, CurrentTime);
+  XEvent ev = {0};
+  ev.xclient.type = ClientMessage;
+  ev.xclient.window = x->window;
+  ev.xclient.message_type = x->atom.net_wm_moveresize;
+  ev.xclient.format = 32;
+  ev.xclient.data.l[0] = rx;
+  ev.xclient.data.l[1] = ry;
+  ev.xclient.data.l[2] = 8; // _NET_WM_MOVERESIZE_MOVE
+  ev.xclient.data.l[3] = Button1;
+  ev.xclient.data.l[4] = 1; // from a normal application
+  x->XSendEvent(x->display, x->root, False, SubstructureNotifyMask | SubstructureRedirectMask, &ev);
+  x->XFlush(x->display);
+  x->drag_release = true;
+  return true;
+}
+
+// The input shape (XFixes 2 over the Shape extension); None puts the whole window back.
+static void ek_x11_set_input_region(ek_platform_t *p, const ek_window_rect_t *rects, u32 count) {
+  ek_x11_t *x = p->x11;
+  if (!x->xfixes && x->XFixesQueryExtension) {
+    int event_base, error_base, major = 2, minor = 0;
+    if (x->XFixesQueryExtension(x->display, &event_base, &error_base) &&
+        x->XFixesQueryVersion(x->display, &major, &minor) && major >= 2) {
+      x->xfixes = true;
+    }
+    x->XFixesQueryExtension = NULL; // asked once
+  }
+  if (!x->xfixes) {
+    if (count) EK_LOG(EK_LOG_WARN, "x11", "no XFixes 2 (libXfixes.so.3): the whole window keeps the mouse");
+    return;
+  }
+  if (!count) {
+    x->XFixesSetWindowShapeRegion(x->display, x->window, EK_X11_SHAPE_INPUT, 0, 0, None);
+    x->XFlush(x->display);
+    return;
+  }
+  XRectangle xr[EK_INPUT_REGION_MAX];
+  int n = 0;
+  for (u32 i = 0; i < count; i++) {
+    if (!rects[i].width || !rects[i].height) continue;
+    xr[n++] = (XRectangle){ .x = (short)EK_CLAMP(rects[i].x, -32768, 32767), .y = (short)EK_CLAMP(rects[i].y, -32768, 32767),
+                            .width = (unsigned short)EK_MIN(rects[i].width, 65535u),
+                            .height = (unsigned short)EK_MIN(rects[i].height, 65535u) };
+  }
+  XserverRegion region = x->XFixesCreateRegion(x->display, xr, n);
+  x->XFixesSetWindowShapeRegion(x->display, x->window, EK_X11_SHAPE_INPUT, 0, 0, region);
+  x->XFixesDestroyRegion(x->display, region);
+  x->XFlush(x->display);
+}
+
 // ---------------------------------------------------------------------------
 // Monitors
 
@@ -1526,6 +1605,11 @@ static void ek_x11_handle_event(ek_platform_t *p, ek_x11_t *x, XEvent *ev) {
 
 static void ek_x11_poll(ek_platform_t *p) {
   ek_x11_t *x = p->x11;
+  if (x->drag_release) {
+    x->drag_release = false;
+    ek_event_push(&p->events, (ek_event_t){ .type = EK_EVENT_MOUSE_UP,
+                                            .mouse = { .x = x->mouse_x, .y = x->mouse_y, .button = EK_MOUSE_LEFT } });
+  }
   while (x->XPending(x->display) > 0) {
     XEvent ev;
     x->XNextEvent(x->display, &ev);
@@ -1565,7 +1649,8 @@ const ek_linux_wsi_t ek_linux_x11 = {
   .name = "x11",
   .kind = EK_NATIVE_WINDOW_X11,
   .caps = EK_WINDOW_CAP_POSITION | EK_WINDOW_CAP_UNDECORATED | EK_WINDOW_CAP_TRANSPARENT | EK_WINDOW_CAP_ALWAYS_ON_TOP |
-          EK_WINDOW_CAP_HIDDEN | EK_WINDOW_CAP_OPACITY | EK_WINDOW_CAP_ICON,
+          EK_WINDOW_CAP_HIDDEN | EK_WINDOW_CAP_OPACITY | EK_WINDOW_CAP_ICON | EK_WINDOW_CAP_DRAG |
+          EK_WINDOW_CAP_INPUT_REGION,
   .open = ek_x11_open,
   .close = ek_x11_close,
   .poll = ek_x11_poll,
@@ -1588,6 +1673,8 @@ const ek_linux_wsi_t ek_linux_x11 = {
   .set_icon = ek_x11_set_icon,
   .set_opacity = ek_x11_set_opacity,
   .focus = ek_x11_focus,
+  .drag = ek_x11_drag,
+  .set_input_region = ek_x11_set_input_region,
   .monitors = ek_x11_monitors,
   .window_monitor = ek_x11_window_monitor,
   .wait = ek_x11_wait,

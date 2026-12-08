@@ -1,0 +1,874 @@
+// sprite.slang in Bento (Shokado's language): the 2D renderer's sprites (ek/render/ek_render.c), built instead of
+// sprite.slang by default (./build -slang builds that one). One instance per quad, six vertices each. Lanes write
+// sprites straight into the frame's transient memory while the game records; a batch draws a run of the frame's index
+// list, each index naming a sprite there (low 21 bits) and the batch's texture slot it samples (top 3 bits). Sorting
+// reorders indices, never sprites. With Ek.Bindless (Vulkan with descriptor indexing) the top 11 bits are the sprite's
+// class instead, and the batch's class table in frame memory gives the class's texture and sampler: any number of
+// textures in one batch.
+//
+// Colours arrive as sRGB bytes with straight alpha (as the API takes them) and become linear and premultiplied here;
+// textures hold premultiplied texels, so sampling, tinting and premultiplied blending compose. Untextured shapes
+// sample a 1x1 white texture. Every sample names its level: an implicit-derivative sample may not sit in control flow
+// that varies per sprite (WGSL rejects it).
+import std;
+import ek_shared;
+
+// Must match ek_render_batch_uniform_t: one per batch.
+[[layout(.Std140)]]
+struct Batch {
+	m0:          f32x4, // camera, first row: x' = m0.x * x + m0.y * y + m0.z
+	m1:          f32x4, // second row
+	target_size: f32x2, // pixels
+	base:        u32,   // the batch's first index in the storage binding (which starts 256-byte aligned)
+	classes:     u32,   // Ek.Bindless: the class table's first sprite slot (12 words a slot)
+}
+
+// Must match ek_render_sprite_t (48 bytes). Compact: a parallelogram, corner 0 and the edges to corners 1 and 3
+// (corner 2 is their sum), uv as unorm16. With WIDE in the kind, data names a second record in the same buffer
+// (ek_render_wide_t): corner 2, uv as floats, and the sprite's data and extra.
+[[layout(.Std430)]]
+struct Sprite {
+	a: u32x4, // corner 0 (xy), corner 1 - corner 0 (zw): f32 bits
+	b: u32x4, // corner 3 - corner 0 (xy, f32 bits), u0 | v0 << 16, u1 | v1 << 16 (unorm16)
+	c: u32x4, // x: colour, RGBA bytes (r lowest), sRGB, straight alpha; y: kind (below) | WIDE; z: kind data;
+	          // w: fields' effects (outline | weight << 8 | softness << 16; ek_render_field_effects)
+}
+const WIDE: u32 = 0x100;
+// Bits 16 to 23 of the kind word: a glyph's contrast (ek_render_kind_text).
+const SLUG_FRAME: u32 = 0x200; // the Slug record is in frame memory (data: its word offset there)
+
+// Set 0 (ek_shared.bento).
+struct Data {
+	[[constant(0)]] batch:   Batch,
+	[[storage(0)]]  indices: [array; _]u32,
+	[[storage(1)]]  sprites: [array; _]Sprite, // the frame's transient memory
+	[[storage(2)]]  glyphs:  [array; _]u32,    // Slug glyph records (ek/text/ek_slug.c)
+}
+
+// The batch's 8 slots, unread by the bindless variant.
+struct Maps {
+	[[texture(0)]] tex0: [texture; 2]f32,
+	[[sampler(0)]] smp0: sampler,
+	[[texture(1)]] tex1: [texture; 2]f32,
+	[[sampler(1)]] smp1: sampler,
+	[[texture(2)]] tex2: [texture; 2]f32,
+	[[sampler(2)]] smp2: sampler,
+	[[texture(3)]] tex3: [texture; 2]f32,
+	[[sampler(3)]] smp3: sampler,
+	[[texture(4)]] tex4: [texture; 2]f32,
+	[[sampler(4)]] smp4: sampler,
+	[[texture(5)]] tex5: [texture; 2]f32,
+	[[sampler(5)]] smp5: sampler,
+	[[texture(6)]] tex6: [texture; 2]f32,
+	[[sampler(6)]] smp6: sampler,
+	[[texture(7)]] tex7: [texture; 2]f32,
+	[[sampler(7)]] smp7: sampler,
+}
+
+// The same slots as values, for the helpers (a struct with bindings can only be an entry point's parameter).
+struct Slots {
+	t0: [texture; 2]f32, s0: sampler,
+	t1: [texture; 2]f32, s1: sampler,
+	t2: [texture; 2]f32, s2: sampler,
+	t3: [texture; 2]f32, s3: sampler,
+	t4: [texture; 2]f32, s4: sampler,
+	t5: [texture; 2]f32, s5: sampler,
+	t6: [texture; 2]f32, s6: sampler,
+	t7: [texture; 2]f32, s7: sampler,
+}
+
+struct Varyings {
+	[[location(0)]]                     uv:        f32x2,
+	[[location(1)]]                     color:     f32x4,
+	[[location(2), interpolate(.Flat)]] slot:      u32,
+	[[location(3), interpolate(.Flat)]] kind:      u32,
+	[[location(4), interpolate(.Flat)]] data:      u32,
+	[[location(5), interpolate(.Flat)]] extra:     u32,
+	[[location(6), interpolate(.Flat)]] outline:   f32x4, // fields: the outline's colour, linear, premultiplied
+	// Slug and fields: uv per target pixel along the target's x (xy) and y (zw). The quad is affine, so this is exact
+	// and constant (no derivatives in control flow that varies per sprite, which WGSL forbids).
+	[[location(7), interpolate(.Flat)]] em_per_px: f32x4,
+	[[location(8), interpolate(.Flat)]] frame:     u32,   // bit 0 Slug: the record is in frame memory; bits 8 to 15 a glyph's contrast
+}
+
+struct VertexOut {
+	[[position]] position: f32x4,
+	...Varyings,
+}
+
+// Sprite kinds (ek_render_kind_t).
+const KIND_TEXTURE: u32 = 0;  // premultiplied texels, tinted; data: the texture's size when it has mipmaps (width | height << 16), else 0
+const KIND_COVERAGE: u32 = 1; // glyph coverage in red: the colour, that much
+const KIND_SLUG: u32 = 2;     // a glyph's curves, evaluated here: uv are ems, data its record
+const KIND_SDF: u32 = 3;      // a distance field in red: 0.5 on the edge
+const KIND_MTSDF: u32 = 4;    // the median of red, green and blue is the distance
+const KIND_SHAPE: u32 = 5;    // an analytic shape: data names its two parameter records (Shape)
+const KIND_STROKE: u32 = 6;   // a run of a polyline: the same records, points in frame memory
+const KIND_BLUR: u32 = 7;     // the renderer's blurs: data 0/1 a Gaussian pass along x/y (extra: the tap step in uv), 2 the result in a rounded rect (extra: its record)
+const KIND_SCENE: u32 = 8;    // a 3D scene's HDR image (premultiplied, linear), tonemapped; data: the exposure's bits
+// Distance fields span FIELD_RANGE field texels on atlas pages of PAGE_SIZE (EK_FIELD_RANGE and EK_ATLAS_PAGE_SIZE in
+// ek/text/ek_text.h).
+const FIELD_RANGE: f32 = 16.0;
+const PAGE_SIZE: f32 = 1024.0;
+
+fn bits2(v: u32x2) -> f32x2 {
+	return std::uint_bits_to_float(v);
+}
+
+fn srgb_to_linear(c: f32x3) -> f32x3 {
+	return std::select(c <= f32x3 { 0.04045, 0.04045, 0.04045 }, c / 12.92,
+		std::pow((c + 0.055) / 1.055, f32x3 { 2.4, 2.4, 2.4 }));
+}
+
+// sRGB bytes, straight alpha -> linear, premultiplied.
+fn linear_color(c: u32) -> f32x4 {
+	let s = std::unpack_unorm4x8(c);
+	return f32x4 { srgb_to_linear(s.xyz) * s.w, s.w };
+}
+
+fn mix4(a: f32x4, b: f32x4, t: f32) -> f32x4 {
+	return a + (b - a) * t;
+}
+
+// Word w of frame memory, which the shader sees as 48-byte records.
+fn frame_word(sprites: &storage [array; _]Sprite, w: u32) -> u32 {
+	let r = sprites[w / 12];
+	let k = w % 12;
+	let v = k < 4 ? r.a : (k < 8 ? r.b : r.c);
+	return v[k & 3];
+}
+
+[[stage(.Vertex)]]
+fn vertex_main(b: Data) -> VertexOut with (vert: std::Vertex) {
+	let vertex_id = vert.index as u32;
+	let index = b.indices[b.batch.base + vert.instance as u32];
+	let s = b.sprites[index & 0x1FFFFF];
+	let p0 = bits2(s.a.xy);
+	let p1 = p0 + bits2(s.a.zw);
+	let p3 = p0 + bits2(s.b.xy);
+	let p2 = p1 + bits2(s.b.xy);
+	// v / 65536, and 65535 is exactly 1 (ek_render_sprite_pro).
+	let raw = f32x4 { (s.b.z & 0xFFFF) as f32, (s.b.z >> 16) as f32, (s.b.w & 0xFFFF) as f32, (s.b.w >> 16) as f32 };
+	let suv = std::select(raw == f32x4 { 65535.0, 65535.0, 65535.0, 65535.0 }, f32x4 { 1.0, 1.0, 1.0, 1.0 }, raw / 65536.0);
+	let kind = s.c.y & 0xFF;
+	let data = s.c.z;
+	let extra = s.c.w;
+	if (s.c.y & WIDE) != 0 {
+		let w = b.sprites[s.c.z];
+		p2 = bits2(w.a.xy);
+		suv = f32x4 { bits2(w.a.zw), bits2(w.b.xy) };
+		data = w.b.z;
+		extra = w.b.w;
+	}
+	// Two triangles: 0 1 2 and 0 2 3.
+	let corner = vertex_id < 3 ? vertex_id : (vertex_id == 3 ? 0 : vertex_id - 2);
+	let p = corner == 0 ? p0 : (corner == 1 ? p1 : (corner == 2 ? p2 : p3));
+	// uv: corner 0 (u0, v0), 1 (u1, v0), 2 (u1, v1), 3 (u0, v1).
+	let uv = f32x2 { corner == 1 || corner == 2 ? suv.z : suv.x, corner >= 2 ? suv.w : suv.y };
+	let q = f32x2 { std::dot(b.batch.m0.xy, p) + b.batch.m0.z, std::dot(b.batch.m1.xy, p) + b.batch.m1.z };
+	let slot: u32;
+	const if (ek_shared::Ek.Bindless) {
+		slot = frame_word(&b.sprites, b.batch.classes * 12 + (index >> 21)); // the class's texture | sampler << 16
+	} else {
+		slot = index >> 29;
+	}
+	let em_per_px = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	let out_extra = kind == KIND_TEXTURE ? 0 : extra; // textures: the mip level's bits
+	if kind >= KIND_SLUG || (kind == KIND_TEXTURE && data != 0) {
+		// uv = E * Q^-1, from the edges on the target (Q) and in uv (E): the camera is linear, so only the edges
+		// matter.
+		let e1 = bits2(s.a.zw);
+		let e3 = bits2(s.b.xy);
+		let qa = f32x2 { std::dot(b.batch.m0.xy, e1), std::dot(b.batch.m1.xy, e1) };
+		let qb = f32x2 { std::dot(b.batch.m0.xy, e3), std::dot(b.batch.m1.xy, e3) };
+		let det = qa.x * qb.y - qa.y * qb.x;
+		let inv = std::abs(det) > 1e-12 ? 1.0 / det : 0.0;
+		let ea = f32x2 { suv.z - suv.x, 0.0 };
+		let eb = f32x2 { 0.0, suv.w - suv.y };
+		// Q^-1 = [b.y -b.x; -a.y a.x] / det; its columns map target x and y steps.
+		em_per_px = f32x4 { (ea * qb.y - eb * qa.y) * inv, (eb * qa.x - ea * qb.x) * inv };
+		if kind == KIND_TEXTURE {
+			let size = f32x2 { (data & 0xFFFF) as f32, (data >> 16) as f32 };
+			let tx = em_per_px.xy * size;
+			let ty = em_per_px.zw * size;
+			out_extra = std::float_bits_to_uint(std::max(0.5 * std::log2(std::max(std::max(std::dot(tx, tx), std::dot(ty, ty)), 1e-12)), 0.0));
+		}
+	}
+	return {
+		ek_shared::screen_to_clip(q, b.batch.target_size),
+		uv,
+		linear_color(s.c.x),
+		slot,
+		kind,
+		data,
+		out_extra,
+		linear_color(data),
+		em_per_px,
+		((s.c.y & SLUG_FRAME) != 0 ? 1 : 0) | ((s.c.y >> 8) & 0xFF00),
+	};
+}
+
+// Slug records live in the global buffer (glyphs, persistent paths) or in frame memory (paths made this frame).
+fn slug_word(sprites: &storage [array; _]Sprite, glyphs: &storage [array; _]u32, frame: b32, i: u32) -> u32 {
+	let w: u32;
+	if frame {
+		w = frame_word(sprites, i);
+	} else {
+		w = glyphs[i];
+	}
+	return w;
+}
+
+fn slug_float(sprites: &storage [array; _]Sprite, glyphs: &storage [array; _]u32, frame: b32, i: u32) -> f32 {
+	return std::uint_bits_to_float(slug_word(sprites, glyphs, frame, i));
+}
+
+// Slug (Lengyel 2017), as ek_slug_coverage in ek/text/ek_slug.c does it.
+fn slug_root_code(y1: f32, y2: f32, y3: f32) -> u32 {
+	let shift: u32 = (y1 > 0.0 ? 2 : 0) | (y2 > 0.0 ? 4 : 0) | (y3 > 0.0 ? 8 : 0);
+	return (0x2E74 >> shift) & 3;
+}
+
+fn slug_solve(ay: f32, by: f32, cy: f32, ax: f32, bx: f32, cx: f32) -> f32x2 {
+	let t1: f32;
+	let t2: f32;
+	let disc = by * by - ay * cy;
+	if std::abs(ay) < 1.0 / 65536.0 {
+		t1 = cy / (2.0 * by);
+		t2 = t1;
+	} else if disc <= 0.0 { // between the control point and the curve: a double root, which cancels
+		t1 = by / ay;
+		t2 = t1;
+	} else {
+		let d = std::sqrt(disc);
+		let q = by >= 0.0 ? by + d : by - d;
+		let near = q != 0.0 ? cy / q : 0.0;
+		let far = q / ay;
+		t1 = by >= 0.0 ? near : far;
+		t2 = by >= 0.0 ? far : near;
+	}
+	return f32x2 { (ax * t1 - 2.0 * bx) * t1 + cx, (ax * t2 - 2.0 * bx) * t2 + cx };
+}
+
+// Even-odd: a (fractional) winding number folds to its distance from the nearest even number.
+fn even_odd(w: f32) -> f32 {
+	return std::abs(w - 2.0 * std::floor(w * 0.5 + 0.5));
+}
+
+// One ray of the two (axis 0 horizontal, 1 vertical): its coverage (x) and weight (y).
+fn slug_axis(sprites: &storage [array; _]Sprite, glyphs: &storage [array; _]u32, frame: b32, g: u32, em: f32x2,
+             ppa: f32, axis: u32, header: u32) -> f32x2 {
+	let curves = g + slug_word(sprites, glyphs, frame, g + 5);
+	let count = header & 0xFFFF;
+	let list = g + (header >> 16);
+	let sign = axis == 1 ? -1.0 : 1.0;
+	let cov = 0.0;
+	let wgt = 0.0;
+	let k: u32 = 0;
+	for ; k < count; k += 1 {
+		let c = curves + 6 * slug_word(sprites, glyphs, frame, list + k);
+		let p0 = f32x2 { slug_float(sprites, glyphs, frame, c), slug_float(sprites, glyphs, frame, c + 1) } - em;
+		let p1 = f32x2 { slug_float(sprites, glyphs, frame, c + 2), slug_float(sprites, glyphs, frame, c + 3) } - em;
+		let p2 = f32x2 { slug_float(sprites, glyphs, frame, c + 4), slug_float(sprites, glyphs, frame, c + 5) } - em;
+		if axis == 1 { // the vertical ray: along is y
+			p0 = p0.yx;
+			p1 = p1.yx;
+			p2 = p2.yx;
+		}
+		if std::max(p0.x, std::max(p1.x, p2.x)) * ppa < -0.5 {
+			break; // this and every later curve is behind
+		}
+		let code = slug_root_code(p0.y, p1.y, p2.y);
+		if code == 0 {
+			continue;
+		}
+		let r = slug_solve(p0.y - 2.0 * p1.y + p2.y, p0.y - p1.y, p0.y, p0.x - 2.0 * p1.x + p2.x, p0.x - p1.x, p0.x) * ppa;
+		if (code & 1) != 0 {
+			cov += sign * std::saturate(r.x + 0.5);
+			wgt = std::max(wgt, std::saturate(1.0 - std::abs(r.x) * 2.0));
+		}
+		if (code & 2) != 0 {
+			cov -= sign * std::saturate(r.y + 0.5);
+			wgt = std::max(wgt, std::saturate(1.0 - std::abs(r.y) * 2.0));
+		}
+	}
+	return f32x2 { cov, wgt };
+}
+
+fn slug_coverage(sprites: &storage [array; _]Sprite, glyphs: &storage [array; _]u32, frame: b32, g: u32, em: f32x2,
+                 ppe: f32x2, eo: b32) -> f32 {
+	let bands = slug_word(sprites, glyphs, frame, g);
+	let hbands = bands & 0xFFFF;
+	let vbands = bands >> 16;
+	let hb = std::clamp(std::floor(em.y * slug_float(sprites, glyphs, frame, g + 1) + slug_float(sprites, glyphs, frame, g + 2)) as i32,
+		0, hbands as i32 - 1);
+	let vb = std::clamp(std::floor(em.x * slug_float(sprites, glyphs, frame, g + 3) + slug_float(sprites, glyphs, frame, g + 4)) as i32,
+		0, vbands as i32 - 1);
+	let h = slug_axis(sprites, glyphs, frame, g, em, ppe.x, 0, slug_word(sprites, glyphs, frame, g + 6 + hb as u32));
+	let v = slug_axis(sprites, glyphs, frame, g, em, ppe.y, 1, slug_word(sprites, glyphs, frame, g + 6 + hbands + vb as u32));
+	let c0 = h.x;
+	let c1 = v.x;
+	if eo {
+		c0 = even_odd(c0);
+		c1 = even_odd(c1);
+	}
+	let c = std::abs(c0 * h.y + c1 * v.y) / std::max(h.y + v.y, 1.0 / 65536.0);
+	c = std::max(c, std::min(std::abs(c0), std::abs(c1)));
+	return std::saturate(c);
+}
+
+// Blending in linear light thins dark text: half-covered pixels of black on white come out lighter than the eye's
+// middle. The coverage grows by the contrast the text's colour asks for (0 for light text).
+fn text_contrast(c: f32, frame: u32) -> f32 {
+	let k = ((frame >> 8) & 0xFF) as f32 / 100.0;
+	return std::min(c + k * c * (1.0 - c), 1.0);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Vector shapes (ek/render/ek_render.h: ek_render_shape_t, two records):
+//   A.a: shape | flags << 8, thickness, softness, colour 2
+//   A.b: the quad's origin and extent in local coordinates
+//   A.c: the gradient's line (t = g.x x + g.y y + g.z) or centre (g.xy) and 1 / radius (g.z)
+//   B.a, B.b: the geometry; B.c: corner colours 3 and 4, dash, gap
+// Strokes keep the same layout: B.a is the points' slot, their count, the run's first segment and its length; B.b.x
+// the dash phase, B.b.y the miter limit (in half widths).
+const SHAPE_BOX: u32 = 0;
+const SHAPE_ELLIPSE: u32 = 1;
+const SHAPE_RING: u32 = 2;
+const SHAPE_SEGMENT: u32 = 3;
+const SHAPE_TRIANGLE: u32 = 4;
+const SHAPE_NGON: u32 = 5;
+const F_ALIASED: u32 = 1;
+const F_GRADIENT: u32 = 6;  // (flags & F_GRADIENT) >> 1: 1 linear, 2 radial, 3 corners
+const F_CAP: u32 = 24;      // (flags & F_CAP) >> 3: 0 round, 1 butt, 2 square
+const F_DASHED: u32 = 32;
+const F_CLOSED: u32 = 64;
+const F_JOIN: u32 = 384;    // (flags & F_JOIN) >> 7: 0 round, 1 miter, 2 bevel
+const F_TEXTURED: u32 = 512;
+const PI: f32 = 3.14159265;
+
+fn mod_pos(x: f32, y: f32) -> f32 {
+	return x - y * std::floor(x / y);
+}
+
+// The distance from p to the region o past a line's end, at across from its axis, by cap: round, butt (flat at the
+// end), square (flat half a width on).
+fn cap_distance(o: f32, across: f32, hw: f32, cap: u32) -> f32 {
+	let d: f32;
+	if cap == 0 {
+		d = std::length(f32x2 { o, across }) - hw;
+	} else {
+		let q = f32x2 { cap == 2 ? o - hw : o, across - hw };
+		d = std::length(std::max(q, f32x2 { 0.0, 0.0 })) + std::min(std::max(q.x, q.y), 0.0);
+	}
+	return d;
+}
+
+// A segment hw thick each side: the signed distance, and where along it the closest point is (for dashes).
+struct SegmentDistance {
+	d:      f32,
+	along:  f32,
+	across: f32,
+}
+
+fn segment_distance(p: f32x2, a: f32x2, b: f32x2, hw: f32, cap_a: u32, cap_b: u32) -> SegmentDistance {
+	let ba = b - a;
+	let len = std::length(ba);
+	let dir = len > 0.0 ? ba / len : f32x2 { 1.0, 0.0 };
+	let pa = p - a;
+	let t = std::dot(pa, dir);
+	let across = std::abs(dir.x * pa.y - dir.y * pa.x);
+	let along = std::clamp(t, 0.0, len);
+	let d = across - hw;
+	if t < 0.0 {
+		d = cap_distance(-t, across, hw, cap_a);
+	} else if t > len {
+		d = cap_distance(t - len, across, hw, cap_b);
+	}
+	return SegmentDistance { d, along, across };
+}
+
+// Dashes: at arc length s, the distance to the nearest dash (dashes take the line's cap).
+fn dash_distance(s: f32, dash: f32, gap: f32, across: f32, hw: f32, cap: u32) -> f32 {
+	let period = dash + gap;
+	let m = mod_pos(s, period);
+	let e = m < dash ? -std::min(m, dash - m) : std::min(m - dash, period - m);
+	return e > 0.0 ? cap_distance(e, across, hw, cap) : across - hw;
+}
+
+fn triangle_distance(p: f32x2, p0: f32x2, p1: f32x2, p2: f32x2) -> f32 {
+	// Inigo Quilez, sdTriangle
+	let e0 = p1 - p0;
+	let e1 = p2 - p1;
+	let e2 = p0 - p2;
+	let v0 = p - p0;
+	let v1 = p - p1;
+	let v2 = p - p2;
+	let pq0 = v0 - e0 * std::saturate(std::dot(v0, e0) / std::dot(e0, e0));
+	let pq1 = v1 - e1 * std::saturate(std::dot(v1, e1) / std::dot(e1, e1));
+	let pq2 = v2 - e2 * std::saturate(std::dot(v2, e2) / std::dot(e2, e2));
+	let s = std::sign(e0.x * e2.y - e0.y * e2.x);
+	let d = std::min(std::min(f32x2 { std::dot(pq0, pq0), s * (v0.x * e0.y - v0.y * e0.x) },
+	                          f32x2 { std::dot(pq1, pq1), s * (v1.x * e1.y - v1.y * e1.x) }),
+	                 f32x2 { std::dot(pq2, pq2), s * (v2.x * e2.y - v2.y * e2.x) });
+	return -std::sqrt(d.x) * std::sign(d.y);
+}
+
+fn shape_distance(shape: u32, flags: u32, p: f32x2, A: Sprite, B: Sprite) -> f32 {
+	let g0 = std::uint_bits_to_float(B.a);
+	let g1 = std::uint_bits_to_float(B.b);
+	let d: f32;
+	if shape == SHAPE_BOX {
+		// Inigo Quilez, sdRoundedBox, with y down: radii top left, top right, bottom right, bottom left.
+		let r = p.x > 0.0 ? (p.y > 0.0 ? g1.x : g0.w) : (p.y > 0.0 ? g1.y : g0.z);
+		r = std::min(r, std::min(g0.x, g0.y));
+		let q = std::abs(p) - g0.xy + r;
+		d = std::min(std::max(q.x, q.y), 0.0) + std::length(std::max(q, f32x2 { 0.0, 0.0 })) - r;
+	} else if shape == SHAPE_ELLIPSE {
+		let ab = std::max(g0.xy, f32x2 { 1e-6, 1e-6 });
+		if ab.x == ab.y {
+			d = std::length(p) - ab.x;
+		} else {
+			// The implicit function over its gradient: exact on the edge, which is what coverage needs.
+			let k0 = std::length(p / ab);
+			let k1 = std::length(p / (ab * ab));
+			d = k1 > 0.0 ? k0 * (k0 - 1.0) / k1 : -std::min(ab.x, ab.y);
+		}
+	} else if shape == SHAPE_RING {
+		d = std::abs(std::length(p) - 0.5 * (g0.x + g0.y)) - 0.5 * (g0.y - g0.x);
+		let span = g0.w - g0.z;
+		if span < 2.0 * PI - 1e-4 {
+			// Turn the wedge to face +y, then Inigo Quilez's sdPie edge.
+			let m = 0.5 * (g0.z + g0.w);
+			let h = 0.5 * span;
+			let c = std::cos(0.5 * PI - m);
+			let s = std::sin(0.5 * PI - m);
+			let q = f32x2 { c * p.x - s * p.y, s * p.x + c * p.y };
+			q.x = std::abs(q.x);
+			let cs = f32x2 { std::sin(h), std::cos(h) };
+			let edge = std::length(q - cs * std::max(std::dot(q, cs), 0.0)) * (cs.y * q.x - cs.x * q.y > 0.0 ? 1.0 : -1.0);
+			d = std::max(d, edge);
+		}
+	} else if shape == SHAPE_SEGMENT {
+		let hw = 0.5 * std::uint_bits_to_float(A.a.y);
+		let cap = (flags & F_CAP) >> 3;
+		let sd = segment_distance(p, g0.xy, g0.zw, hw, cap, cap);
+		d = sd.d;
+		if (flags & F_DASHED) != 0 {
+			d = std::max(d, dash_distance(sd.along + std::uint_bits_to_float(B.b.x), std::uint_bits_to_float(B.c.z),
+				std::uint_bits_to_float(B.c.w), sd.across, hw, cap));
+		}
+	} else if shape == SHAPE_TRIANGLE {
+		d = triangle_distance(p, g0.xy, g0.zw, g1.xy);
+	} else {
+		// SHAPE_NGON: Inigo Quilez, sdRegularPolygon (a vertex on +y: straight down on screen).
+		let r = g0.x;
+		let n = std::max(g0.y, 3.0);
+		let an = PI / n;
+		let acs = f32x2 { std::cos(an), std::sin(an) };
+		let bn = mod_pos(std::atan(p.x, p.y), 2.0 * an) - an;
+		let q = std::length(p) * f32x2 { std::cos(bn), std::abs(std::sin(bn)) };
+		q -= r * acs;
+		q.y += std::clamp(-q.y, 0.0, r * acs.y);
+		d = std::length(q) * std::sign(q.x);
+	}
+	return d;
+}
+
+fn stroke_point(sprites: &storage [array; _]Sprite, first: u32, k: u32) -> f32x2 {
+	let r = sprites[first + k / 3];
+	let m = k % 3;
+	return bits2(m == 0 ? r.a.xy : (m == 1 ? r.b.xy : r.c.xy));
+}
+
+fn stroke_length(sprites: &storage [array; _]Sprite, first: u32, k: u32) -> f32 {
+	let r = sprites[first + k / 3];
+	let m = k % 3;
+	return std::uint_bits_to_float(m == 0 ? r.a.z : (m == 1 ? r.b.z : r.c.z));
+}
+
+fn stroke_dir(sprites: &storage [array; _]Sprite, pts: u32, a: u32, b: u32) -> f32x2 {
+	let d = stroke_point(sprites, pts, b) - stroke_point(sprites, pts, a);
+	let len = std::length(d);
+	return len > 0.0 ? d / len : f32x2 { 1.0, 0.0 };
+}
+
+// A join's distance at v, between the segment coming in along da and the one going out along db, for a pixel past
+// the first's end and before the second's start (the outer wedge): a miter (bevelled past the limit) or a bevel. Round
+// joins never get here: the segments' own distance is round.
+fn join_distance(p: f32x2, v: f32x2, da: f32x2, db: f32x2, hw: f32, join: u32, limit: f32) -> f32 {
+	let q = p - v;
+	let na = f32x2 { -da.y, da.x };
+	let nb = f32x2 { -db.y, db.x };
+	na *= std::dot(na, q) < 0.0 ? -1.0 : 1.0; // the side the pixel is on
+	nb *= std::dot(nb, q) < 0.0 ? -1.0 : 1.0;
+	let nm = na + nb;
+	let lm = std::length(nm);
+	let d: f32;
+	if lm < 1e-6 {
+		d = std::length(q) - hw; // a full turn back: round
+	} else {
+		nm /= lm;
+		let c = std::dot(na, nm); // cos of half the angle between the normals
+		let miter = std::max(std::dot(q, na), std::dot(q, nb)) - hw;
+		let bevel = std::dot(q, nm) - hw * c;
+		d = join == 1 && c * limit >= 1.0 ? miter : std::max(miter, bevel);
+	}
+	return d;
+}
+
+// The polyline's distance here, from the run's segments and their neighbours; a pixel whose nearest segment belongs
+// to another run returns far away, so every pixel is drawn by one run (ties go to the lower segment).
+fn stroke_distance(sprites: &storage [array; _]Sprite, flags: u32, p: f32x2, A: Sprite, B: Sprite) -> f32 {
+	let pts = B.a.x;
+	let count = B.a.y;
+	let first = B.a.z;
+	let run = B.a.w;
+	let closed = (flags & F_CLOSED) != 0;
+	let segs = (closed ? count : count - 1) as i32;
+	let hw = 0.5 * std::uint_bits_to_float(A.a.y);
+	let cap = (flags & F_CAP) >> 3;
+	let join = (flags & F_JOIN) >> 7;
+	let dashed = (flags & F_DASHED) != 0;
+	let phase = std::uint_bits_to_float(B.b.x);
+	let best = 1e30;
+	let best_seg: i32 = -1;
+	let k: i32 = -1;
+	for ; k <= run as i32; k += 1 {
+		let j = first as i32 + k;
+		if closed {
+			j = (j + segs) % segs;
+		} else if j < 0 || j >= segs {
+			continue;
+		}
+		let a = j as u32;
+		let b = (j as u32 + 1) % count;
+		let ca = !closed && j == 0 ? cap : 0;
+		let cb = !closed && j == segs - 1 ? cap : 0;
+		let sd = segment_distance(p, stroke_point(sprites, pts, a), stroke_point(sprites, pts, b), hw, ca, cb);
+		let d = sd.d;
+		if dashed {
+			d = std::max(d, dash_distance(stroke_length(sprites, pts, a) + sd.along + phase, std::uint_bits_to_float(B.c.z),
+				std::uint_bits_to_float(B.c.w), sd.across, hw, cap));
+		}
+		if d < best || (d == best && j < best_seg) {
+			best = d;
+			best_seg = j;
+		}
+	}
+	let own = (best_seg - first as i32 + segs) % segs;
+	if own >= run as i32 {
+		best = 1e30;
+	} else if join != 0 && !dashed {
+		// Past an end of the winning segment that joins another: the join's shape.
+		let a = best_seg as u32;
+		let b = (a + 1) % count;
+		let pa = stroke_point(sprites, pts, a);
+		let pb = stroke_point(sprites, pts, b);
+		let d = stroke_dir(sprites, pts, a, b);
+		let t = std::dot(p - pa, d);
+		let len = std::length(pb - pa);
+		let has_next = closed || best_seg < segs - 1;
+		let has_prev = closed || best_seg > 0;
+		let limit = std::uint_bits_to_float(B.b.y);
+		if t > len && has_next {
+			best = join_distance(p, pb, d, stroke_dir(sprites, pts, b, (b + 1) % count), hw, join, limit);
+		} else if t < 0.0 && has_prev {
+			let prev = (a + count - 1) % count;
+			best = join_distance(p, pa, stroke_dir(sprites, pts, prev, a), d, hw, join, limit);
+		}
+	}
+	return best;
+}
+
+// A slot's texture at an explicit level. Each branch samples its own texture (Shokado keeps the samples in their
+// branches: ek patch 0001), so a pixel reads one texture, not eight.
+fn sample_slot(sl: Slots, slot: u32, uv: f32x2, level: f32) -> f32x4 {
+	const if (ek_shared::Ek.Bindless) {
+		return ek_shared::bindless_sampled(slot).sample(uv, std::Level { level });
+	}
+	let at = std::Level { level };
+	let c: f32x4;
+	if slot == 0 {
+		c = [sampled; 2]f32 { sl.t0, sl.s0 }.sample(uv, at);
+	} else if slot == 1 {
+		c = [sampled; 2]f32 { sl.t1, sl.s1 }.sample(uv, at);
+	} else if slot == 2 {
+		c = [sampled; 2]f32 { sl.t2, sl.s2 }.sample(uv, at);
+	} else if slot == 3 {
+		c = [sampled; 2]f32 { sl.t3, sl.s3 }.sample(uv, at);
+	} else if slot == 4 {
+		c = [sampled; 2]f32 { sl.t4, sl.s4 }.sample(uv, at);
+	} else if slot == 5 {
+		c = [sampled; 2]f32 { sl.t5, sl.s5 }.sample(uv, at);
+	} else if slot == 6 {
+		c = [sampled; 2]f32 { sl.t6, sl.s6 }.sample(uv, at);
+	} else {
+		c = [sampled; 2]f32 { sl.t7, sl.s7 }.sample(uv, at);
+	}
+	return c;
+}
+
+fn slot_size(sl: Slots, slot: u32) -> f32x2 {
+	const if (ek_shared::Ek.Bindless) {
+		return std::nuri(u32x2 { slot & 0xFFFF, 0 } as [texture; 2]f32).dimensions() as f32x2;
+	}
+	let d: u32x2;
+	if slot == 0 {
+		d = sl.t0.dimensions();
+	} else if slot == 1 {
+		d = sl.t1.dimensions();
+	} else if slot == 2 {
+		d = sl.t2.dimensions();
+	} else if slot == 3 {
+		d = sl.t3.dimensions();
+	} else if slot == 4 {
+		d = sl.t4.dimensions();
+	} else if slot == 5 {
+		d = sl.t5.dimensions();
+	} else if slot == 6 {
+		d = sl.t6.dimensions();
+	} else {
+		d = sl.t7.dimensions();
+	}
+	return d as f32x2;
+}
+
+// The mip level for steps of this many texels along the target's x and y.
+fn mip_level(dx: f32x2, dy: f32x2) -> f32 {
+	return std::max(0.5 * std::log2(std::max(std::max(std::dot(dx, dx), std::dot(dy, dy)), 1e-12)), 0.0);
+}
+
+// What shape_fragment reads of the varyings (a struct with locations can only be an entry point's).
+struct ShapeIn {
+	uv:        f32x2,
+	color:     f32x4,
+	slot:      u32,
+	kind:      u32,
+	data:      u32,
+	em_per_px: f32x4,
+}
+
+fn shape_fragment(sprites: &storage [array; _]Sprite, sl: Slots, i: ShapeIn) -> f32x4 {
+	let A = sprites[i.data];
+	let B = sprites[i.data + 1];
+	let shape = A.a.x & 0xFF;
+	let flags = A.a.x >> 8;
+	let thickness = std::uint_bits_to_float(A.a.y);
+	let softness = std::uint_bits_to_float(A.a.z);
+	let origin = bits2(A.b.xy);
+	let extent = bits2(A.b.zw);
+	let p = origin + i.uv * extent;
+	// Local units per target pixel, from the quad's Jacobian.
+	let lpp = 0.5 * (std::length(i.em_per_px.xy * extent) + std::length(i.em_per_px.zw * extent));
+	let d: f32;
+	if i.kind == KIND_STROKE {
+		d = stroke_distance(sprites, flags, p, A, B);
+	} else {
+		d = shape_distance(shape, flags, p, A, B);
+		if thickness > 0.0 && shape != SHAPE_SEGMENT {
+			d = std::abs(d + 0.5 * thickness) - 0.5 * thickness; // inside the edge
+		}
+	}
+	let cover: f32;
+	if (flags & F_ALIASED) != 0 && softness <= 1.0 { // a blur asked for still blurs
+		cover = d <= 0.0 ? 1.0 : 0.0;
+	} else {
+		cover = std::saturate(0.5 - d / (lpp * std::max(softness, 1.0)));
+	}
+	let color = i.color;
+	let gradient = (flags & F_GRADIENT) >> 1;
+	if (flags & F_TEXTURED) != 0 {
+		let g = std::uint_bits_to_float(A.c);
+		let size = slot_size(sl, i.slot);
+		let level = mip_level(i.em_per_px.xy * extent * g.xy * size, i.em_per_px.zw * extent * g.xy * size);
+		color = sample_slot(sl, i.slot, p * g.xy + g.zw, level) * i.color;
+	} else if gradient != 0 {
+		let c2 = linear_color(A.a.w);
+		let g = std::uint_bits_to_float(A.c);
+		if gradient == 1 {
+			color = mix4(i.color, c2, std::saturate(std::dot(g.xy, p) + g.z));
+		} else if gradient == 2 {
+			color = mix4(i.color, c2, std::saturate(std::length(p - g.xy) * g.z));
+		} else if shape == SHAPE_TRIANGLE {
+			let a = bits2(B.a.xy);
+			let b = bits2(B.a.zw);
+			let c = bits2(B.b.xy);
+			let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+			let wb = std::saturate(((p.x - a.x) * (c.y - a.y) - (p.y - a.y) * (c.x - a.x)) / area);
+			let wc = std::saturate(((b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)) / area);
+			color = i.color * std::saturate(1.0 - wb - wc) + c2 * wb + linear_color(B.c.x) * wc;
+		} else {
+			// Corners of the box (or the quad): top left, top right, bottom right, bottom left.
+			let half_size = bits2(B.a.xy);
+			let uv = shape == SHAPE_BOX ? std::saturate(p / std::max(2.0 * half_size, f32x2 { 1e-6, 1e-6 }) + 0.5) : i.uv;
+			let top = mix4(i.color, c2, uv.x);
+			let bottom = mix4(linear_color(B.c.y), linear_color(B.c.x), uv.x);
+			color = mix4(top, bottom, uv.y);
+		}
+	}
+	return color * cover;
+}
+
+// A fill's paint (ek_render_paint_t) at p, in the record's space.
+fn paint_color(P: Sprite, p: f32x2, sl: Slots, slot: u32, em_per_px: f32x4) -> f32x4 {
+	let flags = P.a.x;
+	let kind = flags & 3;
+	let r0 = std::uint_bits_to_float(P.a.yzw);
+	let r1 = std::uint_bits_to_float(P.b.xyz);
+	let q = f32x2 { std::dot(r0.xy, p) + r0.z, std::dot(r1.xy, p) + r1.z };
+	let color: f32x4;
+	if kind == 3 {
+		let size = slot_size(sl, slot);
+		let dx = f32x2 { std::dot(r0.xy, em_per_px.xy), std::dot(r1.xy, em_per_px.xy) };
+		let dy = f32x2 { std::dot(r0.xy, em_per_px.zw), std::dot(r1.xy, em_per_px.zw) };
+		color = sample_slot(sl, slot, q, mip_level(dx * size, dy * size));
+	} else {
+		let t = kind == 1 ? q.x : std::length(q);
+		let spread = (flags >> 8) & 3;
+		if spread == 1 {
+			t = 1.0 - std::abs(1.0 - mod_pos(t, 2.0));
+		} else if spread == 2 {
+			t = mod_pos(t, 1.0);
+		}
+		t = std::saturate(t);
+		let n = std::clamp((flags >> 4) & 7, 1, 4);
+		let cs = u32x4 { P.b.w, P.c.x, P.c.y, P.c.z };
+		let st = std::unpack_unorm4x8(P.c.w);
+		color = linear_color(cs.x);
+		let k: u32 = 1;
+		for ; k < n; k += 1 {
+			if t >= st[k - 1] {
+				let w = std::saturate((t - st[k - 1]) / std::max(st[k] - st[k - 1], 1e-6));
+				color = mix4(linear_color(cs[k - 1]), linear_color(cs[k]), w);
+			}
+		}
+	}
+	return color;
+}
+
+// Khronos PBR Neutral: base colours under 0.76 keep their value; brighter ones roll off towards white.
+fn pbr_neutral(color: f32x3) -> f32x3 {
+	let start = 0.8 - 0.04;
+	let desaturation = 0.15;
+	let x = std::min(color.x, std::min(color.y, color.z));
+	let offset = x < 0.08 ? x - 6.25 * x * x : 0.04;
+	color -= offset;
+	let peak = std::max(color.x, std::max(color.y, color.z));
+	let result = color;
+	if peak >= start {
+		let d = 1.0 - start;
+		let new_peak = 1.0 - d * d / (peak + d - start);
+		color *= new_peak / peak;
+		let g = 1.0 - 1.0 / (desaturation * (peak - new_peak) + 1.0);
+		result = std::mix(color, f32x3 { new_peak, new_peak, new_peak }, f32x3 { g, g, g });
+	}
+	return result;
+}
+
+struct FragmentIn {
+	...Data,
+	...Maps,
+	...Varyings,
+}
+
+struct Painted {
+	[[color(0)]] color: f32x4,
+}
+
+[[stage(.Fragment)]]
+fn fragment_main(i: FragmentIn) -> Painted {
+	let sl = Slots { i.tex0, i.smp0, i.tex1, i.smp1, i.tex2, i.smp2, i.tex3, i.smp3,
+	                 i.tex4, i.smp4, i.tex5, i.smp5, i.tex6, i.smp6, i.tex7, i.smp7 };
+	if i.kind == KIND_SCENE {
+		let hdr = sample_slot(sl, i.slot, i.uv, 0.0);
+		let r = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+		if hdr.w > 0.0 {
+			let c = pbr_neutral(std::max(hdr.xyz / hdr.w, f32x3 { 0.0, 0.0, 0.0 }) * std::uint_bits_to_float(i.data));
+			r = f32x4 { c, 1.0 } * std::min(hdr.w, 1.0) * i.color;
+		}
+		return { r };
+	}
+	if i.kind == KIND_SLUG {
+		// Pixels per em along each em axis: the pixel's width there. Its footprint's box (|dx| + |dy|) would blur
+		// turned text to half again as wide an edge; the length keeps every angle as sharp as upright.
+		let ppe = 1.0 / std::max(f32x2 { std::length(i.em_per_px.xz), std::length(i.em_per_px.yw) }, f32x2 { 1e-9, 1e-9 });
+		// Solid: a quad wholly inside a cut fill (ek_render_fill_part_t), no curves to evaluate.
+		let c = 1.0;
+		if (i.extra & 4) == 0 {
+			c = slug_coverage(&i.sprites, &i.glyphs, (i.frame & 1) != 0, i.data, i.uv, ppe, (i.extra & 2) != 0);
+		}
+		c = text_contrast(c, i.frame);
+		if (i.extra & 1) != 0 {
+			c = c >= 0.5 ? 1.0 : 0.0; // hard edges
+		}
+		let paint = i.extra >> 3;
+		let color = i.color;
+		if paint != 0 {
+			color *= paint_color(i.sprites[paint - 1], i.uv, sl, i.slot, i.em_per_px);
+		}
+		return { color * c };
+	}
+	if i.kind == KIND_SHAPE || i.kind == KIND_STROKE {
+		return { shape_fragment(&i.sprites, sl, ShapeIn { i.uv, i.color, i.slot, i.kind, i.data, i.em_per_px }) };
+	}
+	if i.kind == KIND_BLUR {
+		if i.data < 2 { // 13 taps, sigma 3 taps: about the radius each way
+			let dir = i.data == 0 ? f32x2 { 1.0, 0.0 } : f32x2 { 0.0, 1.0 };
+			let step = std::uint_bits_to_float(i.extra);
+			let acc = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+			let wsum = 0.0;
+			for k in -6..=6 {
+				let w = std::exp(-((k * k) as f32) / 18.0);
+				acc += sample_slot(sl, i.slot, i.uv + dir * (step * k as f32), 0.0) * w;
+				wsum += w;
+			}
+			return { acc / wsum };
+		}
+		// The result inside a rounded rect: record a = radii (tl tr br bl), b.xy = size, c = the uv rect.
+		let rec = i.sprites[i.extra];
+		let radii = std::uint_bits_to_float(rec.a);
+		let size = bits2(rec.b.xy);
+		let uvr = std::uint_bits_to_float(rec.c);
+		let t = (i.uv - uvr.xy) / std::max(uvr.zw - uvr.xy, f32x2 { 1e-6, 1e-6 });
+		let p = (t - 0.5) * size;
+		let r = p.x > 0.0 ? (p.y > 0.0 ? radii.z : radii.y) : (p.y > 0.0 ? radii.w : radii.x);
+		let h = size * 0.5;
+		r = std::min(r, std::min(h.x, h.y));
+		let q = std::abs(p) - h + r;
+		let d = std::min(std::max(q.x, q.y), 0.0) + std::length(std::max(q, f32x2 { 0.0, 0.0 })) - r;
+		let cover = std::saturate(0.5 - d);
+		let c = sample_slot(sl, i.slot, i.uv, 0.0);
+		return { f32x4 { c.xyz, 1.0 } * cover };
+	}
+	let t = sample_slot(sl, i.slot, i.uv, i.kind == KIND_TEXTURE ? std::uint_bits_to_float(i.extra) : 0.0);
+	if i.kind == KIND_COVERAGE {
+		return { i.color * text_contrast(t.x, i.frame) };
+	}
+	if i.kind >= KIND_SDF {
+		// Distances in field pixels, positive inside: the fill from the median (MTSDF) or the field; outlines from the
+		// true distance (MTSDF's alpha), which has no corner artifacts away from the edge.
+		let fill = i.kind == KIND_SDF ? t.x : std::max(std::min(t.x, t.y), std::min(std::max(t.x, t.y), t.z));
+		let body = i.kind == KIND_SDF ? t.x : t.w;
+		// Target pixels per field pixel (msdfgen's screenPxRange / range), from the quad.
+		let tex_per_px = (std::abs(i.em_per_px.xy) + std::abs(i.em_per_px.zw)) * PAGE_SIZE;
+		let inv = 1.0 / std::max(tex_per_px, f32x2 { 1e-6, 1e-6 });
+		let scale = std::max(0.5 * (inv.x + inv.y), 1.0 / FIELD_RANGE);
+		let outline = (i.extra & 0xFF) as f32 / 32.0;
+		let weight = (((i.extra >> 8) & 0xFF) as i32 - ((i.extra & 0x8000) != 0 ? 256 : 0)) as f32 / 16.0;
+		// A blur wider than the field's reach (FIELD_RANGE / 2 field pixels, less what weight and outline already
+		// spend) would never fade out inside the quad: cap it so alpha meets 0 at the field's last distance.
+		let room = std::max(FIELD_RANGE * 0.5 - std::max(weight, 0.0) - outline, 0.25);
+		let soft = std::min(1.0 + ((i.extra >> 16) & 0xFF) as f32 / 16.0, std::max(2.0 * room * scale, 1.0));
+		let df = ((fill - 0.5) * FIELD_RANGE + weight) * scale;
+		let a_fill = text_contrast(std::saturate(df / soft + 0.5), i.frame);
+		let r = i.color * a_fill;
+		if outline > 0.0 {
+			let db = ((body - 0.5) * FIELD_RANGE + weight + outline) * scale;
+			let a_body = std::max(std::saturate(db / soft + 0.5), a_fill);
+			r += i.outline * (a_body - a_fill);
+		}
+		return { r };
+	}
+	return { t * i.color };
+}

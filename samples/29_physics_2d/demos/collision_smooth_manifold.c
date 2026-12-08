@@ -4,7 +4,7 @@
 enum { SMOOTH_MANIFOLD_CIRCLE, SMOOTH_MANIFOLD_BOX };
 #define SMOOTH_MANIFOLD_COUNT 36
 
-// Box2D's outline (the numbers are doubles rounded to floats, as there)
+// An outline (the numbers are doubles rounded to floats)
 static const f64 SMOOTH_MANIFOLD_POINTS[SMOOTH_MANIFOLD_COUNT][2] = {
   { -20.58325, 14.54175 },     { -21.90625, 15.8645 },     { -24.552, 17.1875 },      { -27.198, 11.89575 },
   { -29.84375, 15.8645 },      { -29.84375, 21.15625 },    { -25.875, 23.802 },       { -20.58325, 25.125 },

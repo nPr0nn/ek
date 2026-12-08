@@ -1,10 +1,10 @@
 // World: big and far worlds. Tiles (a tile world 400 m wide in dev builds, 24 km in release, as tiles or chains
 // built per chunk like a streaming world; boxes, ragdolls, donuts, a car and a moving explosion; A/S/D drive),
-// Far Pyramid and Far Ragdolls (10000 km from the origin), Far Gate (Gear Lift 1000 km out). ek's positions are f32,
-// as Box2D's in its single-precision build: far from the origin the float grid is coarse, and these show it.
+// Far Pyramid and Far Ragdolls (10000 km from the origin), Far Gate (Gear Lift 1000 km out). ek's positions are f32:
+// far from the origin the float grid is coarse, and these show it.
 
 #ifdef EK_DEV
-#define TILE_WORLD_CYCLES 10 // Box2D's samples in a debug build
+#define TILE_WORLD_CYCLES 10
 #else
 #define TILE_WORLD_CYCLES 600
 #endif
@@ -249,7 +249,7 @@ static void tile_world_step(demo_ctx_t *c) {
   if (demo_key_down(c, 'D')) car_set_speed(&s->car, w, -5.0f);
   demo_world_step(c);
   if (s->use_chains) {
-    demo_text(c, "chains built over {} tiles", sp_fmt_int(s->tile_count)); // Box2D prints the time it took too
+    demo_text(c, "chains built over {} tiles", sp_fmt_int(s->tile_count));
     demo_text(c, "{} chunks: {} loops trimmed to {} chains", sp_fmt_uint(s->ground_count), sp_fmt_int(s->loop_count), sp_fmt_int(s->chain_count));
     if (s->problem_chunk_count > 0) demo_text(c, "{} chunks reported ambiguous input", sp_fmt_int(s->problem_chunk_count));
   }

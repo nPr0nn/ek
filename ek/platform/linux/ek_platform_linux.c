@@ -50,6 +50,7 @@ struct ek_platform {
   pid_t url_children[8]; // xdg-open runs we still have to reap
   ek_io_t io;            // saves and data requests (ek_platform_io.c)
   ek_audio_device_t audio; // the sound device (ek_platform_audio.c)
+  ek_audio_device_t audio_in; // the input (a microphone)
 };
 
 // ---------------------------------------------------------------------------
@@ -82,6 +83,8 @@ struct ek_linux_wsi {
   void (*set_icon)(ek_platform_t *p, const u8 *rgba, u32 width, u32 height);
   void (*set_opacity)(ek_platform_t *p, f32 opacity);
   void (*focus)(ek_platform_t *p);
+  bool (*drag)(ek_platform_t *p);
+  void (*set_input_region)(ek_platform_t *p, const ek_window_rect_t *rects, u32 count);
   u32 (*monitors)(ek_platform_t *p, ek_monitor_t out[EK_MONITOR_MAX]);
   u32 (*window_monitor)(ek_platform_t *p);
   bool (*wait)(ek_platform_t *p, u64 timeout_ns);
@@ -742,12 +745,58 @@ ek_err_t ek_platform_user_dir(ek_platform_t *p, ek_arena_t *arena, sp_str_t org,
   return err;
 }
 
+// user-dirs.dirs has lines like XDG_MUSIC_DIR="$HOME/Music": a path in quotes, maybe starting with $HOME (xdg-user-dirs
+// writes nothing else). Without the file or the line, the default name under the home.
+ek_err_t ek_platform_known_dir(ek_platform_t *p, ek_arena_t *arena, ek_known_dir_t dir, sp_str_t *out) {
+  *out = (sp_str_t){0};
+  static const c8 *const keys[EK_DIR_COUNT] = { "", "XDG_DESKTOP_DIR", "XDG_DOCUMENTS_DIR", "XDG_DOWNLOAD_DIR",
+                                                "XDG_MUSIC_DIR", "XDG_PICTURES_DIR", "XDG_VIDEOS_DIR" };
+  static const c8 *const names[EK_DIR_COUNT] = { "", "Desktop", "Documents", "Downloads", "Music", "Pictures", "Videos" };
+  if ((u32)dir >= EK_DIR_COUNT) return EK_ERR_INVALID_ARGUMENT;
+  const c8 *home_c = getenv("HOME");
+  if (!home_c || home_c[0] != '/') return EK_ERR_NOT_FOUND;
+  sp_str_t home = sp_cstr_as_str(home_c);
+  if (dir == EK_DIR_HOME) {
+    *out = ek_path_join(arena, (sp_str_t){0}, home); // a copy
+    return EK_OK;
+  }
+  ek_temp_t t = ek_scratch_begin(arena);
+  const c8 *xdg = getenv("XDG_CONFIG_HOME");
+  sp_str_t config = xdg && xdg[0] == '/' ? sp_cstr_as_str(xdg) : ek_path_join(t.arena, home, sp_str_lit(".config"));
+  sp_mem_slice_t file = {0};
+  sp_str_t found = {0};
+  if (ek_platform_file_read(p, t.arena, ek_path_join(t.arena, config, sp_str_lit("user-dirs.dirs")), &file) == EK_OK) {
+    sp_str_t text = { .data = (const c8 *)file.data, .len = (u32)EK_MIN(file.len, (u64)UINT32_MAX) };
+    sp_str_t key = sp_cstr_as_str(keys[dir]);
+    for (u32 at = 0; at < text.len && !found.len;) {
+      u32 end = at;
+      while (end < text.len && text.data[end] != '\n') end++;
+      sp_str_t line = { .data = text.data + at, .len = end - at };
+      at = end + 1;
+      if (line.len < key.len + 3 || !EK_MEM_EQ(line.data, key.data, key.len) || line.data[key.len] != '=') continue;
+      sp_str_t v = { .data = line.data + key.len + 1, .len = line.len - key.len - 1 };
+      if (v.len < 2 || v.data[0] != '"' || v.data[v.len - 1] != '"') continue;
+      v = (sp_str_t){ .data = v.data + 1, .len = v.len - 2 };
+      if (v.len >= 5 && EK_MEM_EQ(v.data, "$HOME", 5)) {
+        sp_str_t rest = { .data = v.data + 5, .len = v.len - 5 };
+        while (rest.len && rest.data[0] == '/') rest = (sp_str_t){ .data = rest.data + 1, .len = rest.len - 1 };
+        found = rest.len ? ek_path_join(arena, home, rest) : ek_path_join(arena, (sp_str_t){0}, home);
+      } else if (v.data[0] == '/') {
+        found = ek_path_join(arena, (sp_str_t){0}, v);
+      }
+    }
+  }
+  ek_temp_end(t);
+  *out = found.len ? found : ek_path_join(arena, home, sp_cstr_as_str(names[dir]));
+  return EK_OK;
+}
+
 // ---------------------------------------------------------------------------
 // IO requests: on the IO thread (ek_platform_io.c).
 #if !defined(EK_BASE_ONLY)
 
-ek_audio_device_t *ek_platform_audio_device(ek_platform_t *p) {
-  return &p->audio;
+ek_audio_device_t *ek_platform_audio_device(ek_platform_t *p, bool input) {
+  return input ? &p->audio_in : &p->audio;
 }
 
 static ek_io_t *ek_platform_io_state(ek_platform_t *p) {
@@ -935,6 +984,14 @@ void ek_platform_window_set_icon(ek_platform_t *p, const u8 *rgba, u32 width, u3
 
 void ek_platform_window_set_opacity(ek_platform_t *p, f32 opacity) {
   if (p->wsi) p->wsi->set_opacity(p, EK_CLAMP(opacity, 0.0f, 1.0f));
+}
+
+bool ek_platform_window_drag(ek_platform_t *p) {
+  return p->wsi && p->wsi->drag(p);
+}
+
+void ek_platform_window_set_input_region(ek_platform_t *p, const ek_window_rect_t *rects, u32 count) {
+  if (p->wsi) p->wsi->set_input_region(p, rects, EK_MIN(count, EK_INPUT_REGION_MAX));
 }
 
 void ek_platform_window_focus(ek_platform_t *p) {

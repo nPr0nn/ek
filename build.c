@@ -44,6 +44,7 @@ int main(int argc, char **argv) {
   ek_build_game(b, &(ek_build_game_t){ .name = "ek_tests", .source = "tests/ek_tests.c", .test = true, .run = run_tests });
   ek_build_games_in(b, "samples");
   ek_build_games_in(b, "games");
+  ek_build_games_in(b, "apps");
   ek_build_copy_dir(b, "tests/data", ek_build_out(b, "data/tests")); // Twemoji, test sounds: for samples that show them
 
   // The tools are for this machine: the base layer and pure services (EK_BASE_ONLY) with its platform's defines.

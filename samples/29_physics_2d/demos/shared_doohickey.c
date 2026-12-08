@@ -1,4 +1,4 @@
-// Box2D's sample doohickey: two wheels with motorised bars joined by a springy, motorised prismatic slider.
+// A doohickey: two wheels with motorised bars joined by a springy, motorised prismatic slider.
 
 typedef struct {
   ek_phys2d_body_h wheel1, wheel2, bar1, bar2;

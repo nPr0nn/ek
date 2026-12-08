@@ -64,7 +64,7 @@ static void ek_phys2d_destroy_body_contacts(ek_phys2d_world_t *w, ek_phys2d_body
   }
 }
 
-// Box2D's b2Body_SetTransform: refresh the shape boxes; the fat box (and the tree) only changes when the shape box
+// Setting a transform: refresh the shape boxes; the fat box (and the tree) only changes when the shape box
 // leaves it.
 static void ek_phys2d_move_body_proxies(ek_phys2d_world_t *w, ek_phys2d_body_t *b, ek_phys2d_transform_t xf, bool mark_moved) {
   s32 sid = b->head_shape_id;
@@ -96,7 +96,7 @@ ek_phys2d_world_t *ek_phys2d_world_create(ek_arena_t *arena, const ek_phys2d_wor
   w->length_units_per_meter = L;
   w->linear_slop = 0.005f * L;
   w->speculative_distance = 4.0f * w->linear_slop;
-  w->recycle_distance = 10.0f * w->linear_slop; // Box2D: B2_CONTACT_RECYCLE_DISTANCE
+  w->recycle_distance = 10.0f * w->linear_slop;
   w->max_aabb_margin = 0.05f * L;
 
   if (d.zero_gravity) {
@@ -447,7 +447,7 @@ static bool ek_phys2d_overlap_aabb_cb(s32 proxy_id, u64 user_data, void *vctx) {
   return q->cb(s->handle, q->user_ctx);
 }
 
-// Box2D's b2MakeAABB then b2OffsetAABB: the box of a proxy relative to the query's origin, moved to the world.
+// The box of a proxy relative to the query's origin, moved to the world.
 static ek_phys2d_aabb_t ek_phys2d_proxy_world_box(const ek_vec2_t *points, u32 count, f32 radius, ek_vec2_t origin) {
   ek_phys2d_aabb_t a = { points[0], points[0] };
   for (u32 i = 1u; i < count; i++) {
@@ -459,7 +459,7 @@ static ek_phys2d_aabb_t ek_phys2d_proxy_world_box(const ek_vec2_t *points, u32 c
   return (ek_phys2d_aabb_t){ ek_vec2_add(origin, a.lower), ek_vec2_add(origin, a.upper) };
 }
 
-// A body's transform relative to a query's origin (Box2D's b2ToRelativeTransform).
+// A body's transform relative to a query's origin.
 static inline ek_phys2d_transform_t ek_phys2d_relative_transform(const ek_phys2d_world_t *w, const ek_phys2d_shape_t *s, ek_vec2_t origin) {
   ek_phys2d_transform_t xf = ek_phys2d_get_body_sim_const(w, &w->bodies[s->body_id])->transform;
   xf.p = ek_vec2_sub(xf.p, origin);
@@ -520,7 +520,7 @@ typedef struct {
   ek_phys2d_cast_cb_t *cb;
   void *user_ctx;
   f32 fraction;
-  ek_vec2_t origin; // rays: shapes are tested relative to the ray's origin, as Box2D does
+  ek_vec2_t origin; // rays: shapes are tested relative to the ray's origin
 } ek_phys2d_cast_query_t;
 
 static f32 ek_phys2d_ray_tree_cb(const ek_phys2d_ray_input_t *in, s32 proxy_id, u64 user_data, void *vctx) {
@@ -642,7 +642,7 @@ static bool ek_phys2d_explode_cb(s32 proxy_id, u64 user_data, void *vctx) {
   (void)proxy_id;
   ek_phys2d_explode_ctx_t *ctx = (ek_phys2d_explode_ctx_t *)vctx;
   ek_phys2d_world_t *w = ctx->world;
-  // Box2D's: the tree query already tested the shape's category against the mask; nothing else filters
+  // The tree query already tested the shape's category against the mask; nothing else filters
   const ek_phys2d_shape_t *s = &w->shapes[(u32)user_data];
   ek_phys2d_body_t *b = &w->bodies[s->body_id];
   if (b->type != EK_PHYS_DYNAMIC) return true;
@@ -780,7 +780,7 @@ ek_phys2d_body_h ek_phys2d_body_create(ek_phys2d_world_t *w, const ek_phys2d_bod
     b->local_index = (s32)set->body_sims.count;
     EK_PHYS2D_BUCKET_PUSH(&w->slab, set->body_sims, sim);
   } else if (d.start_asleep && !d.disable_sleep) {
-    // Box2D: a body created asleep gets a sleeping set of its own.
+    // A body created asleep gets a sleeping set of its own.
     u32 sh = ek_pool_alloc(&w->set_pool);
     s32 sidx = (s32)ek_handle_index(sh);
     ek_phys2d_solver_set_t *set = &w->solver_sets[sidx];
@@ -796,7 +796,7 @@ ek_phys2d_body_h ek_phys2d_body_create(ek_phys2d_world_t *w, const ek_phys2d_bod
     b->local_index = (s32)set->body_sims.count;
     EK_PHYS2D_BUCKET_PUSH(&w->slab, set->body_sims, sim);
     EK_PHYS2D_BUCKET_PUSH(&w->slab, set->body_states, st);
-    ek_phys2d_island_create_for_body(w, EK_PHYS2D_SET_AWAKE, b); // dynamic and kinematic bodies have islands (Box2D)
+    ek_phys2d_island_create_for_body(w, EK_PHYS2D_SET_AWAKE, b); // dynamic and kinematic bodies have islands
   }
 
   return b->handle;
@@ -806,10 +806,10 @@ void ek_phys2d_body_destroy(ek_phys2d_world_t *w, ek_phys2d_body_h h) {
   ek_phys2d_body_t *b = ek_phys2d_body_resolve(w, h);
   if (!b || w->locked) return;
 
-  // Box2D's b2DestroyBody order: joints (no waking), contacts, shapes in list order, chains, island, set.
+  // Destruction order: joints (no waking), contacts, shapes in list order, chains, island, set.
   while (b->head_joint_key != EK_PHYS2D_NULL_INDEX) {
     ek_phys2d_joint_t *j = &w->joints[b->head_joint_key >> 1];
-    ek_phys2d_joint_destroy(w, j->handle, true); // Box2D wakes the attached bodies
+    ek_phys2d_joint_destroy(w, j->handle, true); // wakes the attached bodies
   }
   ek_phys2d_destroy_body_contacts(w, b);
   while (b->head_shape_id != EK_PHYS2D_NULL_INDEX) {
@@ -849,7 +849,7 @@ ek_phys_body_type_t ek_phys2d_body_get_type(const ek_phys2d_world_t *w, ek_phys2
   return b ? b->type : EK_PHYS_STATIC;
 }
 
-// Box2D's b2SyncBodyFlags: the sim keeps its own fast and time-of-impact bits.
+// Body flags to the sim: the sim keeps its own fast and time-of-impact bits.
 static void ek_phys2d_sync_body_flags(ek_phys2d_world_t *w, ek_phys2d_body_t *b) {
   ek_phys2d_body_sim_t *sim = ek_phys2d_get_body_sim(w, b);
   u32 keep = (u32)(EK_PHYS2D_BODY_IS_FAST | EK_PHYS2D_BODY_HAD_TOI);
@@ -858,7 +858,7 @@ static void ek_phys2d_sync_body_flags(ek_phys2d_world_t *w, ek_phys2d_body_t *b)
   if (st) st->flags = b->flags & ~(u32)EK_PHYS2D_BODY_TRANSIENT_FLAGS;
 }
 
-// Box2D's b2Body_SetType.
+// Changing a body's type.
 void ek_phys2d_body_set_type(ek_phys2d_world_t *w, ek_phys2d_body_h h, ek_phys_body_type_t type) {
   ek_phys2d_body_t *b = ek_phys2d_body_resolve(w, h);
   if (!b || b->type == type || w->locked) return;
@@ -1034,7 +1034,7 @@ void ek_phys2d_body_apply_torque(ek_phys2d_world_t *w, ek_phys2d_body_h h, f32 t
   if (b->set_index != EK_PHYS2D_SET_AWAKE) return;
   ek_phys2d_get_body_sim(w, b)->torque += torque;
 }
-// Box2D's b2LimitVelocity: impulses can't push a body past the world's maximum linear speed.
+// Impulses can't push a body past the world's maximum linear speed.
 static void ek_phys2d_limit_velocity(ek_phys2d_body_state_t *st, f32 max_linear_speed) {
   f32 v2 = ek_phys2d_len_sq(st->linear_velocity);
   if (v2 > max_linear_speed * max_linear_speed) {
@@ -1095,7 +1095,7 @@ ek_phys2d_mass_data_t ek_phys2d_body_get_mass_data(const ek_phys2d_world_t *w, e
   const ek_phys2d_body_sim_t *sim = ek_phys2d_get_body_sim_const(w, b);
   return (ek_phys2d_mass_data_t){ b->mass, sim->local_center, b->inertia };
 }
-// Box2D's b2Body_SetMassData: the centre moves (and the linear velocity with it), extents are measured from the
+// Setting mass data: the centre moves (and the linear velocity with it), extents are measured from the
 // new centre, and cached manifolds are no longer valid.
 void ek_phys2d_body_set_mass_data(ek_phys2d_world_t *w, ek_phys2d_body_h h, ek_phys2d_mass_data_t md) {
   ek_phys2d_body_t *b = ek_phys2d_body_resolve(w, h);
@@ -1161,7 +1161,7 @@ void ek_phys2d_body_set_fixed_rotation(ek_phys2d_world_t *w, ek_phys2d_body_h h,
   else b->flags &= ~(u32)EK_PHYS2D_BODY_FIXED_ROTATION;
   ek_phys2d_body_sim_t *sim = ek_phys2d_get_body_sim(w, b);
   sim->flags = b->flags;
-  sim->inv_inertia = (b->inertia > 0.0f && !fixed) ? 1.0f / b->inertia : 0.0f; // Box2D: no type check
+  sim->inv_inertia = (b->inertia > 0.0f && !fixed) ? 1.0f / b->inertia : 0.0f; // no type check
   ek_phys2d_body_state_t *st = ek_phys2d_get_body_state(w, b);
   if (st) {
     st->flags = b->flags;
@@ -1178,7 +1178,7 @@ void ek_phys2d_body_set_awake(ek_phys2d_world_t *w, ek_phys2d_body_h h, bool awa
   if (awake) {
     ek_phys2d_wake_body(w, b);
   } else if (b->set_index == EK_PHYS2D_SET_AWAKE && b->island_id != EK_PHYS2D_NULL_INDEX) {
-    // Box2D: put the body's island to sleep now, splitting it first if it has a pending split (expensive).
+    // Put the body's island to sleep now, splitting it first if it has a pending split (expensive).
     if (w->islands[b->island_id].constraint_remove_count > 0u) {
       ek_temp_t t = ek_scratch_begin(NULL);
       ek_phys2d_island_split(w, b->island_id, t.arena);
@@ -1198,7 +1198,7 @@ void ek_phys2d_body_enable_sleep(ek_phys2d_world_t *w, ek_phys2d_body_h h, bool 
   }
   ek_phys2d_sync_body_flags(w, b);
 }
-// Box2D's b2Body_Disable and b2Body_Enable: a disabled body leaves its island, and its joints go to the disabled set.
+// Disabling and enabling: a disabled body leaves its island, and its joints go to the disabled set.
 void ek_phys2d_body_enable(ek_phys2d_world_t *w, ek_phys2d_body_h h, bool enable) {
   ek_phys2d_body_t *b = ek_phys2d_body_resolve(w, h);
   if (!b || w->locked) return;
@@ -1310,7 +1310,7 @@ ek_phys2d_aabb_t ek_phys2d_body_compute_aabb(const ek_phys2d_world_t *w, ek_phys
   return aabb;
 }
 
-// Box2D's body getters and toggles (body.c), in its order.
+// Body getters and toggles.
 ek_vec2_t ek_phys2d_body_get_local_point_velocity(const ek_phys2d_world_t *w, ek_phys2d_body_h h, ek_vec2_t local_point) {
   const ek_phys2d_body_t *b = ek_phys2d_body_resolve_const(w, h);
   const ek_phys2d_body_state_t *st = b ? ek_phys2d_get_body_state_const(w, b) : NULL;
@@ -1400,7 +1400,7 @@ bool ek_phys2d_body_is_contact_recycling_enabled(const ek_phys2d_world_t *w, ek_
   const ek_phys2d_body_t *b = ek_phys2d_body_resolve_const(w, h);
   return b && (b->flags & EK_PHYS2D_BODY_ENABLE_RECYCLING);
 }
-// Sets the flag on every shape of the body (Box2D leaves recycled contacts as they are here).
+// Sets the flag on every shape of the body (recycled contacts stay as they are).
 void ek_phys2d_body_enable_contact_events(ek_phys2d_world_t *w, ek_phys2d_body_h h, bool enable) {
   ek_phys2d_body_t *b = ek_phys2d_body_resolve(w, h);
   if (!b) return;
@@ -1502,7 +1502,7 @@ static ek_phys2d_shape_h ek_phys2d_shape_create_internal(ek_phys2d_world_t *w, e
   s->material = d.material;
   if (!d.zero_friction && d.material.friction == 0.0f) s->material.friction = 0.6f;
   s->density = d.zero_density ? 0.0f : (d.density > 0.0f ? d.density : 1.0f);
-  // Zero bits mean Box2D's default bits; the group index is kept (group -1 alone: "never collide with my group")
+  // Zero bits mean the default bits; the group index is kept (group -1 alone: "never collide with my group")
   s->filter = d.filter;
   if (d.filter.category_bits == 0ull && d.filter.mask_bits == 0ull) {
     s->filter = ek_phys_filter_default();
@@ -1580,7 +1580,7 @@ ek_phys2d_shape_h ek_phys2d_shape_create_polygon(ek_phys2d_world_t *w, ek_phys2d
   return (polygon && polygon->count >= 3u) ? ek_phys2d_shape_create_internal(w, body, desc, EK_PHYS2D_SHAPE_POLYGON, polygon) : EK_PHYS2D_NULL_SHAPE;
 }
 
-// Box2D's b2FixGhostVertices: a ghost on top of its segment end is moved one unit out along the normal.
+// Ghost vertices: a ghost on top of its segment end is moved one unit out along the normal.
 static void ek_phys2d_fix_ghost_vertices(ek_phys2d_chain_segment_t *cs, f32 linear_slop) {
   ek_vec2_t p1 = cs->segment.point1, p2 = cs->segment.point2;
   f32 tol_sq = linear_slop * linear_slop;
@@ -1593,7 +1593,7 @@ static void ek_phys2d_fix_ghost_vertices(ek_phys2d_chain_segment_t *cs, f32 line
     cs->ghost2 = ek_vec2_sub(p2, normal);
   }
 }
-// A chain segment without a chain: one-sided, smooth against its ghosts (Box2D's b2CreateChainSegmentShape).
+// A chain segment without a chain: one-sided, smooth against its ghosts.
 ek_phys2d_shape_h ek_phys2d_shape_create_chain_segment(ek_phys2d_world_t *w, ek_phys2d_body_h body, const ek_phys2d_shape_desc_t *desc,
                                                const ek_phys2d_chain_segment_t *chain_segment) {
   if (!chain_segment) return EK_PHYS2D_NULL_SHAPE;
@@ -1742,7 +1742,7 @@ ek_phys2d_chain_segment_t ek_phys2d_shape_get_chain_segment(const ek_phys2d_worl
   return (s && s->type == EK_PHYS2D_SHAPE_CHAIN_SEGMENT) ? s->chain_segment : (ek_phys2d_chain_segment_t){ 0 };
 }
 
-// Box2D's b2ResetProxy: the shape's contacts go (waking what touched), its boxes are recomputed, and its proxy is
+// Resetting a proxy: the shape's contacts go (waking what touched), its boxes are recomputed, and its proxy is
 // moved, or made again when its place in the tree changes (category bits, geometry).
 static void ek_phys2d_shape_reset_proxy(ek_phys2d_world_t *w, ek_phys2d_shape_t *s, bool destroy_proxy) {
   ek_phys2d_body_t *b = &w->bodies[s->body_id];
@@ -1794,7 +1794,7 @@ void ek_phys2d_shape_set_segment(ek_phys2d_world_t *w, ek_phys2d_shape_h h, cons
   s->aabb_margin = ek_phys2d_shape_compute_margin(s, w->max_aabb_margin);
   ek_phys2d_shape_reset_proxy(w, s, true);
 }
-// Box2D's b2Shape_SetChainSegment: not for segments of a chain.
+// Not for segments of a chain.
 void ek_phys2d_shape_set_chain_segment(ek_phys2d_world_t *w, ek_phys2d_shape_h h, const ek_phys2d_chain_segment_t *chain_segment) {
   ek_phys2d_shape_t *s = ek_phys2d_shape_resolve(w, h);
   if (!s || !chain_segment || w->locked) return;
@@ -1973,7 +1973,7 @@ ek_vec2_t ek_phys2d_shape_closest_point(const ek_phys2d_world_t *w, ek_phys2d_sh
   ek_phys2d_simplex_cache_t cache = { 0 };
   return ek_phys2d_shape_distance(&din, &cache).point_a;
 }
-// Box2D's b2Shape_ApplyWind: air drag on circles (their diameter), capsules (with lift off their side) and the
+// Wind: air drag on circles (their diameter), capsules (with lift off their side) and the
 // wind-facing edges of polygons (radius ignored), at the shape's velocity relative to the wind times `drag`.
 void ek_phys2d_shape_apply_wind(ek_phys2d_world_t *w, ek_phys2d_shape_h h, ek_vec2_t wind, f32 drag, f32 lift, bool wake) {
   ek_phys2d_shape_t *s = ek_phys2d_shape_resolve(w, h);
@@ -2142,7 +2142,7 @@ u32 ek_phys2d_chain_get_segments(const ek_phys2d_world_t *w, ek_phys2d_chain_h h
   for (u32 i = 0u; i < n; i++) out_segments[i] = w->shapes[ch->shape_indices.data[i]].handle;
   return n;
 }
-// Box2D sets chain materials without touching recycled contacts.
+// Chain materials change without touching recycled contacts.
 void ek_phys2d_chain_set_all_materials(ek_phys2d_world_t *w, ek_phys2d_chain_h h, const ek_phys_material_t *material) {
   ek_phys2d_chain_t *ch = ek_phys2d_chain_resolve(w, h);
   if (!ch || !material || w->locked) return;
@@ -2239,7 +2239,7 @@ static ek_color_t ek_phys2d_body_color(const ek_phys2d_body_t *b, const ek_phys2
       255u,
     };
   }
-  return (ek_color_t){ 242u, 168u, 152u, 255u }; // Box2D LightPink/Coral dynamic
+  return (ek_color_t){ 242u, 168u, 152u, 255u }; // light coral: dynamic
 }
 
 static void ek_phys2d_u32_to_str(u32 v, c8 *buf) {

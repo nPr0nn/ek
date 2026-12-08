@@ -30,6 +30,9 @@ typedef struct {
   bool ready;
   bool hot; // -hot: hot-reloadable game modules + ek_host
   bool no_avx2; // -no-avx2 or ek_build_engine_avx2(b, false): x86-64 builds for CPUs without AVX2
+  bool slang; // -slang: a .slang shader replaces the .bento one of the same name (Bento is the default)
+  u8 slangc;  // 0: not looked for yet; 1: found; 2: missing (said once)
+  sp_str_t shaderc; // out/tools/ek_shaderc once a build needs it
   sp_str_t host_exe, host_lib, hot_dll_stub;
   sp_da(ek_build_hot_game_t) hot_games;
 } ek_build_engine_t;
@@ -48,6 +51,7 @@ static bool ek_build_engine_after(ek_build_t *b);
 static const ek_build_program_t *ek_build_find_game(ek_build_t *b, sp_str_t name);
 static s32  ek_build_cmd_serve(ek_build_t *b, ek_build_strs_t args);
 static s32  ek_build_cmd_hot_def(ek_build_t *b, ek_build_strs_t args);
+static sp_str_t ek_build_plan_shaderc(ek_build_t *b, ek_build_engine_t *e);
 
 static ek_build_engine_t *ek_build_engine(ek_build_t *b) {
   if (b->engine) return b->engine;
@@ -62,6 +66,7 @@ static ek_build_engine_t *ek_build_engine(ek_build_t *b) {
   b->after = ek_build_engine_after;
   e->hot = ek_build_flag(b, "-hot", "hot-reloadable game module (run watches and rebuilds on save)");
   e->no_avx2 = ek_build_flag(b, "-no-avx2", "x86-64: run on CPUs without AVX2 too (before ~2013); physics is slower");
+  e->slang = ek_build_flag(b, "-slang", "compile a .slang shader with slangc where a .bento one has the same name");
   ek_build_command(b, "serve", "serve the web build (-port N, -no-open)", ek_build_cmd_serve);
   ek_build_command(b, "_ek_hot_def", SP_NULLPTR, ek_build_cmd_hot_def);
   return e;
@@ -137,14 +142,59 @@ static sp_str_t ek_build_slangc(ek_build_t *b) {
   return ek_build_has_file(local) ? local : EK_S("slangc");
 }
 
-// dir's .slang files to out_dir, as SPIR-V or WGSL. ek_shared.slang is include-only.
-static void ek_build_add_shaders(ek_build_t *b, sp_str_t dir, sp_str_t out_dir) {
+static bool ek_build_has_shader(ek_build_strs_t files, sp_str_t stem, const c8 *ext) {
+  sp_da_for(files, i) if (sp_str_equal(sp_fs_get_stem(files[i]), stem) && sp_str_ends_with(files[i], sp_cstr_as_str(ext))) return true;
+  return false;
+}
+
+// One .bento through ek_shaderc (SPIR-V, or WGSL for the web); `bindless` is the value of ek_shared's Ek.Bindless,
+// or NULL for a shader that doesn't import it.
+static void ek_build_add_bento(ek_build_t *b, ek_build_engine_t *e, ek_build_strs_t bento, u64 i, sp_str_t out,
+                               const c8 *bindless) {
   bool web = b->target == EK_BUILD_WEB;
-  ek_build_strs_t files = ek_build_dir(b, dir, SP_FS_KIND_FILE, false), slang = ek_build_list(b);
-  sp_da_for(files, i) if (sp_str_ends_with(files[i], EK_S(".slang"))) sp_da_push(slang, EK_F(b, "{}/{}", EK_STR(dir), EK_STR(files[i])));
+  ek_build_job_t s = { .out = out, .args = ek_build_list(b), .inputs = ek_build_list(b), .verb = "shader",
+                       .label = bento[i] };
+  sp_da_push(s.args, e->shaderc);
+  sp_da_push(s.args, bento[i]);
+  sp_da_push(s.args, EK_S("-o"));
+  sp_da_push(s.args, s.out);
+  sp_da_push(s.args, EK_S("--std"));
+  sp_da_push(s.args, EK_F(b, "{}/_vendors/shokado/std/std.bento", EK_STR(e->dir)));
+  sp_da_push(s.args, EK_S("-I"));
+  sp_da_push(s.args, EK_F(b, "{}/shaders", EK_STR(e->dir)));
+  if (web) ek_build_push_words(b, &s.args, EK_S("--target wgsl"));
+  ek_build_push_all(&s.inputs, bento); // any of them may be imported
+  sp_da_push(s.inputs, e->shaderc);
+  if (bindless) {
+    sp_da_push(s.args, EK_F(b, "--feature=ek_shared::Ek.Bindless={}", EK_CSTR(bindless)));
+    sp_da_push(s.inputs, EK_F(b, "{}/shaders/ek_shared.bento", EK_STR(e->dir)));
+  }
+  ek_build_add(b, s);
+}
+
+// dir's shaders to out_dir: .slang through slangc, .bento through ek_shaderc (SPIR-V, or WGSL on the web). A shader
+// written in both is Bento's unless -slang. *_shared files are include-only.
+static bool ek_build_add_shaders(ek_build_t *b, ek_build_engine_t *e, sp_str_t dir, sp_str_t out_dir) {
+  bool ok = true, web = b->target == EK_BUILD_WEB;
+  ek_build_strs_t files = ek_build_dir(b, dir, SP_FS_KIND_FILE, false), slang = ek_build_list(b), bento = ek_build_list(b);
+  sp_da_for(files, i) {
+    if (sp_str_ends_with(files[i], EK_S(".slang"))) sp_da_push(slang, EK_F(b, "{}/{}", EK_STR(dir), EK_STR(files[i])));
+    if (sp_str_ends_with(files[i], EK_S(".bento"))) sp_da_push(bento, EK_F(b, "{}/{}", EK_STR(dir), EK_STR(files[i])));
+  }
   sp_da_for(slang, i) {
     sp_str_t stem = sp_fs_get_stem(slang[i]);
     if (sp_str_ends_with(stem, EK_S("_shared"))) continue;
+    if (!e->slang && ek_build_has_shader(bento, stem, ".bento")) continue;
+    // slangc only for builds that compile Slang: the engine's shaders are all Bento's by default.
+    if (!e->slangc) {
+      e->slangc = ek_build_need(b, ek_build_cstr(b, ek_build_slangc(b)),
+                                "the Slang shader compiler: https://github.com/shader-slang/slang/releases; put it on PATH, in tools/bin/, or in SLANGC")
+                    ? 1 : 2;
+    }
+    if (e->slangc == 2) {
+      ok = false;
+      continue;
+    }
     ek_build_job_t s = { .out = EK_F(b, "{}/{}{}", EK_STR(out_dir), EK_STR(stem), EK_CSTR(web ? ".wgsl" : ".spv")),
                          .args = ek_build_list(b), .inputs = ek_build_list(b), .verb = "shader", .label = slang[i] };
     sp_da_push(s.args, ek_build_slangc(b));
@@ -161,11 +211,29 @@ static void ek_build_add_shaders(ek_build_t *b, sp_str_t dir, sp_str_t out_dir) 
       v.args = ek_build_list(b);
       sp_da_push(v.args, ek_build_slangc(b));
       sp_da_push(v.args, slang[i]);
-      ek_build_push_words(b, &v.args, EK_S("-DEK_BINDLESS -target spirv -fvk-use-entrypoint-name -o"));
+      // 39001: the comparison sampler array is the sampler array seen as another type (ek_shared.slang).
+      ek_build_push_words(b, &v.args, EK_S("-DEK_BINDLESS -warnings-disable 39001 -target spirv -fvk-use-entrypoint-name -o"));
       sp_da_push(v.args, v.out);
       ek_build_add(b, v);
     }
   }
+  sp_da_for(bento, i) {
+    sp_str_t stem = sp_fs_get_stem(bento[i]);
+    if (sp_str_ends_with(stem, EK_S("_shared"))) continue;
+    bool twin = ek_build_has_shader(slang, stem, ".slang");
+    if (twin && e->slang) continue;
+    if (!e->shaderc.len) e->shaderc = ek_build_plan_shaderc(b, e);
+    // The engine's variants (ek_shared.bento's feature Ek): Bindless false for a shader that imports it, and a
+    // <stem>_bindless.spv with it true for one that says Ek.Bindless, as EK_BINDLESS does for Slang.
+    sp_str_t text = {0};
+    bool shared = sp_fs_read(b->mem, bento[i], &text) == SP_OK && sp_str_contains(text, EK_S("import ek_shared;"));
+    ek_build_add_bento(b, e, bento, i, EK_F(b, "{}/{}{}", EK_STR(out_dir), EK_STR(stem), EK_CSTR(web ? ".wgsl" : ".spv")),
+                       shared ? "false" : NULL);
+    if (!web && shared && sp_str_contains(text, EK_S("Ek.Bindless"))) {
+      ek_build_add_bento(b, e, bento, i, EK_F(b, "{}/{}_bindless.spv", EK_STR(out_dir), EK_STR(stem)), "true");
+    }
+  }
+  return ok;
 }
 
 // --- toolchains ---
@@ -335,8 +403,7 @@ static bool ek_build_plan_web(ek_build_t *b, ek_build_engine_t *e) {
 
 // What the steps run, checked before any of them does: all that is missing is said at once.
 static bool ek_build_engine_tools(ek_build_t *b) {
-  bool ok = ek_build_need(b, ek_build_cstr(b, ek_build_slangc(b)),
-                          "the Slang shader compiler: https://github.com/shader-slang/slang/releases; put it on PATH, in tools/bin/, or in SLANGC");
+  bool ok = true;
   if (b->target == EK_BUILD_WEB) ok = ek_build_need(b, "wasm-ld", "it comes with LLVM's lld (often a package called lld)") && ok;
   if (b->target == EK_BUILD_WINDOWS) {
     ok = ek_build_need(b, "lld-link", "it comes with LLVM's lld (often a package called lld)") && ok;
@@ -364,7 +431,7 @@ static bool ek_build_plan_engine(ek_build_t *b, ek_build_engine_t *e) {
                                                                                                     : ek_build_plan_web(b, e);
   e->ready = e->ready && ek_build_engine_tools(b);
   if (!e->ready) return false;
-  // x86-64 builds assume AVX2 (Intel since 2013, AMD since 2015): the physics solver runs 8 wide, as Box2D picks at run
+  // x86-64 builds assume AVX2 (Intel since 2013, AMD since 2015): the physics solver runs 8 wide, which other engines pick at run
   // time. A program built so stops on an older CPU at its first instruction, with no message: games that must run
   // there say -no-avx2 or ek_build_engine_avx2(b, false). Same results either way.
   bool x64 = (b->target == EK_BUILD_LINUX && ek_build_host_arch() == EK_BUILD_X64) ||
@@ -375,7 +442,7 @@ static bool ek_build_plan_engine(ek_build_t *b, ek_build_engine_t *e) {
     ek_build_push_all(lists[i], e->flags);
     ek_build_push_common(b, lists[i]);
   }
-  ek_build_add_shaders(b, EK_F(b, "{}/shaders", EK_STR(e->dir)), EK_F(b, "{}/data/shaders", EK_STR(b->out)));
+  if (!ek_build_add_shaders(b, e, EK_F(b, "{}/shaders", EK_STR(e->dir)), EK_F(b, "{}/data/shaders", EK_STR(b->out)))) return false;
   ek_build_add_copy_dir(b, EK_F(b, "{}/_vendors/fonts", EK_STR(e->dir)), EK_F(b, "{}/data/fonts", EK_STR(b->out))); // with their licences
   return true;
 }
@@ -574,13 +641,11 @@ static void ek_build_link_web(ek_build_t *b, const ek_build_program_t *p, const 
   ek_build_add(b, s);
 }
 
-// The cooker (ek/cook/ek_cook.c), for this machine whatever the build is for: out/tools/ek_cook, one clang call. It
-// has the engine's core (EK_CORE_ONLY) and cgltf, which never reach a game. Unoptimised: it compiles in about half a
-// second, and cooks the 7 MB Flight Helmet in 29 ms (18 at -O2, which took 4.7 s to build).
-static sp_str_t ek_build_plan_cooker(ek_build_t *b, ek_build_engine_t *e) {
+// A build-time program for this machine whatever the build is for (out/tools/NAME), one clang call over the engine's
+// core (EK_CORE_ONLY) and what only it links. Unoptimised: these compile in seconds and run in milliseconds.
+static sp_str_t ek_build_plan_host_tool(ek_build_t *b, ek_build_engine_t *e, const c8 *name, sp_str_t source, ek_build_strs_t flags) {
   bool windows = ek_build_host() == EK_BUILD_WINDOWS;
-  sp_str_t out = EK_F(b, "out/tools/ek_cook{}", EK_CSTR(windows ? ".exe" : ""));
-  sp_str_t source = EK_F(b, "{}/cook/ek_cook.c", EK_STR(e->dir));
+  sp_str_t out = EK_F(b, "out/tools/{}{}", EK_CSTR(name), EK_CSTR(windows ? ".exe" : ""));
   ek_build_job_t s = { .verb = "compile", .out = out, .inputs = ek_build_list(b), .depfile = EK_F(b, "{}.d", EK_STR(out)),
                        .color = true, .label = source, .args = ek_build_list(b) };
   sp_da_push(s.args, b->cc);
@@ -588,8 +653,10 @@ static sp_str_t ek_build_plan_cooker(ek_build_t *b, ek_build_engine_t *e) {
   ek_build_push_words(b, &s.args, windows ? EK_S("-DEK_PLATFORM_WIN32 -DEK_WSI_WIN32 -DEK_GPU_VULKAN -DUNICODE -D_UNICODE -DNOMINMAX")
                                           : EK_S("-D_DEFAULT_SOURCE -DEK_PLATFORM_LINUX -DEK_WSI_X11 -DEK_WSI_WAYLAND -DEK_GPU_VULKAN"));
   ek_build_push_dirs(b, e, &s.args);
+  ek_build_push_all(&s.args, flags);
   if (b->ci) sp_da_push(s.args, EK_S("-Werror"));
-  sp_da_push(s.args, EK_S("-MMD"));
+  // -MD, not -MMD: vendored code is on the -isystem path (Shokado, cgltf), and a patch to it must rebuild the tool.
+  sp_da_push(s.args, EK_S("-MD"));
   sp_da_push(s.args, EK_S("-MF"));
   sp_da_push(s.args, s.depfile);
   sp_da_push(s.args, source);
@@ -599,6 +666,24 @@ static sp_str_t ek_build_plan_cooker(ek_build_t *b, ek_build_engine_t *e) {
   sp_da_push(s.inputs, source);
   ek_build_add(b, s);
   return out;
+}
+
+// The cooker (ek/cook/ek_cook.c): cgltf, which never reaches a game. It compiles in about half a second, and cooks
+// the 7 MB Flight Helmet in 29 ms (18 at -O2, which took 4.7 s to build).
+static sp_str_t ek_build_plan_cooker(ek_build_t *b, ek_build_engine_t *e) {
+  return ek_build_plan_host_tool(b, e, "ek_cook", EK_F(b, "{}/cook/ek_cook.c", EK_STR(e->dir)), ek_build_list(b));
+}
+
+// The shader compiler for .bento (ek/shaders/ek_shaderc.c): Shokado, which never reaches a game either. Shokado's
+// sources include their headers by bare name, hence its folders on the system include path.
+static sp_str_t ek_build_plan_shaderc(ek_build_t *b, ek_build_engine_t *e) {
+  ek_build_strs_t flags = ek_build_list(b);
+  const c8 *const dirs[] = { "lib/shokado", "lib/bento", "bin" };
+  SP_CARR_FOR(dirs, i) {
+    sp_da_push(flags, EK_S("-isystem"));
+    sp_da_push(flags, EK_F(b, "{}/_vendors/shokado/src/{}", EK_STR(e->dir), EK_CSTR(dirs[i])));
+  }
+  return ek_build_plan_host_tool(b, e, "ek_shaderc", EK_F(b, "{}/shaders/ek_shaderc.c", EK_STR(e->dir)), flags);
 }
 
 // A game's assets: each glTF (.gltf, with the buffers and images beside it; .glb) cooked to .ekmodel at the same
@@ -653,7 +738,7 @@ static bool ek_build_plan_game(ek_build_t *b, const ek_build_program_t *p) {
         break;
     }
   }
-  if (g->dir) ek_build_add_shaders(b, sp_cstr_as_str(g->dir), EK_F(b, "{}/data", EK_STR(b->out)));
+  if (g->dir && !ek_build_add_shaders(b, e, sp_cstr_as_str(g->dir), EK_F(b, "{}/data", EK_STR(b->out)))) return false;
   if (g->data && ek_build_is_dir(g->data)) ek_build_add_copy_dir(b, sp_cstr_as_str(g->data), EK_F(b, "{}/data/{}", EK_STR(b->out), EK_CSTR(p->name)));
   if (g->assets && ek_build_is_dir(g->assets)) ek_build_cook_assets(b, e, p, sp_cstr_as_str(g->assets));
   return true;

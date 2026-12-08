@@ -323,6 +323,8 @@ Outside game time: replays see today's values. Show them, don't simulate with th
 | `void ek_window_set_icon(e, rgba, width, height)` | RGBA rows, 64x64 or larger; NULL: the default. Sets the page's icon on the web. |
 | `void ek_window_set_opacity(e, opacity)` | 0..1 (X11 needs a compositor). |
 | `void ek_window_focus(e)` | Ask to come to the front. |
+| `bool ek_window_drag(e)` | In the frame the button went down on your own title bar or panel: the window manager moves the window until the button comes up (floating tools, undecorated windows). False where it can't (web, replays). |
+| `bool ek_window_set_input_region(e, rects, count)` | Where the window takes the mouse (draw coordinates, up to 16 rects); elsewhere clicks go through to what's under it. NULL: the whole window. Wayland and X11 (XFixes). |
 
 ### Monitors and the desktop
 
@@ -441,6 +443,7 @@ everywhere; `ek_path_*` (`base/ek_path.h`) splits and joins them.
 | `ek_err_t ek_fs_info(e, path, ek_file_info_t *out)` | Size, time, whether it is a directory. |
 | `ek_err_t ek_fs_list(e, arena, dir, ek_file_info_t **out, u32 *count)` | |
 | `ek_err_t ek_fs_working_dir(e, arena, sp_str_t *out)` | |
+| `ek_err_t ek_fs_known_dir(e, arena, dir, sp_str_t *out)` | The user's folders: `EK_DIR_HOME`, `_DESKTOP`, `_DOCUMENTS`, `_DOWNLOADS`, `_MUSIC`, `_PICTURES`, `_VIDEOS` (not created: `ek_fs_make_dir` before writing). |
 
 Save names are plain file names (no folders, no leading dot). Up to 64 requests run at once; a request that can't
 start returns the null request with status `FAILED`.
@@ -487,6 +490,12 @@ Formats: WAV, QOA, Ogg Vorbis and MP3. Loading decodes the whole sound; streamed
 | `u32 ek_audio_rate(e)` | Frames per second (48000). |
 | `u64 ek_audio_clock(e)` | Frames mixed since the device opened: schedule exact starts from it (`ek_play_t.at`). |
 | `ek_vec2_t ek_audio_peak(e)` | The loudest sample, left and right, of the last mix (meters). |
+| `bool ek_mic_start(e, channels)` | The microphone (the default input), 1 or 2 channels at `ek_audio_rate`, on its own thread. PipeWire, then ALSA; elsewhere and headless the null input (silence). Lane 0. |
+| `bool ek_mic_start_pro(e, const ek_mic_desc_t *)` | `channels`, `device` (an id from `ek_mic_devices`). |
+| `void ek_mic_stop(e)` | |
+| `u32 ek_mic_devices(e, ek_mic_device_t *out, max)` | The inputs there are: `id`, `name`, `is_default`. Takes milliseconds: not every frame. |
+| `u32 ek_mic_read(e, frames, max)` | Takes what it heard (about 5 s are kept): read every frame. Returns frames taken. |
+| `ek_mic_info_t ek_mic_info(e)` | `open`, `backend`, `rate`, `channels`, `frames` read, `waiting`, `dropped`, `peak`. |
 
 ### Textures and images
 

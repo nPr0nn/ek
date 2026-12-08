@@ -4,7 +4,7 @@
 // Pure L2 2D rigid-body physics engine (ek/physics/2d/).
 // Zero OS/GPU dependencies, builds with EK_CORE_ONLY / EK_BASE_ONLY.
 // Arenas only, generational handles, zero mutable globals, deterministic across lanes & ISAs.
-// A port of Box2D (MIT, Copyright (c) 2022 Erin Catto: LICENSE-box2d.txt in this folder).
+// Derived from Box2D (MIT, Copyright (c) 2022 Erin Catto): its licence is LICENSE-box2d.txt in this folder.
 
 #include "base/ek_base.h"
 #include "base/ek_arena.h"
@@ -76,7 +76,7 @@ typedef struct {
 } ek_phys2d_mass_data_t;
 
 // Inline 2D rotation & transform ops
-// An angle in [-pi, pi]. Large angles lose precision: unwind them regularly. (Box2D's b2UnwindAngle: rounds through
+// An angle in [-pi, pi]. Large angles lose precision: unwind them regularly. (Rounds through
 // doubles, no libm.)
 static inline f32 ek_phys2d_unwind_angle(f32 radians) {
   f32 x = radians < -1.0e6f ? -1.0e6f : (radians > 1.0e6f ? 1.0e6f : radians);
@@ -87,7 +87,7 @@ static inline f32 ek_phys2d_unwind_angle(f32 radians) {
   return (f32)(a - k * two_pi);
 }
 
-// Cosine and sine of an angle, the same bits on every platform and compiler (Box2D's b2ComputeCosSin: rational
+// Cosine and sine of an angle, the same bits on every platform and compiler (rational
 // approximations, normalized; about 1e-3 from the true values).
 static inline ek_phys2d_rot_t ek_phys2d_cos_sin(f32 radians) {
   f32 x = ek_phys2d_unwind_angle(radians);
@@ -115,7 +115,7 @@ static inline ek_phys2d_rot_t ek_phys2d_cos_sin(f32 radians) {
   return (ek_phys2d_rot_t){ c * inv, sn * inv };
 }
 
-// A rotation from an angle (Box2D's b2MakeRot, through ek_phys2d_cos_sin: deterministic, not libm's cos and sin).
+// A rotation from an angle (through ek_phys2d_cos_sin: deterministic, not libm's cos and sin).
 static inline ek_phys2d_rot_t ek_phys2d_rot_make(f32 radians) { return ek_phys2d_cos_sin(radians); }
 
 static inline ek_phys2d_rot_t ek_phys2d_rot_normalize(ek_phys2d_rot_t q) {
@@ -124,7 +124,7 @@ static inline ek_phys2d_rot_t ek_phys2d_rot_normalize(ek_phys2d_rot_t q) {
   return (ek_phys2d_rot_t){ q.c * inv, q.s * inv };
 }
 
-// A rotation as given when it is unit length (Box2D's b2IsNormalized tolerance), else normalized; zero is the identity.
+// A rotation as given when it is unit length (within 6e-4), else normalized; zero is the identity.
 static inline ek_phys2d_rot_t ek_phys2d_rot_sanitize(ek_phys2d_rot_t q) {
   f32 qq = q.c * q.c + q.s * q.s;
   if (qq == 0.0f) return EK_PHYS2D_ROT_IDENTITY;
@@ -133,7 +133,7 @@ static inline ek_phys2d_rot_t ek_phys2d_rot_sanitize(ek_phys2d_rot_t q) {
   return ek_phys2d_rot_normalize(q);
 }
 
-// Box2D's b2Atan2: a minimax polynomial, the same on every platform (joint angles, target transforms).
+// Atan2: a minimax polynomial, the same on every platform (joint angles, target transforms).
 static inline f32 ek_phys2d_atan2(f32 y, f32 x) {
   if (x == 0.0f && y == 0.0f) return 0.0f;
   f32 ax = x < 0.0f ? -x : x, ay = y < 0.0f ? -y : y;
@@ -221,7 +221,7 @@ static inline ek_vec2_t ek_phys2d_cross_vs(ek_vec2_t v, f32 s) { return (ek_vec2
 static inline ek_vec2_t ek_phys2d_cross_sv(f32 s, ek_vec2_t v) { return (ek_vec2_t){ -s * v.y, s * v.x }; }
 static inline ek_vec2_t ek_phys2d_left_perp(ek_vec2_t v) { return (ek_vec2_t){ -v.y, v.x }; }
 static inline ek_vec2_t ek_phys2d_right_perp(ek_vec2_t v) { return (ek_vec2_t){ v.y, -v.x }; }
-// Box2D's rounding: (1 - t) a + t b, and normalization that returns zero below 1000 FLT_MIN squared length.
+// Rounding: (1 - t) a + t b, and normalization that returns zero below 1000 FLT_MIN squared length.
 static inline ek_vec2_t ek_phys2d_lerp(ek_vec2_t a, ek_vec2_t b, f32 t) {
   return (ek_vec2_t){ (1.0f - t) * a.x + t * b.x, (1.0f - t) * a.y + t * b.y };
 }
@@ -233,7 +233,7 @@ static inline ek_vec2_t ek_phys2d_normalize(ek_vec2_t a) {
   }
   return (ek_vec2_t){ 0.0f, 0.0f };
 }
-// The length (out) and the unit vector; zero for tiny vectors (Box2D's b2GetLengthAndNormalize).
+// The length (out) and the unit vector; zero for tiny vectors.
 static inline ek_vec2_t ek_phys2d_get_length_and_normalize(f32 *length, ek_vec2_t a) {
   f32 len_sq = a.x * a.x + a.y * a.y;
   if (len_sq > 1000.0f * FLT_MIN) {
@@ -666,7 +666,7 @@ typedef struct {
   bool disable_sleep;                // default false (sleep enabled)
   bool disable_continuous;           // default false (CCD enabled)
   // Fast dynamic bodies also sweep against dynamic and kinematic bodies (and each other), as bullets do and more:
-  // costs a sweep per fast body against the dynamic tree. Off: Box2D's rule (fast bodies sweep against static ones).
+  // costs a sweep per fast body against the dynamic tree. Off: fast bodies sweep against static ones only.
   bool dynamic_continuous;
   bool disable_warm_starting;        // default false (warm-starting enabled)
   // Pool capacity budgets (0 = sensible defaults).
@@ -1046,7 +1046,7 @@ ek_phys2d_joint_events_t   ek_phys2d_world_joint_events(const ek_phys2d_world_t 
 
 // World spatial queries & explosions
 ek_phys2d_tree_stats_t ek_phys2d_world_overlap_aabb(const ek_phys2d_world_t *world, ek_phys2d_aabb_t aabb, ek_phys_query_filter_t filter, ek_phys2d_overlap_cb_t *cb, void *ctx);
-// Shape and mover queries are relative to an origin (Box2D's): the proxy or capsule is given about it, the planes found
+// Shape and mover queries are relative to an origin: the proxy or capsule is given about it, the planes found
 // come back about it, and the shapes are tested about it, so a query far from the world's origin keeps its precision.
 ek_phys2d_tree_stats_t ek_phys2d_world_overlap_shape(const ek_phys2d_world_t *world, ek_vec2_t origin, const ek_phys2d_shape_proxy_t *proxy, ek_phys_query_filter_t filter, ek_phys2d_overlap_cb_t *cb, void *ctx);
 ek_phys2d_tree_stats_t ek_phys2d_world_cast_ray(const ek_phys2d_world_t *world, ek_vec2_t origin, ek_vec2_t translation, ek_phys_query_filter_t filter, ek_phys2d_cast_cb_t *cb, void *ctx);
@@ -1244,8 +1244,8 @@ f32                ek_phys2d_joint_get_force_threshold(const ek_phys2d_world_t *
 void               ek_phys2d_joint_set_torque_threshold(ek_phys2d_world_t *world, ek_phys2d_joint_h joint, f32 threshold);
 f32                ek_phys2d_joint_get_torque_threshold(const ek_phys2d_world_t *world, ek_phys2d_joint_h joint);
 
-// Joint runtime controls: Box2D's, named after it (b2RevoluteJoint_SetTargetMotorSpeed is
-// ek_phys2d_revolute_set_target_motor_speed). Setters store what they are given, as Box2D's do.
+// Joint runtime controls, named ek_phys2d_<joint>_<verb> (ek_phys2d_revolute_set_target_motor_speed). Setters store
+// what they are given.
 // Distance joints
 void ek_phys2d_distance_set_rest_length(ek_phys2d_world_t *world, ek_phys2d_joint_h joint, f32 length);
 f32  ek_phys2d_distance_get_rest_length(const ek_phys2d_world_t *world, ek_phys2d_joint_h joint);

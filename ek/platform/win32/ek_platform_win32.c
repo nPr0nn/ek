@@ -36,6 +36,7 @@ struct ek_platform {
   ek_win32_pads_t *pads;     // NULL until the first poll
   ek_io_t io;                // saves and data requests (ek_platform_io.c)
   ek_audio_device_t audio;   // the sound device (ek_platform_audio.c)
+  ek_audio_device_t audio_in; // the input (a microphone)
 };
 
 // ---------------------------------------------------------------------------
@@ -711,12 +712,37 @@ ek_err_t ek_platform_user_dir(ek_platform_t *p, ek_arena_t *arena, sp_str_t org,
   return err;
 }
 
+// FOLDERID_Profile, _Desktop, _Documents, _Downloads, _Music, _Pictures, _Videos (knownfolders.h).
+static const GUID ek_win32_known_dirs[EK_DIR_COUNT] = {
+  { 0x5E6C858F, 0x0E22, 0x4760, { 0x9A, 0xFE, 0xEA, 0x33, 0x17, 0xB6, 0x71, 0x73 } },
+  { 0xB4BFCC3A, 0xDB2C, 0x424C, { 0xB0, 0x29, 0x7F, 0xE9, 0x9A, 0x87, 0xC6, 0x41 } },
+  { 0xFDD39AD0, 0x238F, 0x46AF, { 0xAD, 0xB4, 0x6C, 0x85, 0x48, 0x03, 0x69, 0xC7 } },
+  { 0x374DE290, 0x123F, 0x4565, { 0x91, 0x64, 0x39, 0xC4, 0x92, 0x5E, 0x46, 0x7B } },
+  { 0x4BD8D571, 0x6D19, 0x48D3, { 0xBE, 0x97, 0x42, 0x22, 0x20, 0x08, 0x0E, 0x43 } },
+  { 0x33E28130, 0x4E1E, 0x4676, { 0x83, 0x5A, 0x98, 0x39, 0x5C, 0x3B, 0xC3, 0xBB } },
+  { 0x18989B1D, 0x99B5, 0x455B, { 0x84, 0x1C, 0xAB, 0x7C, 0x74, 0xE4, 0xDD, 0xFC } },
+};
+
+ek_err_t ek_platform_known_dir(ek_platform_t *p, ek_arena_t *arena, ek_known_dir_t dir, sp_str_t *out) {
+  (void)p;
+  *out = (sp_str_t){0};
+  if ((u32)dir >= EK_DIR_COUNT) return EK_ERR_INVALID_ARGUMENT;
+  wchar_t *w = NULL;
+  if (SHGetKnownFolderPath(&ek_win32_known_dirs[dir], 0, NULL, &w) != S_OK || !w) {
+    if (w) CoTaskMemFree(w);
+    return EK_ERR_NOT_FOUND;
+  }
+  *out = ek_win32_utf8(arena, w, -1);
+  CoTaskMemFree(w);
+  return EK_OK;
+}
+
 #if !defined(EK_BASE_ONLY)
 // ---------------------------------------------------------------------------
 // IO requests: on the IO thread (ek_platform_io.c).
 
-ek_audio_device_t *ek_platform_audio_device(ek_platform_t *p) {
-  return &p->audio;
+ek_audio_device_t *ek_platform_audio_device(ek_platform_t *p, bool input) {
+  return input ? &p->audio_in : &p->audio;
 }
 
 static ek_io_t *ek_platform_io_state(ek_platform_t *p) {

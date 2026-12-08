@@ -21,7 +21,7 @@ static void recreate_static_step(demo_ctx_t *c) {
     s->ground = (ek_phys2d_body_h){ 0 };
   }
   s->ground = ek_phys2d_body_create(w, &(ek_phys2d_body_desc_t){ 0 });
-  // The new ground makes its contacts at once (Box2D's invokeContactCreation)
+  // The new ground makes its contacts at once
   ek_phys2d_shape_create_segment(w, s->ground, NULL, &(ek_phys2d_segment_t){ { -10.0f, 0.0f }, { 10.0f, 0.0f } });
   demo_world_step(c);
 }

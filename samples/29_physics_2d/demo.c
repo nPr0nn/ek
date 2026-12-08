@@ -1,14 +1,14 @@
-// demo.c: what every demo builds on. A demo is one of Box2D's samples, ported (MIT, Erin Catto: LICENSE-box2d.txt):
-// it builds a world, acts before and after each step, answers keys and the mouse, and lists its settings. Demos use
-// only the physics API and this file, so a program can run them without a window: tests drive them step by step.
+// demo.c: what every demo builds on (the demos derive from Box2D's samples: MIT, Erin Catto, LICENSE-box2d.txt).
+// A demo builds a world, acts before and after each step, answers keys and the mouse, and lists its settings. Demos
+// use only the physics API and this file, so a program can run them without a window: tests drive them step by step.
 //
-// Box2D's sample framework, in C: demo_ctx_t is its SampleContext and Sample together (settings, world, mouse drag,
-// step count), demo_world_step its Sample::Step, demo_mouse_down/up/move its mouse handlers, demo_random_* its
-// random numbers (the same XorShift32 and seed), and demo_draw_* its draw calls (kept in a list the window draws).
+// demo_ctx_t holds the settings, the world, the mouse drag and the step count; demo_world_step steps the world,
+// demo_mouse_down/up/move handle the mouse, demo_random_* give random numbers (XorShift32, one seed per demo), and
+// demo_draw_* keep draw calls in a list the window draws.
 #include "ek.h"
 #include "demo_colors.h"
 
-// Keys use GLFW's numbers, as Box2D's samples do: letters and digits are their ASCII capitals.
+// Keys use GLFW's numbers: letters and digits are their ASCII capitals.
 enum {
   DEMO_KEY_SPACE = 32,
   DEMO_KEY_RIGHT = 262,
@@ -26,14 +26,14 @@ enum { DEMO_MOD_SHIFT = 1, DEMO_MOD_CONTROL = 2 };
 
 #define DEMO_RAND_LIMIT 32767
 #define DEMO_RAND_SEED 12345u
-#define DEMO_LINEAR_SLOP 0.005f // Box2D's B2_LINEAR_SLOP: hulls are made with it
+#define DEMO_LINEAR_SLOP 0.005f // the physics' linear slop: hulls are made with it
 #define DEMO_DRAW_CAPACITY 8192u
 #define DEMO_TEXT_CAPACITY 16384u
 #define DEMO_WORLD_ARENA_RESERVE (2ull * 1024ull * 1024ull * 1024ull)
 
 typedef struct demo_ctx_t demo_ctx_t;
 
-// Settings a demo shows (Box2D's DrawControls), read and written in the demo's state.
+// Settings a demo shows, read and written in the demo's state.
 typedef enum {
   DEMO_PARAM_F32,
   DEMO_PARAM_S32,
@@ -65,21 +65,21 @@ typedef struct {
   const c8 *help;
   const c8 *keys; // the keys it answers (tests press each)
   u32 state_size;
-  ek_phys2d_world_desc_t world;                       // zero: the defaults (Box2D's b2DefaultWorldDef)
+  ek_phys2d_world_desc_t world;                       // zero: the defaults
   void (*create)(demo_ctx_t *c);                  // the constructor
   void (*destroy)(demo_ctx_t *c);                 // the destructor, for what a demo keeps outside its state
-  void (*step)(demo_ctx_t *c);                    // replaces demo_world_step, which it calls (Box2D's Step override)
+  void (*step)(demo_ctx_t *c);                    // replaces demo_world_step, which it calls
   void (*key)(demo_ctx_t *c, s32 key);            // Keyboard
   bool (*mouse_down)(demo_ctx_t *c, ek_vec2_t p, s32 button, s32 mods); // true: handled (else the drag)
   bool (*mouse_up)(demo_ctx_t *c, ek_vec2_t p, s32 button);
   void (*mouse_move)(demo_ctx_t *c, ek_vec2_t p);
   void (*changed)(demo_ctx_t *c, u32 param);      // a setting changed, or a button was clicked
-  bool (*visible)(const demo_ctx_t *c, u32 param); // NULL: all; else the controls Box2D shows in this state
+  bool (*visible)(const demo_ctx_t *c, u32 param); // NULL: all; else the controls shown in this state
   const demo_param_t *params;
   u32 param_count;
 } demo_def_t;
 
-// What a demo draws, for the window to draw (colours are 0xRRGGBB, as Box2D's b2HexColor).
+// What a demo draws, for the window to draw (colours are 0xRRGGBB).
 typedef enum {
   DEMO_DRAW_SEGMENT,
   DEMO_DRAW_POINT,        // p[0], radius = size in pixels
@@ -90,7 +90,7 @@ typedef enum {
   DEMO_DRAW_CAPSULE,      // p[0], p[1], radius
   DEMO_DRAW_TRANSFORM,    // p[0] origin, p[1] x axis end, p[2] y axis end
   DEMO_DRAW_STRING,       // text at p[0] in the world
-  DEMO_DRAW_TEXT_LINE,    // a line of text in the corner (Box2D's DrawScreenTextLine)
+  DEMO_DRAW_TEXT_LINE,    // a line of text in the corner
 } demo_draw_kind_t;
 
 typedef struct {
@@ -109,11 +109,11 @@ struct demo_ctx_t {
   ek_phys2d_world_t *world;
   u32 world_count;         // worlds made so far: the window times each new one
   void *state;
-  u32 seed; // Box2D's g_randomSeed, reset for every demo
+  u32 seed; // reset for every demo
   u32 step_count;
   f32 time_step; // this frame's: 0 when paused
 
-  // Box2D's SampleContext settings
+  // Settings
   f32 hertz;
   s32 sub_steps;
   s32 restitution_iterations;
@@ -122,15 +122,15 @@ struct demo_ctx_t {
   bool enable_sleep;
   bool enable_warm_starting;
   bool enable_continuous;
-  bool enable_dynamic_continuous; // fast bodies also sweep against dynamic ones (not in Box2D: off by default)
+  bool enable_dynamic_continuous; // fast bodies also sweep against dynamic ones (off by default)
   bool enable_restitution_propagation;
   bool restart; // a demo asks for its world again (the settings and its state stay)
 
-  // The camera a demo asks for: the centre, and the half-height of the view in metres (Box2D's zoom)
+  // The camera a demo asks for: the centre, and the half-height of the view in metres (the zoom)
   ek_vec2_t camera_center;
   f32 camera_zoom;
 
-  // Box2D's mouse drag
+  // The mouse drag
   ek_phys2d_body_h mouse_body;
   ek_phys2d_joint_h mouse_joint;
   ek_vec2_t mouse_point;
@@ -151,7 +151,7 @@ struct demo_ctx_t {
 #define DEMO_STATE(T, c) ((T *)(c)->state)
 
 // ---------------------------------------------------------------------------
-// Random numbers: Box2D's samples' XorShift32, one stream per demo
+// Random numbers: XorShift32, one stream per demo
 
 static inline s32 demo_random_int(demo_ctx_t *c) {
   u32 x = c->seed;
@@ -181,7 +181,7 @@ static inline ek_vec2_t demo_random_vec2(demo_ctx_t *c, f32 lo, f32 hi) {
 }
 static inline ek_phys2d_rot_t demo_random_rot(demo_ctx_t *c) { return ek_phys2d_rot_make(demo_random_float_range(c, -EK_PI, EK_PI)); }
 
-// Box2D's RandomPolygon: a hull of 3 to 8 random points, rounded half the time.
+// A random polygon: a hull of 3 to 8 random points, rounded half the time.
 static inline ek_phys2d_polygon_t demo_random_polygon(demo_ctx_t *c, f32 extent) {
   ek_vec2_t points[8];
   s32 count = 3 + demo_random_int(c) % 6;
@@ -258,7 +258,7 @@ static inline void demo_draw_text_v(demo_ctx_t *c, demo_draw_kind_t kind, ek_vec
   d->text_len = s.err ? 0u : (u32)s.value.len;
   c->text_len += d->text_len;
 }
-// Numbers as C's printf writes them, for text that matches Box2D's samples. a >= 0 scaled by 10^shift (a float's
+// Numbers as C's printf writes them. a >= 0 scaled by 10^shift (a float's
 // value times a power of ten up to 10^12 is exact in a double), rounded to an integer with halves to even.
 static inline u64 demo_round_scaled(f64 a, s32 shift) {
   static const f64 POW10[] = { 1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
@@ -343,14 +343,14 @@ static inline sp_str_t demo_g_pro(demo_ctx_t *c, f32 number, s32 precision) {
 }
 static inline sp_str_t demo_g(demo_ctx_t *c, f32 value) { return demo_g_pro(c, value, 0); }
 
-// Text in the world (Box2D's DrawString); the format is sp_fmt's ("{}" with sp_fmt_* arguments).
+// Text in the world; the format is sp_fmt's ("{}" with sp_fmt_* arguments).
 static inline void demo_draw_string(demo_ctx_t *c, ek_vec2_t p, u32 color, const c8 *fmt, ...) {
   va_list args;
   va_start(args, fmt);
   demo_draw_text_v(c, DEMO_DRAW_STRING, p, color, fmt, args);
   va_end(args);
 }
-// A line of text in the corner (Box2D's DrawScreenTextLine).
+// A line of text in the corner.
 static inline void demo_text(demo_ctx_t *c, const c8 *fmt, ...) {
   va_list args;
   va_start(args, fmt);
@@ -379,9 +379,8 @@ static inline void demo_set_key(demo_ctx_t *c, s32 key, bool down) {
 // ---------------------------------------------------------------------------
 // The world and its step
 
-// Box2D's Sample::CreateWorld: the default world with the sample settings; demos that need another (gravity, a
-// custom world) call it again with their own description.
-// Box2D's Sample::CreateWorld: the old world (if any) goes, and its handles with it.
+// The default world with the sample settings; demos that need another (gravity, a custom world) call it again with
+// their own description. The old world (if any) goes, and its handles with it.
 static inline void demo_create_world(demo_ctx_t *c, const ek_phys2d_world_desc_t *desc) {
   ek_phys2d_world_desc_t wd = desc ? *desc : c->def->world;
   wd.disable_sleep = wd.disable_sleep || !c->enable_sleep;
@@ -396,7 +395,7 @@ static inline void demo_create_world(demo_ctx_t *c, const ek_phys2d_world_desc_t
   c->mouse_joint = (ek_phys2d_joint_h){ 0 };
 }
 
-// Box2D's Sample::Step: the mouse body follows the mouse, the settings apply, the world steps.
+// A step: the mouse body follows the mouse, the settings apply, the world steps.
 static inline void demo_world_step(demo_ctx_t *c) {
   ek_phys2d_world_t *w = c->world;
   if (c->mouse_joint.v != 0u && !ek_phys2d_joint_valid(w, c->mouse_joint)) {
@@ -430,7 +429,7 @@ static inline void demo_frame(demo_ctx_t *c, f32 time_step) {
 }
 
 // ---------------------------------------------------------------------------
-// The mouse: Box2D's Sample::MouseDown, a tiny box around the point finds a dynamic body; a kinematic body that
+// The mouse: a tiny box around the point finds a dynamic body; a kinematic body that
 // never sleeps follows the mouse, and a motor joint pulls the grabbed point to it (spring 100 m g, angular friction).
 
 typedef struct {
@@ -507,8 +506,7 @@ static inline void demo_key(demo_ctx_t *c, s32 key) {
 // ---------------------------------------------------------------------------
 // Settings and building
 
-// Box2D's SampleContext defaults.
-// Box2D's CreateMotionLock: fixed rotation is the body's inverse inertia; locked axes are a motion lock joint to
+// Motion locks: fixed rotation is the body's inverse inertia; locked axes are a motion lock joint to
 // ground, framed at the body's centre.
 typedef struct {
   bool linear_x, linear_y, fixed_rotation;
@@ -584,7 +582,7 @@ static inline u32 demo_parse_f32(const c8 *p, f32 *out) {
 
 static inline bool demo_is_space(c8 ch) { return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\f' || ch == '\v'; }
 
-// Box2D's Sample::ParsePath: the M/L/H/V (and relative) commands of an SVG path, as chain points. y flips and the
+// The M/L/H/V (and relative) commands of an SVG path, as chain points. y flips and the
 // closing point, if it repeats the first, goes.
 static inline u32 demo_parse_path(const c8 *path, ek_vec2_t offset, ek_vec2_t *points, u32 capacity, f32 scale) {
   u32 count = 0u;
@@ -637,8 +635,7 @@ static inline void demo_shutdown(demo_ctx_t *c) {
   c->world = NULL;
 }
 
-// Builds a demo in an arena (cleared first). keep_state: a restart keeps the demo's state (its settings), as
-// Box2D's samples keep their members across m_context->restart.
+// Builds a demo in an arena (cleared first). keep_state: a restart keeps the demo's state (its settings).
 static inline bool demo_build(demo_ctx_t *c, const demo_def_t *def, ek_arena_t *arena, bool keep_state) {
   void *saved = NULL;
   ek_temp_t t = ek_scratch_begin(arena);

@@ -52,7 +52,7 @@ static void explosion_changed(demo_ctx_t *c, u32 param) {
 
 static void explosion_step(demo_ctx_t *c) {
   explosion_t *s = DEMO_STATE(explosion_t, c);
-  if (c->time_step > 0.0f) { // Box2D: not paused, or single stepping
+  if (c->time_step > 0.0f) { // not paused, or single stepping
     s->reference_angle += c->hertz > 0.0f ? 60.0f * EK_PI / 180.0f / c->hertz : 0.0f;
     s->reference_angle = ek_phys2d_unwind_angle(s->reference_angle);
     for (u32 i = 0u; i < s->joint_count; ++i) {

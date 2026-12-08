@@ -148,7 +148,7 @@ static void single_restitution_step(demo_ctx_t *c) {
 }
 
 // ---------------------------------------------------------------------------
-// Circle Stack: a ball at 5 m/s onto a stack of resting balls (Box2D's MeasureSupportedBounce test); its rebound
+// Circle Stack: a ball at 5 m/s onto a stack of resting balls; its rebound
 // coefficient, the stack's speed and the energy.
 
 #define CIRCLE_STACK_IMPACT_SPEED 5.0f
@@ -330,7 +330,7 @@ static const demo_param_t RESTITUTION_PROPAGATION_PARAMS[] = {
 };
 
 // ---------------------------------------------------------------------------
-// Box Restitution: a flat box at 5 m/s onto the ground without gravity (Box2D's MeasureFlatBounce and SpinTest);
+// Box Restitution: a flat box at 5 m/s onto the ground without gravity;
 // its rebound coefficient, spin in and out, and energy.
 
 #define BOX_RESTITUTION_IMPACT_SPEED 5.0f
@@ -482,7 +482,7 @@ static const demo_param_t ROTATED_BOX_RESTITUTION_PARAMS[] = {
 };
 
 // ---------------------------------------------------------------------------
-// Two Box Restitution: a bouncy box dropped on another (Box2D discussion 957); the pair's energy.
+// Two Box Restitution: a bouncy box dropped on another; the pair's energy.
 
 typedef struct {
   ek_phys2d_body_h bodies[2];

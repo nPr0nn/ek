@@ -1,4 +1,4 @@
-// Box2D's shared wave_drop.c: a 2D port of Box3D's Mesh Drop. A generation drops a grid of small bodies with
+// Wave drop: a 2D take on a 3D mesh drop. A generation drops a grid of small bodies with
 // random velocities on a wave-shaped chain loop and steps until they sleep; a body that falls out of the world
 // tunneled. The depth tracker measures how far each body sinks into the wave. The rough wave has bumps smaller than
 // the bodies, so a body touches many chain segments with different normals.

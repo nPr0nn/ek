@@ -159,10 +159,13 @@ typedef struct {
   ek_gpu_present_t present;
   bool no_pacing; // ek_gpu_frame_pace only watches (EK_PRESENT_WAIT=0, to compare)
   bool no_bindless; // no bindless textures even where the device has them (EK_BINDLESS=0, to compare)
+  // Log the driver's statistics of each pipeline's compiled shaders (registers, instructions, spills: whatever it
+  // reports) where it can (Vulkan: VK_KHR_pipeline_executable_properties). EK_SHADER_STATS=1; to compare shaders.
+  bool shader_stats;
 } ek_gpu_desc_t;
 
 typedef struct {
-  sp_mem_slice_t code; // the backend's format: SPIR-V for Vulkan
+  sp_mem_slice_t code; // the backend's format: SPIR-V for Vulkan (or a shader pack: ek_gpu_pack.h)
 } ek_gpu_shader_desc_t;
 
 typedef struct {
@@ -246,7 +249,7 @@ typedef struct {
   ek_gpu_cull_t cull;
   ek_gpu_topology_t topology;
   u32 samples; // 1 or 4; 0 counts as 1
-  bool bindless; // group 1 is the bindless arrays (ek_gpu_bindless), not the 8 slots
+  bool bindless; // group 3 is the bindless arrays (ek_gpu_bindless); its shaders leave groups 1 and 2 alone
 } ek_gpu_pipeline_desc_t;
 
 // A piece of the frame's transient memory. data is CPU-writable until
@@ -284,7 +287,9 @@ typedef struct {
   ek_gpu_depth_target_t depth;
 } ek_gpu_pass_desc_t;
 
-// Group 1 in full. depth 0: a 1x1 texture at depth 0; depth_sampler 0: a
+// Groups 1 and 2 in full: group 1 the textures (bindings 0-7) and the depth
+// texture (8), group 2 the samplers (0-7) and depth_sampler (8). depth 0: a
+// 1x1 texture at depth 0; depth_sampler 0: a
 // GREATER_EQUAL comparison sampler, so with reverse-Z a shadow map tells
 // whether a fragment is at least as near the light as the stored depth.
 typedef struct {
@@ -474,8 +479,8 @@ void ek_gpu_set_pipeline(ek_gpu_cmd_t *cmd, ek_gpu_pipeline_h pipeline);
 // storage at binding 1, each from its offset. A zero transient binds offset 0,
 // and so does every pass until its first ek_gpu_bind.
 void ek_gpu_bind(ek_gpu_cmd_t *cmd, ek_gpu_transient_t uniform, ek_gpu_transient_t storage);
-// Group 1 for the following draws: EK_GPU_TEXTURE_SLOTS textures and their
-// samplers, all live and single-sampled colour textures (repeat one to fill
+// Groups 1 and 2 for the following draws: EK_GPU_TEXTURE_SLOTS textures and
+// their samplers (sets of their own: a change of textures alone binds one), all live and single-sampled colour textures (repeat one to fill
 // unused slots). Inside a pass; none may be a target of that pass. The plain
 // call leaves the depth slot at its default.
 void ek_gpu_bind_textures(ek_gpu_cmd_t *cmd, const ek_gpu_texture_h textures[EK_GPU_TEXTURE_SLOTS],
@@ -484,15 +489,15 @@ void ek_gpu_bind_textures_pro(ek_gpu_cmd_t *cmd, const ek_gpu_texture_bindings_t
 
 // Bindless textures (Vulkan with descriptor indexing; WebGPU has none): every
 // sampleable colour texture and every sampler also sits in one of two arrays,
-// which pipelines made with .bindless see as group 1 (textures at binding 0,
-// EK_GPU_BINDLESS_TEXTURES of them; samplers at binding 1,
-// EK_GPU_BINDLESS_SAMPLERS), indexed in the shader: draws stop rebinding
+// which pipelines made with .bindless see as group 3 (textures at binding 0,
+// EK_GPU_BINDLESS_TEXTURES of them; samplers at binding 2,
+// EK_GPU_BINDLESS_SAMPLERS, comparison samplers among them), indexed in the shader: draws stop rebinding
 // textures between them. A destroyed texture's place is reused only once the
 // frames that could read it are done.
 bool ek_gpu_bindless(ek_gpu_t *gpu);
 u32  ek_gpu_texture_index(ek_gpu_t *gpu, ek_gpu_texture_h texture); // its place in the texture array
 u32  ek_gpu_sampler_index(ek_gpu_t *gpu, ek_gpu_sampler_h sampler); // its place in the sampler array
-void ek_gpu_bind_bindless(ek_gpu_cmd_t *cmd); // group 1 = the arrays, for the following draws
+void ek_gpu_bind_bindless(ek_gpu_cmd_t *cmd); // group 3 = the arrays, for the following draws
 // Draws outside the rectangle (target pixels, from the top left) are cut.
 // A pass starts with it covering its targets.
 void ek_gpu_set_scissor(ek_gpu_cmd_t *cmd, s32 x, s32 y, u32 width, u32 height);

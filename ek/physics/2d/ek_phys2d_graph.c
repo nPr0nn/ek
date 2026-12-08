@@ -60,7 +60,7 @@ void ek_phys2d_graph_add_contact(ek_phys2d_world_t *w, ek_phys2d_contact_sim_t *
   c->local_index = (s32)col->contact_sims.count;
   EK_PHYS2D_BUCKET_PUSH(&w->slab, col->contact_sims, *sim);
 
-  // Box2D: the bodies are awake (or static) now; refresh their indices and inverse masses.
+  // The bodies are awake (or static) now; refresh their indices and inverse masses.
   ek_phys2d_contact_sim_t *cs = &col->contact_sims.data[c->local_index];
   const ek_phys2d_body_t *body_a = &w->bodies[ba], *body_b = &w->bodies[bb];
   cs->encoded_body_sim_a = ek_phys2d_encode_body_sim_idx(body_a);

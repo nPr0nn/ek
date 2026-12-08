@@ -286,7 +286,7 @@ static void manifold_step(demo_ctx_t *c) {
     manifold_draw(c, s, &m, xf1, xf2);
     offset = ek_vec2_add(offset, increment);
   }
-  { // wox-wox: a pair that once failed (the numbers are doubles rounded to floats, as Box2D's)
+  { // wox-wox: a pair that once failed (the numbers are doubles rounded to floats)
     ek_vec2_t p1s[3] = { { (f32)0.175740838, (f32)0.224936664 }, { (f32)-0.301293969, (f32)0.194021404 }, { (f32)-0.105151534, (f32)-0.432157338 } };
     ek_vec2_t p2s[3] = { { (f32)-0.427884758, (f32)-0.225028217 }, { (f32)0.0566576123, (f32)-0.128772855 }, { (f32)0.176625848, (f32)0.338923335 } };
     ek_phys2d_hull_t h1 = ek_phys2d_hull_compute(p1s, 3u, DEMO_LINEAR_SLOP);

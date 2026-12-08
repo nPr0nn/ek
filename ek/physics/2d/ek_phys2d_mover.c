@@ -46,7 +46,7 @@ ek_vec2_t ek_phys2d_clip_vector(ek_vec2_t vector, const ek_phys2d_collision_plan
 // ---------------------------------------------------------------------------
 // World Mover Cast & Collide
 
-// Box2D's b2World_CastMover and b2World_CollideMover: the mover is relative to the query's origin, and so are the
+// Casting and colliding a mover: the mover is relative to the query's origin, and so are the
 // planes found; shapes are taken relative to it too.
 typedef struct {
   const ek_phys2d_world_t *world;
@@ -62,7 +62,7 @@ static inline ek_phys2d_transform_t ek_phys2d_mover_relative(const ek_phys2d_wor
   return xf;
 }
 
-// The capsule's box relative to the origin, moved to the world (Box2D's b2OffsetAABB).
+// The capsule's box relative to the origin, moved to the world.
 static inline ek_phys2d_aabb_t ek_phys2d_mover_world_box(const ek_phys2d_capsule_t *mover, ek_vec2_t origin) {
   f32 r = mover->radius;
   ek_phys2d_aabb_t a = {

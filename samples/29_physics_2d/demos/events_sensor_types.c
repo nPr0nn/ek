@@ -21,7 +21,7 @@ static void sensor_types_create(demo_ctx_t *c) {
   ek_phys2d_shape_create_segment(w, ground, &sd, &(ek_phys2d_segment_t){ { 6.0f, 0.0f }, { 6.0f, 4.0f } });
 
   ek_phys2d_polygon_t box = ek_phys2d_poly_box(1.0f, 1.0f);
-  // The sensors' masks are Box2D's default (everything)
+  // The sensors' masks are the default (everything)
   ek_phys2d_shape_desc_t sensor = { .filter = { .category_bits = SENSOR_TYPES_SENSOR, .mask_bits = ~0ull }, .is_sensor = true, .enable_sensor_events = true };
   ek_phys2d_body_h body = ek_phys2d_body_create(w, &(ek_phys2d_body_desc_t){ .name = "static sensor", .position = { -3.0f, 0.8f } });
   s->static_sensor = ek_phys2d_shape_create_polygon(w, body, &sensor, &box);

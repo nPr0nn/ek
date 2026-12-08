@@ -124,7 +124,7 @@ EK_PHYS_INLINE bool ek_phys2d_node_is_empty(const ek_phys2d_tree_node_t *n) { re
 EK_PHYS_INLINE s32  ek_phys2d_node_child(const ek_phys2d_tree_node_t *n)    { return (s32)(n->flag_idx & EK_PHYS2D_NODE_INDEX_MASK); }
 EK_PHYS_INLINE s32  ek_phys2d_node_proxy(const ek_phys2d_tree_node_t *n)    { return (s32)(n->flag_idx & EK_PHYS2D_NODE_INDEX_MASK); }
 
-// 2D AABB SIMD helpers matching Box2D's simd.h
+// 2D AABB SIMD helpers
 #if defined(EK_PHYS_SIMD_SSE2)
 typedef __m128 ek_phys2d_aabbv_t;
 EK_PHYS_INLINE ek_phys2d_aabbv_t ek_phys2d_load_aabbv(const ek_phys2d_aabb_t *a) { return _mm_loadu_ps(&a->lower.x); }
@@ -343,6 +343,7 @@ enum {
   EK_PHYS2D_SIM_REL_TRANSFORM_VALID   = 1u << 22,
   EK_PHYS2D_SIM_HAD_TOI               = 1u << 23,
   EK_PHYS2D_SIM_RECYCLE               = 1u << 24, // both bodies allow recycling and neither shape has pre-solve events
+  EK_PHYS2D_SIM_CHAIN_SEGMENT         = 1u << 25, // a shape is a chain segment (shapes keep their type while they have contacts)
 };
 
 typedef struct {
@@ -433,9 +434,6 @@ typedef struct {
   ek_fw_t tangent_speed;
   ek_fw_t rolling_resistance;
   ek_fw_t rolling_impulse;
-  ek_fw_t bias_rate;
-  ek_fw_t mass_scale;
-  ek_fw_t impulse_scale;
   ek_fw_t anchor_a1_x, anchor_a1_y;
   ek_fw_t anchor_b1_x, anchor_b1_y;
   ek_fw_t normal_mass1, tangent_mass1;
@@ -790,8 +788,8 @@ struct ek_phys2d_world {
 
   // Island splitting candidate for next step
   s32 split_island_id;
-  f32 inv_dt0; // the last step's inv_dt: total normal impulses to forces (Box2D's world->inv_dt)
-  f32 inv_h0;  // the last step's sub-step inv_h: tangent/joint impulses to forces (Box2D's world->inv_h)
+  f32 inv_dt0; // the last step's inv_dt: total normal impulses to forces
+  f32 inv_h0;  // the last step's sub-step inv_h: tangent/joint impulses to forces
 
   // Stats & diagnostics
   ek_phys_profile_t profile;
@@ -840,7 +838,7 @@ static inline f32 ek_phys2d_shape_radius(const ek_phys2d_shape_t *s) {
   }
 }
 
-// Box2D v3.2's contact registry: a pair is created with its primary shape first. Same types are primary; otherwise the
+// The contact registry: a pair is created with its primary shape first. Same types are primary; otherwise the
 // later type in the enum (circle, capsule, segment, polygon, chain segment) goes first, except that a segment goes
 // before a polygon.
 static inline bool ek_phys2d_contact_is_primary(ek_phys2d_shape_type_t a, ek_phys2d_shape_type_t b) {

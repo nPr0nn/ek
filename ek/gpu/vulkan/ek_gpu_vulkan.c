@@ -17,6 +17,7 @@
 #endif
 #include "gpu/vulkan/ek_vk_fns.h"
 #include "gpu/vulkan/ek_vk_fns.c"
+#include "gpu/ek_gpu_pack.h"
 
 #define EK_VK_FRAMES_IN_FLIGHT 2u
 #define EK_VK_MAX_SWAPCHAIN_IMAGES 16u
@@ -26,8 +27,8 @@
 #define EK_VK_MAX_SAMPLERS 64u
 #define EK_VK_MAX_BUFFERS 64u
 #define EK_VK_EMPTY_BUFFER 256u // what bindings 3 and 4 see with no global buffer
-#define EK_VK_TEXTURE_SETS 4096u  // distinct group 1 sets per frame
-#define EK_VK_SET_CACHE 256u      // a frame's group 1 sets, by hash of their handles
+#define EK_VK_TEXTURE_SETS 4096u  // distinct group 1 sets per frame, and as many group 2 sets
+#define EK_VK_SET_CACHE 256u      // a frame's group 1 (and group 2) sets, by hash of their handles
 #define EK_VK_DEFERRED 256u       // textures waiting for in-flight frames to finish
 #define EK_VK_MAX_ENTRY_NAME 64u
 // Longest a frame waits for the GPU or the presentation engine. A compositor
@@ -36,8 +37,12 @@
 // so events keep flowing.
 #define EK_VK_FRAME_WAIT_NS 100000000ull
 
+// Plain SPIR-V is one module with all its entry points; a shader pack (ek_gpu_pack.h) one module per entry point,
+// found by the hash of its name.
 typedef struct {
-  VkShaderModule module;
+  VkShaderModule modules[EK_GPU_SHADER_PACK_MAX_ENTRIES];
+  u64 entries[EK_GPU_SHADER_PACK_MAX_ENTRIES];
+  u32 count; // 0: modules[0] has every entry point
 } ek_vk_shader_t;
 
 typedef struct {
@@ -78,11 +83,12 @@ typedef struct {
   u32 bindless; // its place in the bindless texture array, + 1 (0: none): free again with it
 } ek_vk_deferred_t;
 
-// Group 1's bindings: the texture slots, their samplers, then the depth slot's texture and sampler.
-#define EK_VK_TEXTURE_BINDINGS (EK_GPU_TEXTURE_SLOTS * 2u + 2u)
+// Group 1 is the texture slots then the depth texture; group 2 their samplers then the comparison sampler (the
+// layout Shokado gives textures and samplers: set by kind, numbered from 0).
+#define EK_VK_SLOT_BINDINGS (EK_GPU_TEXTURE_SLOTS + 1u)
 
 typedef struct {
-  u32 handles[EK_VK_TEXTURE_BINDINGS]; // textures, samplers, depth texture, depth sampler
+  u32 handles[EK_VK_SLOT_BINDINGS]; // textures and the depth texture, or samplers and the comparison sampler
   VkDescriptorSet set;
 } ek_vk_set_cache_t;
 
@@ -95,10 +101,11 @@ struct ek_gpu_cmd {
   u8 *transient_data;
   sp_atomic_u64_t transient_used;
   VkDescriptorSet set;
-  // Group 1: sets from the frame's pool, reset with it.
+  // Groups 1 and 2: sets from the frame's pool, reset with it.
   VkDescriptorPool texture_sets;
-  ek_vk_set_cache_t set_cache[EK_VK_SET_CACHE];
-  VkDescriptorSet bound_set;
+  ek_vk_set_cache_t texture_cache[EK_VK_SET_CACHE], sampler_cache[EK_VK_SET_CACHE];
+  VkDescriptorSet bound_textures, bound_samplers;
+  bool bound_bindless;
   bool warned_sets;
   // The pass in progress: its targets (colours, resolves, depth; left
   // sampleable at the end when they can be) and size.
@@ -131,6 +138,7 @@ struct ek_gpu {
   // Vulkan Video H.264 hardware encode (VK_KHR_video_encode_h264), probed at device init.
   bool video_encode_supported;
   bool present_wait_exts; // the picked device has VK_KHR_present_id and VK_KHR_present_wait
+  bool stats_ext;         // the picked device has VK_KHR_pipeline_executable_properties
   u32 video_encode_family;
   VkQueue video_encode_queue;
   bool video_transfer_dedicated;
@@ -138,10 +146,12 @@ struct ek_gpu {
   u32 video_transfer_index;
   VkQueue video_transfer_queue;
   VkDescriptorSetLayout set_layout; // set 0: the per-draw uniform and storage bindings
-  VkDescriptorSetLayout texture_layout; // set 1: a sampled image and a sampler
-  VkPipelineLayout pipeline_layout;
+  VkDescriptorSetLayout texture_layout; // set 1: the slots' sampled images and the depth texture
+  VkDescriptorSetLayout sampler_layout; // set 2: their samplers and the comparison sampler
+  VkPipelineLayout pipeline_layout;     // sets 0, 1, 2
   VkDescriptorPool descriptor_pool;
-  // Bindless textures (ek_gpu_bindless): one set of two arrays, updated as textures come and go.
+  // Bindless textures (ek_gpu_bindless): set 3, two arrays, updated as textures come and go; its pipeline layout
+  // is sets 0 to 3, so bound and bindless pipelines share sets 0 to 2.
   bool bindless;
   VkDescriptorSetLayout bindless_layout;
   VkPipelineLayout bindless_pipeline_layout;
@@ -252,6 +262,7 @@ struct ek_gpu {
   // screen before the next frame reads its input.
   bool present_wait;   // the device has both
   bool no_pacing;      // EK_PRESENT_WAIT=0: only watch, to compare
+  bool shader_stats;   // EK_SHADER_STATS=1, kept where the device has VK_KHR_pipeline_executable_properties
   u64 present_next;    // the next present's id (only grows)
   u64 present_last;    // the last present that went through (0: none on this swapchain)
   u64 present_shown;   // the newest id known to be on screen
@@ -632,7 +643,7 @@ static bool ek_vk_pick_device(ek_gpu_t *gpu, ek_arena_t *scratch, const ek_gpu_d
       else if (!f11.shaderDrawParameters) missing = "shaderDrawParameters"; // Slang's SV_VertexID needs it
     }
 
-    bool has_video_enc_exts = false, has_present_wait = false;
+    bool has_video_enc_exts = false, has_present_wait = false, has_stats = false;
     if (!missing) {
       u32 ext_count = 0;
       vki->EnumerateDeviceExtensionProperties(pd, NULL, &ext_count, NULL);
@@ -644,6 +655,7 @@ static bool ek_vk_pick_device(ek_gpu_t *gpu, ek_arena_t *scratch, const ek_gpu_d
       }
       has_present_wait = !desc->headless && ek_vk_has_extension(exts, ext_count, VK_KHR_PRESENT_ID_EXTENSION_NAME) &&
                          ek_vk_has_extension(exts, ext_count, VK_KHR_PRESENT_WAIT_EXTENSION_NAME);
+      has_stats = ek_vk_has_extension(exts, ext_count, VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
       has_video_enc_exts = ek_vk_has_extension(exts, ext_count, VK_KHR_VIDEO_QUEUE_EXTENSION_NAME) &&
                            ek_vk_has_extension(exts, ext_count, VK_KHR_VIDEO_ENCODE_QUEUE_EXTENSION_NAME) &&
                            ek_vk_has_extension(exts, ext_count, VK_KHR_VIDEO_ENCODE_H264_EXTENSION_NAME);
@@ -726,6 +738,7 @@ static bool ek_vk_pick_device(ek_gpu_t *gpu, ek_arena_t *scratch, const ek_gpu_d
       gpu->queue_family = family;
       gpu->video_encode_supported = vid_family != UINT32_MAX;
       gpu->present_wait_exts = has_present_wait;
+      gpu->stats_ext = has_stats;
       gpu->video_encode_family = vid_family;
       gpu->video_transfer_dedicated = xfer_family != UINT32_MAX;
       gpu->video_transfer_family = xfer_family;
@@ -795,6 +808,7 @@ static bool ek_vk_create_device(ek_gpu_t *gpu) {
     vki->GetPhysicalDeviceProperties2(gpu->physical, &props2);
     gpu->bindless = have12.shaderSampledImageArrayNonUniformIndexing && have12.descriptorBindingPartiallyBound &&
                     have12.descriptorBindingSampledImageUpdateAfterBind && have12.descriptorBindingUpdateUnusedWhilePending &&
+                    have12.runtimeDescriptorArray && // Bento's handles index unsized arrays
                     limits.maxPerStageDescriptorUpdateAfterBindSampledImages >= EK_GPU_BINDLESS_TEXTURES &&
                     limits.maxPerStageDescriptorUpdateAfterBindSamplers >= EK_GPU_BINDLESS_SAMPLERS &&
                     limits.maxDescriptorSetUpdateAfterBindSampledImages >= EK_GPU_BINDLESS_TEXTURES &&
@@ -805,6 +819,7 @@ static bool ek_vk_create_device(ek_gpu_t *gpu) {
       f12.descriptorBindingPartiallyBound = VK_TRUE;
       f12.descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
       f12.descriptorBindingUpdateUnusedWhilePending = VK_TRUE;
+      f12.runtimeDescriptorArray = VK_TRUE;
     }
   }
   EK_LOG(EK_LOG_DEBUG, "gpu", "bindless textures: {}", sp_fmt_cstr(gpu->bindless ? "yes" : "no"));
@@ -835,8 +850,26 @@ static bool ek_vk_create_device(ek_gpu_t *gpu) {
     present_wait.pNext = NULL;
     if (gpu->present_wait) f11.pNext = &present_id;
   }
-  const c8 *exts[6];
+  // The driver's statistics of compiled shaders (EK_SHADER_STATS=1).
+  VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR stats = {
+    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR,
+  };
+  const bool stats_wanted = gpu->shader_stats;
+  if (gpu->shader_stats && gpu->stats_ext) {
+    VkPhysicalDeviceFeatures2 query = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &stats };
+    vki->GetPhysicalDeviceFeatures2(gpu->physical, &query);
+    stats.pNext = NULL;
+  }
+  gpu->shader_stats = gpu->shader_stats && gpu->stats_ext && stats.pipelineExecutableInfo;
+  if (gpu->shader_stats) {
+    stats.pNext = f13.pNext;
+    f13.pNext = &stats;
+  } else if (stats_wanted) {
+    EK_LOG(EK_LOG_WARN, "gpu", "EK_SHADER_STATS: this device has no VK_KHR_pipeline_executable_properties");
+  }
+  const c8 *exts[7];
   u32 ext_count = 0;
+  if (gpu->shader_stats) exts[ext_count++] = VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME;
   if (!gpu->headless) exts[ext_count++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
   if (gpu->present_wait) {
     exts[ext_count++] = VK_KHR_PRESENT_ID_EXTENSION_NAME;
@@ -989,37 +1022,37 @@ static bool ek_vk_buffer_make(ek_gpu_t *gpu, u64 size, ek_vk_buffer_t *out) {
   return true;
 }
 
-// Bindless textures: a set of three update-after-bind arrays (textures, samplers, comparison samplers),
-// partly bound (places not written or freed are never read), and a pipeline layout with it as set 1.
+// Bindless textures: a set of two update-after-bind arrays, partly bound (places not written or freed are never
+// read), as set 3 of a pipeline layout whose sets 0 to 2 are the bound pipelines'. Shokado's numbering: textures at
+// binding 0, samplers at binding 2 (comparison samplers too: a sampler's place is its handle's index, so they never
+// collide); binding 1 would be storage images, which we don't have.
 static bool ek_vk_create_bindless(ek_gpu_t *gpu) {
   const ek_vk_device_fns_t *vk = &gpu->vk;
-  VkDescriptorSetLayoutBinding bindings[3] = {
+  VkDescriptorSetLayoutBinding bindings[2] = {
     { .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .descriptorCount = EK_GPU_BINDLESS_TEXTURES,
-      .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT },
-    { .binding = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER, .descriptorCount = EK_GPU_BINDLESS_SAMPLERS,
       .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT },
     { .binding = 2, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER, .descriptorCount = EK_GPU_BINDLESS_SAMPLERS,
       .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT },
   };
   VkDescriptorBindingFlags bflags = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
                                     VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT;
-  VkDescriptorBindingFlags flags[3] = { bflags, bflags, bflags };
+  VkDescriptorBindingFlags flags[2] = { bflags, bflags };
   VkDescriptorSetLayoutBindingFlagsCreateInfo flag_info = {
-    .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO, .bindingCount = 3, .pBindingFlags = flags,
+    .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO, .bindingCount = 2, .pBindingFlags = flags,
   };
   VkDescriptorSetLayoutCreateInfo layout_info = {
     .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .pNext = &flag_info,
-    .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT, .bindingCount = 3, .pBindings = bindings,
+    .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT, .bindingCount = 2, .pBindings = bindings,
   };
   if (vk->CreateDescriptorSetLayout(gpu->device, &layout_info, NULL, &gpu->bindless_layout) != VK_SUCCESS) return false;
-  VkDescriptorSetLayout layouts[2] = { gpu->set_layout, gpu->bindless_layout };
+  VkDescriptorSetLayout layouts[4] = { gpu->set_layout, gpu->texture_layout, gpu->sampler_layout, gpu->bindless_layout };
   VkPipelineLayoutCreateInfo pipeline_info = {
-    .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 2, .pSetLayouts = layouts,
+    .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 4, .pSetLayouts = layouts,
   };
   if (vk->CreatePipelineLayout(gpu->device, &pipeline_info, NULL, &gpu->bindless_pipeline_layout) != VK_SUCCESS) return false;
   VkDescriptorPoolSize sizes[2] = {
     { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, EK_GPU_BINDLESS_TEXTURES },
-    { VK_DESCRIPTOR_TYPE_SAMPLER, EK_GPU_BINDLESS_SAMPLERS * 2u },
+    { VK_DESCRIPTOR_TYPE_SAMPLER, EK_GPU_BINDLESS_SAMPLERS },
   };
   VkDescriptorPoolCreateInfo pool_info = {
     .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT,
@@ -1078,29 +1111,32 @@ static bool ek_vk_create_bindings(ek_gpu_t *gpu) {
     EK_LOG(EK_LOG_ERROR, "gpu", "could not create the descriptor set layout");
     return false;
   }
-  VkDescriptorSetLayoutBinding texture_bindings[EK_VK_TEXTURE_BINDINGS];
-  for (u32 i = 0; i < EK_VK_TEXTURE_BINDINGS; i++) {
-    bool image = i < EK_GPU_TEXTURE_SLOTS || i == EK_GPU_TEXTURE_SLOTS * 2u; // binding 16: the depth texture
+  // Set 1: 8 sampled images and the depth texture (binding 8); set 2: their 8 samplers and the comparison sampler.
+  VkDescriptorSetLayoutBinding texture_bindings[EK_VK_SLOT_BINDINGS], sampler_bindings[EK_VK_SLOT_BINDINGS];
+  for (u32 i = 0; i < EK_VK_SLOT_BINDINGS; i++) {
     texture_bindings[i] = (VkDescriptorSetLayoutBinding){
-      .binding = i,
-      .descriptorType = image ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLER,
-      .descriptorCount = 1,
-      .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+      .binding = i, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+    };
+    sampler_bindings[i] = (VkDescriptorSetLayoutBinding){
+      .binding = i, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
     };
   }
   VkDescriptorSetLayoutCreateInfo texture_info = {
     .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-    .bindingCount = (u32)EK_ARRAY_COUNT(texture_bindings),
+    .bindingCount = EK_VK_SLOT_BINDINGS,
     .pBindings = texture_bindings,
   };
-  if (vk->CreateDescriptorSetLayout(gpu->device, &texture_info, NULL, &gpu->texture_layout) != VK_SUCCESS) {
-    EK_LOG(EK_LOG_ERROR, "gpu", "could not create the texture descriptor set layout");
+  VkDescriptorSetLayoutCreateInfo sampler_info = texture_info;
+  sampler_info.pBindings = sampler_bindings;
+  if (vk->CreateDescriptorSetLayout(gpu->device, &texture_info, NULL, &gpu->texture_layout) != VK_SUCCESS ||
+      vk->CreateDescriptorSetLayout(gpu->device, &sampler_info, NULL, &gpu->sampler_layout) != VK_SUCCESS) {
+    EK_LOG(EK_LOG_ERROR, "gpu", "could not create the texture and sampler descriptor set layouts");
     return false;
   }
-  VkDescriptorSetLayout layouts[2] = { gpu->set_layout, gpu->texture_layout };
+  VkDescriptorSetLayout layouts[3] = { gpu->set_layout, gpu->texture_layout, gpu->sampler_layout };
   VkPipelineLayoutCreateInfo layout_info = {
     .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-    .setLayoutCount = 2,
+    .setLayoutCount = 3,
     .pSetLayouts = layouts,
   };
   if (vk->CreatePipelineLayout(gpu->device, &layout_info, NULL, &gpu->pipeline_layout) != VK_SUCCESS) {
@@ -1173,7 +1209,7 @@ static bool ek_vk_create_bindings(ek_gpu_t *gpu) {
     };
     VkDescriptorPoolCreateInfo texture_pool_info = {
       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-      .maxSets = EK_VK_TEXTURE_SETS,
+      .maxSets = EK_VK_TEXTURE_SETS * 2u,
       .poolSizeCount = (u32)EK_ARRAY_COUNT(texture_sizes),
       .pPoolSizes = texture_sizes,
     };
@@ -1348,6 +1384,7 @@ ek_gpu_t *ek_gpu_init(ek_arena_t *arena, ek_arena_t *scratch, const ek_gpu_desc_
   gpu->transparent = desc->transparent && !desc->headless;
   gpu->headless = desc->headless;
   gpu->no_pacing = desc->no_pacing;
+  gpu->shader_stats = desc->shader_stats; // wanted: ek_vk_create_device keeps it where the device has it
   gpu->bindless = !desc->no_bindless; // wanted: ek_vk_create_device keeps it where the device has what it takes
   gpu->present = desc->present;
   gpu->present_mode = VK_PRESENT_MODE_MAX_ENUM_KHR; // none yet: the first swapchain logs its mode
@@ -1674,6 +1711,7 @@ void ek_gpu_shutdown(ek_gpu_t *gpu) {
     vk->DestroyCommandPool(gpu->device, gpu->upload_pool, NULL);
     for (u32 i = 0; i < EK_VK_FRAMES_IN_FLIGHT; i++) vk->DestroyDescriptorPool(gpu->device, gpu->frames[i].cmd.texture_sets, NULL);
     vk->DestroyDescriptorSetLayout(gpu->device, gpu->texture_layout, NULL);
+    vk->DestroyDescriptorSetLayout(gpu->device, gpu->sampler_layout, NULL);
     vk->DestroyDescriptorPool(gpu->device, gpu->descriptor_pool, NULL); // frees the sets
     vk->DestroyPipelineLayout(gpu->device, gpu->pipeline_layout, NULL);
     vk->DestroyDescriptorPool(gpu->device, gpu->bindless_pool, NULL);
@@ -1693,20 +1731,13 @@ void ek_gpu_shutdown(ek_gpu_t *gpu) {
 // ---------------------------------------------------------------------------
 // Resources
 
-ek_gpu_shader_h ek_gpu_shader_create(ek_gpu_t *gpu, const ek_gpu_shader_desc_t *desc) {
+static VkShaderModule ek_vk_shader_module(ek_gpu_t *gpu, sp_mem_slice_t code) {
   const ek_vk_device_fns_t *vk = &gpu->vk;
-  sp_mem_slice_t code = desc->code;
   u32 magic = 0;
   if (code.len >= 4) sp_mem_copy(&magic, code.data, 4);
   if (code.len < 4 || code.len % 4 != 0 || ((uintptr_t)code.data & 3u) != 0 || magic != 0x07230203u) {
     EK_LOG(EK_LOG_ERROR, "gpu", "shader code is not SPIR-V ({} bytes)", sp_fmt_uint(code.len));
-    return (ek_gpu_shader_h){0};
-  }
-
-  u32 handle = ek_pool_alloc(&gpu->shader_pool);
-  if (!handle) {
-    EK_LOG(EK_LOG_ERROR, "gpu", "shader pool full ({} shaders)", sp_fmt_uint(EK_VK_MAX_SHADERS));
-    return (ek_gpu_shader_h){0};
+    return VK_NULL_HANDLE;
   }
   VkShaderModuleCreateInfo info = {
     .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
@@ -1716,11 +1747,65 @@ ek_gpu_shader_h ek_gpu_shader_create(ek_gpu_t *gpu, const ek_gpu_shader_desc_t *
   VkShaderModule module = VK_NULL_HANDLE;
   VkResult r = vk->CreateShaderModule(gpu->device, &info, NULL, &module);
   if (r != VK_SUCCESS) {
-    ek_pool_free(&gpu->shader_pool, handle);
     EK_LOG(EK_LOG_ERROR, "gpu", "vkCreateShaderModule failed: {}", sp_fmt_cstr(ek_vk_result_name(r)));
+    return VK_NULL_HANDLE;
+  }
+  return module;
+}
+
+static u32 ek_vk_pack_u32(sp_mem_slice_t code, u64 at) {
+  u32 v = 0;
+  sp_mem_copy(&v, code.data + at, 4);
+  return v;
+}
+
+// A shader pack's entries into s, each checked against the bytes there are.
+static bool ek_vk_shader_pack(ek_gpu_t *gpu, sp_mem_slice_t code, ek_vk_shader_t *s) {
+  const ek_vk_device_fns_t *vk = &gpu->vk;
+  u32 count = code.len >= 12 ? ek_vk_pack_u32(code, 8) : 0;
+  bool ok = code.len >= 12 && ek_vk_pack_u32(code, 4) == EK_GPU_SHADER_PACK_VERSION && count >= 1 &&
+            count <= EK_GPU_SHADER_PACK_MAX_ENTRIES;
+  u64 at = 12;
+  for (u32 i = 0; ok && i < count; i++) {
+    u64 name_len = at + 4 <= code.len ? ek_vk_pack_u32(code, at) : code.len;
+    u64 name_at = at + 4, code_at = name_at + ((name_len + 3u) & ~(u64)3u);
+    u64 code_len = code_at + 4 <= code.len ? ek_vk_pack_u32(code, code_at) : code.len;
+    ok = name_len >= 1 && name_len < EK_VK_MAX_ENTRY_NAME && code_at + 4 <= code.len && code_len <= code.len - code_at - 4;
+    if (!ok) break;
+    s->modules[i] = ek_vk_shader_module(gpu, (sp_mem_slice_t){ .data = code.data + code_at + 4, .len = code_len });
+    s->entries[i] = sp_hash_bytes(code.data + name_at, name_len, 0);
+    ok = s->modules[i] != VK_NULL_HANDLE;
+    if (ok) s->count = i + 1;
+    at = code_at + 4 + code_len;
+  }
+  if (!ok) {
+    EK_LOG(EK_LOG_ERROR, "gpu", "shader pack is damaged ({} bytes)", sp_fmt_uint(code.len));
+    for (u32 i = 0; i < s->count; i++) vk->DestroyShaderModule(gpu->device, s->modules[i], NULL);
+    *s = (ek_vk_shader_t){0};
+  }
+  return ok;
+}
+
+ek_gpu_shader_h ek_gpu_shader_create(ek_gpu_t *gpu, const ek_gpu_shader_desc_t *desc) {
+  sp_mem_slice_t code = desc->code;
+  u32 magic = 0;
+  if (code.len >= 4) sp_mem_copy(&magic, code.data, 4);
+  ek_vk_shader_t s = {0};
+  if (magic == EK_GPU_SHADER_PACK_MAGIC) {
+    if (((uintptr_t)code.data & 3u) != 0 || !ek_vk_shader_pack(gpu, code, &s)) return (ek_gpu_shader_h){0};
+  } else {
+    s.modules[0] = ek_vk_shader_module(gpu, code);
+    if (s.modules[0] == VK_NULL_HANDLE) return (ek_gpu_shader_h){0};
+  }
+  u32 handle = ek_pool_alloc(&gpu->shader_pool);
+  if (!handle) {
+    EK_LOG(EK_LOG_ERROR, "gpu", "shader pool full ({} shaders)", sp_fmt_uint(EK_VK_MAX_SHADERS));
+    for (u32 i = 0; i < EK_GPU_SHADER_PACK_MAX_ENTRIES; i++) {
+      if (s.modules[i]) gpu->vk.DestroyShaderModule(gpu->device, s.modules[i], NULL);
+    }
     return (ek_gpu_shader_h){0};
   }
-  gpu->shaders[ek_handle_index(handle)].module = module;
+  gpu->shaders[ek_handle_index(handle)] = s;
   return (ek_gpu_shader_h){ handle };
 }
 
@@ -1730,8 +1815,23 @@ void ek_gpu_shader_destroy(ek_gpu_t *gpu, ek_gpu_shader_h shader) {
   const ek_vk_device_fns_t *vk = &gpu->vk;
   if (!shader.v) return;
   EK_ASSERT(ek_pool_alive(&gpu->shader_pool, shader.v));
-  vk->DestroyShaderModule(gpu->device, gpu->shaders[ek_handle_index(shader.v)].module, NULL);
+  ek_vk_shader_t *s = &gpu->shaders[ek_handle_index(shader.v)];
+  for (u32 i = 0; i < EK_GPU_SHADER_PACK_MAX_ENTRIES; i++) {
+    if (s->modules[i]) vk->DestroyShaderModule(gpu->device, s->modules[i], NULL);
+  }
+  *s = (ek_vk_shader_t){0};
   ek_pool_free(&gpu->shader_pool, shader.v);
+}
+
+// The module with an entry point: the only one, or the pack's entry of that name.
+static VkShaderModule ek_vk_shader_entry(ek_gpu_t *gpu, ek_gpu_shader_h shader, sp_str_t entry) {
+  const ek_vk_shader_t *s = &gpu->shaders[ek_handle_index(shader.v)];
+  if (s->count == 0) return s->modules[0];
+  u64 hash = sp_hash_bytes(entry.data, entry.len, 0);
+  for (u32 i = 0; i < s->count; i++) {
+    if (s->entries[i] == hash) return s->modules[i];
+  }
+  return VK_NULL_HANDLE;
 }
 
 // Vulkan wants entry names null-terminated.
@@ -1740,6 +1840,33 @@ static bool ek_vk_entry_name(sp_str_t entry, c8 out[EK_VK_MAX_ENTRY_NAME]) {
   sp_mem_copy(out, entry.data, entry.len);
   out[entry.len] = '\0';
   return true;
+}
+
+// EK_SHADER_STATS=1: one line per compiled stage with every statistic the driver gives (VK_KHR_pipeline_executable_
+// properties), to compare shaders: register counts say how many pixels a GPU keeps in flight.
+static void ek_vk_log_shader_stats(ek_gpu_t *gpu, VkPipeline pipeline, const ek_gpu_pipeline_desc_t *desc) {
+  const ek_vk_device_fns_t *vk = &gpu->vk;
+  VkPipelineInfoKHR info = { .sType = VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR, .pipeline = pipeline };
+  VkPipelineExecutablePropertiesKHR execs[4];
+  u32 exec_count = EK_ARRAY_COUNT(execs);
+  for (u32 i = 0; i < exec_count; i++) execs[i] = (VkPipelineExecutablePropertiesKHR){ .sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR };
+  if (vk->GetPipelineExecutablePropertiesKHR(gpu->device, &info, &exec_count, execs) < 0) return;
+  for (u32 e = 0; e < exec_count; e++) {
+    VkPipelineExecutableInfoKHR which = { .sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR, .pipeline = pipeline, .executableIndex = e };
+    VkPipelineExecutableStatisticKHR stats[24];
+    u32 count = EK_ARRAY_COUNT(stats);
+    for (u32 i = 0; i < count; i++) stats[i] = (VkPipelineExecutableStatisticKHR){ .sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR };
+    if (vk->GetPipelineExecutableStatisticsKHR(gpu->device, &which, &count, stats) < 0) continue;
+    for (u32 i = 0; i < count; i++) {
+      const VkPipelineExecutableStatisticKHR *st = &stats[i];
+      u64 value = st->format == VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_BOOL32_KHR ? st->value.b32
+                : st->format == VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_INT64_KHR  ? (u64)st->value.i64
+                : st->format == VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR ? st->value.u64
+                                                                                     : (u64)st->value.f64;
+      EK_LOG(EK_LOG_INFO, "gpu", "shader stats {} / {} ({}): {} = {}", sp_fmt_str(desc->vertex.entry),
+             sp_fmt_str(desc->fragment.entry), sp_fmt_cstr(execs[e].name), sp_fmt_cstr(st->name), sp_fmt_uint(value));
+    }
+  }
 }
 
 ek_gpu_pipeline_h ek_gpu_pipeline_create(ek_gpu_t *gpu, const ek_gpu_pipeline_desc_t *desc) {
@@ -1763,10 +1890,16 @@ ek_gpu_pipeline_h ek_gpu_pipeline_create(ek_gpu_t *gpu, const ek_gpu_pipeline_de
       EK_LOG(EK_LOG_ERROR, "gpu", "pipeline entry point name must be 1 to {} bytes", sp_fmt_uint(EK_VK_MAX_ENTRY_NAME - 1));
       return (ek_gpu_pipeline_h){0};
     }
+    VkShaderModule module = ek_vk_shader_entry(gpu, stages[i]->shader, stages[i]->entry);
+    if (module == VK_NULL_HANDLE) {
+      EK_LOG(EK_LOG_ERROR, "gpu", "pipeline {} shader has no entry point {}", sp_fmt_cstr(i == 0 ? "vertex" : "fragment"),
+             sp_fmt_str(stages[i]->entry));
+      return (ek_gpu_pipeline_h){0};
+    }
     stage_infos[i] = (VkPipelineShaderStageCreateInfo){
       .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
       .stage = i == 0 ? VK_SHADER_STAGE_VERTEX_BIT : VK_SHADER_STAGE_FRAGMENT_BIT,
-      .module = gpu->shaders[ek_handle_index(stages[i]->shader.v)].module,
+      .module = module,
       .pName = entries[i],
     };
   }
@@ -1863,6 +1996,7 @@ ek_gpu_pipeline_h ek_gpu_pipeline_create(ek_gpu_t *gpu, const ek_gpu_pipeline_de
   VkGraphicsPipelineCreateInfo info = {
     .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
     .pNext = &rendering,
+    .flags = gpu->shader_stats ? VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR : 0,
     .stageCount = stage_count,
     .pStages = stage_infos,
     .pVertexInputState = &vertex_input,
@@ -1889,6 +2023,7 @@ ek_gpu_pipeline_h ek_gpu_pipeline_create(ek_gpu_t *gpu, const ek_gpu_pipeline_de
     return (ek_gpu_pipeline_h){0};
   }
   gpu->pipelines[ek_handle_index(handle)].pipeline = pipeline;
+  if (gpu->shader_stats) ek_vk_log_shader_stats(gpu, pipeline, desc);
   return (ek_gpu_pipeline_h){ handle };
 }
 
@@ -2169,7 +2304,7 @@ ek_gpu_sampler_h ek_gpu_sampler_create(ek_gpu_t *gpu, const ek_gpu_sampler_desc_
     VkDescriptorImageInfo image = { .sampler = gpu->samplers[ek_handle_index(handle)].sampler };
     VkWriteDescriptorSet write = {
       .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = gpu->bindless_set,
-      .dstBinding = desc->compare != EK_GPU_COMPARE_NONE ? 2u : 1u,
+      .dstBinding = 2u,
       .dstArrayElement = ek_handle_index(handle), .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER,
       .pImageInfo = &image,
     };
@@ -2339,8 +2474,10 @@ static ek_gpu_cmd_t *ek_vk_frame_start(ek_gpu_t *gpu, ek_vk_frame_t *f) {
   if (gpu->shot_in_flight && &gpu->frames[gpu->shot_slot] == f) gpu->shot_in_flight = false;
   EK_VK_CHECK(vk->ResetFences(gpu->device, 1, &f->done));
   EK_VK_CHECK(vk->ResetDescriptorPool(gpu->device, f->cmd.texture_sets, 0));
-  EK_MEM_ZERO(f->cmd.set_cache, sizeof(f->cmd.set_cache));
-  f->cmd.bound_set = VK_NULL_HANDLE;
+  EK_MEM_ZERO(f->cmd.texture_cache, sizeof(f->cmd.texture_cache));
+  EK_MEM_ZERO(f->cmd.sampler_cache, sizeof(f->cmd.sampler_cache));
+  f->cmd.bound_textures = f->cmd.bound_samplers = VK_NULL_HANDLE;
+  f->cmd.bound_bindless = false;
   ek_vk_free_deferred(gpu, false);
   // The slot's set is idle (its fence was waited on): point bindings 3 and
   // 4 at the current global buffers.
@@ -2830,11 +2967,17 @@ ek_gpu_transient_t ek_gpu_transient_alloc(ek_gpu_cmd_t *cmd, u64 size) {
   return (ek_gpu_transient_t){ .data = cmd->transient_data + offset, .offset = offset, .size = size };
 }
 
+// The layout sets are bound through: with bindless, its layout (sets 0 to 3), whose sets 0 to 2 are the bound
+// pipelines' too. Binding a lower set through a layout without set 3 would disturb a bound set 3.
+static VkPipelineLayout ek_vk_bind_layout(ek_gpu_t *gpu) {
+  return gpu->bindless ? gpu->bindless_pipeline_layout : gpu->pipeline_layout;
+}
+
 void ek_gpu_bind(ek_gpu_cmd_t *cmd, ek_gpu_transient_t uniform, ek_gpu_transient_t storage) {
   const ek_vk_device_fns_t *vk = &cmd->gpu->vk;
   EK_ASSERT(uniform.size <= EK_GPU_UNIFORM_RANGE && storage.size <= EK_GPU_STORAGE_RANGE);
   u32 offsets[2] = { (u32)uniform.offset, (u32)storage.offset };
-  vk->CmdBindDescriptorSets(cmd->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, cmd->gpu->pipeline_layout, 0, 1, &cmd->set, 2,
+  vk->CmdBindDescriptorSets(cmd->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, ek_vk_bind_layout(cmd->gpu), 0, 1, &cmd->set, 2,
                           offsets);
 }
 
@@ -2963,7 +3106,8 @@ void ek_gpu_pass_begin(ek_gpu_cmd_t *cmd, const ek_gpu_pass_desc_t *desc) {
   }
 
   cmd->extent = extent;
-  cmd->bound_set = VK_NULL_HANDLE;
+  cmd->bound_textures = cmd->bound_samplers = VK_NULL_HANDLE;
+  cmd->bound_bindless = false;
   VkRenderingInfo info = {
     .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
     .renderArea = { { 0, 0 }, extent },
@@ -3012,69 +3156,86 @@ void ek_gpu_bind_textures(ek_gpu_cmd_t *cmd, const ek_gpu_texture_h textures[EK_
   ek_gpu_bind_textures_pro(cmd, &b);
 }
 
+// A frame's set of one kind (group 1 textures, group 2 samplers) for these handles: found by hash, else made.
+static VkDescriptorSet ek_vk_slot_set(ek_gpu_cmd_t *cmd, ek_vk_set_cache_t *cache, VkDescriptorSetLayout layout,
+                                      const u32 key[EK_VK_SLOT_BINDINGS], bool samplers) {
+  const ek_vk_device_fns_t *vk = &cmd->gpu->vk;
+  ek_gpu_t *gpu = cmd->gpu;
+  u32 hash = 2166136261u;
+  for (u32 i = 0; i < EK_VK_SLOT_BINDINGS; i++) hash = (hash ^ key[i]) * 16777619u;
+  ek_vk_set_cache_t *c = &cache[hash % EK_VK_SET_CACHE];
+  if (c->set && sp_mem_is_equal(c->handles, key, sizeof(c->handles))) return c->set;
+  VkDescriptorSetAllocateInfo alloc = {
+    .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+    .descriptorPool = cmd->texture_sets,
+    .descriptorSetCount = 1,
+    .pSetLayouts = &layout,
+  };
+  VkDescriptorSet set = VK_NULL_HANDLE;
+  if (vk->AllocateDescriptorSets(gpu->device, &alloc, &set) != VK_SUCCESS) {
+    if (!cmd->warned_sets) {
+      cmd->warned_sets = true;
+      EK_LOG(EK_LOG_ERROR, "gpu", "more than {} texture sets in a frame; later binds are dropped",
+             sp_fmt_uint(EK_VK_TEXTURE_SETS));
+    }
+    return VK_NULL_HANDLE;
+  }
+  VkDescriptorImageInfo infos[EK_VK_SLOT_BINDINGS];
+  VkWriteDescriptorSet writes[EK_VK_SLOT_BINDINGS];
+  for (u32 i = 0; i < EK_VK_SLOT_BINDINGS; i++) {
+    if (samplers) {
+      infos[i] = (VkDescriptorImageInfo){ .sampler = gpu->samplers[ek_handle_index(key[i])].sampler };
+    } else {
+      ek_vk_texture_t *tex = ek_vk_texture(gpu, (ek_gpu_texture_h){ key[i] });
+      EK_ASSERT(i == EK_GPU_TEXTURE_SLOTS || (!tex->depth && tex->samples <= 1));
+      infos[i] = (VkDescriptorImageInfo){ .imageView = tex->view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+    }
+    writes[i] = (VkWriteDescriptorSet){
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .dstSet = set,
+      .dstBinding = i,
+      .descriptorCount = 1,
+      .descriptorType = samplers ? VK_DESCRIPTOR_TYPE_SAMPLER : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+      .pImageInfo = &infos[i],
+    };
+  }
+  vk->UpdateDescriptorSets(gpu->device, EK_VK_SLOT_BINDINGS, writes, 0, NULL);
+  c->set = set;
+  EK_MEM_COPY(c->handles, key, sizeof(c->handles));
+  return set;
+}
+
 void ek_gpu_bind_textures_pro(ek_gpu_cmd_t *cmd, const ek_gpu_texture_bindings_t *bindings) {
   const ek_vk_device_fns_t *vk = &cmd->gpu->vk;
   EK_ASSERT(cmd->in_pass);
   ek_gpu_t *gpu = cmd->gpu;
-  u32 key[EK_VK_TEXTURE_BINDINGS];
-  u32 hash = 2166136261u;
+  u32 textures[EK_VK_SLOT_BINDINGS], samplers[EK_VK_SLOT_BINDINGS];
   for (u32 i = 0; i < EK_GPU_TEXTURE_SLOTS; i++) {
     EK_ASSERT(ek_pool_alive(&gpu->texture_pool, bindings->textures[i].v) &&
               ek_pool_alive(&gpu->sampler_pool, bindings->samplers[i].v));
-    key[i] = bindings->textures[i].v;
-    key[EK_GPU_TEXTURE_SLOTS + i] = bindings->samplers[i].v;
+    textures[i] = bindings->textures[i].v;
+    samplers[i] = bindings->samplers[i].v;
   }
   ek_gpu_texture_h depth = bindings->depth.v ? bindings->depth : gpu->default_depth;
   ek_gpu_sampler_h depth_sampler = bindings->depth_sampler.v ? bindings->depth_sampler : gpu->default_compare;
   EK_ASSERT(ek_pool_alive(&gpu->texture_pool, depth.v) && ek_pool_alive(&gpu->sampler_pool, depth_sampler.v));
   EK_ASSERT(ek_vk_texture(gpu, depth)->depth && ek_vk_texture(gpu, depth)->samples <= 1);
-  key[EK_GPU_TEXTURE_SLOTS * 2] = depth.v;
-  key[EK_GPU_TEXTURE_SLOTS * 2 + 1] = depth_sampler.v;
-  for (u32 i = 0; i < EK_VK_TEXTURE_BINDINGS; i++) hash = (hash ^ key[i]) * 16777619u;
-  ek_vk_set_cache_t *c = &cmd->set_cache[hash % EK_VK_SET_CACHE];
-  if (!c->set || !sp_mem_is_equal(c->handles, key, sizeof(key))) {
-    VkDescriptorSetAllocateInfo alloc = {
-      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-      .descriptorPool = cmd->texture_sets,
-      .descriptorSetCount = 1,
-      .pSetLayouts = &gpu->texture_layout,
-    };
-    VkDescriptorSet set = VK_NULL_HANDLE;
-    if (vk->AllocateDescriptorSets(gpu->device, &alloc, &set) != VK_SUCCESS) {
-      if (!cmd->warned_sets) {
-        cmd->warned_sets = true;
-        EK_LOG(EK_LOG_ERROR, "gpu", "more than {} texture sets in a frame; later binds are dropped",
-               sp_fmt_uint(EK_VK_TEXTURE_SETS));
-      }
-      return;
-    }
-    VkDescriptorImageInfo infos[EK_VK_TEXTURE_BINDINGS];
-    VkWriteDescriptorSet writes[EK_VK_TEXTURE_BINDINGS];
-    for (u32 i = 0; i < EK_VK_TEXTURE_BINDINGS; i++) {
-      bool image = i < EK_GPU_TEXTURE_SLOTS || i == EK_GPU_TEXTURE_SLOTS * 2u;
-      if (image) {
-        ek_vk_texture_t *tex = ek_vk_texture(gpu, (ek_gpu_texture_h){ key[i] });
-        EK_ASSERT(i == EK_GPU_TEXTURE_SLOTS * 2u || (!tex->depth && tex->samples <= 1));
-        infos[i] = (VkDescriptorImageInfo){ .imageView = tex->view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-      } else {
-        infos[i] = (VkDescriptorImageInfo){ .sampler = gpu->samplers[ek_handle_index(key[i])].sampler };
-      }
-      writes[i] = (VkWriteDescriptorSet){
-        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-        .dstSet = set,
-        .dstBinding = i,
-        .descriptorCount = 1,
-        .descriptorType = image ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLER,
-        .pImageInfo = &infos[i],
-      };
-    }
-    vk->UpdateDescriptorSets(gpu->device, EK_VK_TEXTURE_BINDINGS, writes, 0, NULL);
-    c->set = set;
-    EK_MEM_COPY(c->handles, key, sizeof(key));
+  textures[EK_GPU_TEXTURE_SLOTS] = depth.v;
+  samplers[EK_GPU_TEXTURE_SLOTS] = depth_sampler.v;
+  VkDescriptorSet t = ek_vk_slot_set(cmd, cmd->texture_cache, gpu->texture_layout, textures, false);
+  VkDescriptorSet s = ek_vk_slot_set(cmd, cmd->sampler_cache, gpu->sampler_layout, samplers, true);
+  if (!t || !s) return;
+  // Samplers change rarely: most binds are one set.
+  if (t != cmd->bound_textures && s != cmd->bound_samplers) {
+    VkDescriptorSet both[2] = { t, s };
+    vk->CmdBindDescriptorSets(cmd->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, ek_vk_bind_layout(gpu), 1, 2, both, 0, NULL);
+  } else if (t != cmd->bound_textures) {
+    vk->CmdBindDescriptorSets(cmd->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, ek_vk_bind_layout(gpu), 1, 1, &t, 0, NULL);
+  } else if (s != cmd->bound_samplers) {
+    vk->CmdBindDescriptorSets(cmd->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, ek_vk_bind_layout(gpu), 2, 1, &s, 0, NULL);
   }
-  if (c->set == cmd->bound_set) return;
-  vk->CmdBindDescriptorSets(cmd->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gpu->pipeline_layout, 1, 1, &c->set, 0, NULL);
-  cmd->bound_set = c->set;
+  cmd->bound_textures = t;
+  cmd->bound_samplers = s;
 }
 
 bool ek_gpu_bindless(ek_gpu_t *gpu) {
@@ -3095,10 +3256,10 @@ u32 ek_gpu_sampler_index(ek_gpu_t *gpu, ek_gpu_sampler_h sampler) {
 void ek_gpu_bind_bindless(ek_gpu_cmd_t *cmd) {
   const ek_vk_device_fns_t *vk = &cmd->gpu->vk;
   EK_ASSERT(cmd->in_pass && cmd->gpu->bindless);
-  if (cmd->bound_set == cmd->gpu->bindless_set) return;
-  vk->CmdBindDescriptorSets(cmd->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, cmd->gpu->bindless_pipeline_layout, 1, 1,
+  if (cmd->bound_bindless) return;
+  vk->CmdBindDescriptorSets(cmd->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, cmd->gpu->bindless_pipeline_layout, 3, 1,
                           &cmd->gpu->bindless_set, 0, NULL);
-  cmd->bound_set = cmd->gpu->bindless_set;
+  cmd->bound_bindless = true;
 }
 
 void ek_gpu_set_viewport(ek_gpu_cmd_t *cmd, s32 x, s32 y, u32 width, u32 height) {
