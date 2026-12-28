@@ -131,9 +131,8 @@ async function openDevice(powerPreference, context) {
 function slowerGpuNotice() {
   const linux = /Linux/.test(navigator.userAgent) && !/Android/.test(navigator.userAgent);
   const how = linux
-    ? 'Close the browser and start it on the faster GPU, e.g. <code>__NV_PRIME_RENDER_OFFLOAD=1 '
-      + '__GLX_VENDOR_LIBRARY_NAME=nvidia __VK_LAYER_NV_optimus=NVIDIA_only chromium</code> (NVIDIA; '
-      + '<code>DRI_PRIME=1</code> for AMD).'
+    ? 'In Chromium: close all its windows and start it with <code>--ozone-platform=x11 --use-angle=vulkan '
+      + '--enable-features=Vulkan,VulkanFromANGLE</code>.'
     : 'Set the browser to use the high-performance GPU in the system\'s graphics settings, then restart it.';
   return 'This page runs on the integrated GPU: the browser draws pages with it, and WebGPU can\'t show what the '
     + `faster GPU draws. ${how}`;
