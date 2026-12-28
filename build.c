@@ -19,6 +19,8 @@ static void tool(ek_build_t *b, const c8 *name, const c8 *help, const c8 *source
 static s32 run_tests(ek_build_t *b, const ek_build_program_t *p, ek_build_strs_t args) {
   if (ek_build_target(b) != EK_BUILD_WEB) return ek_build_run_game(b, p, args);
   if (!ek_build_need(b, "node", "the web build's tests run in Node.js")) return 127;
+  s32 page = ek_build_exec(b, "node tests/web/gpu_open.mjs", NULL); // the page's own part: which GPU it opens
+  if (page) return page;
   return ek_build_exec(b, ek_build_text(b, "node tests/wasm_threads/run_tests.mjs {}", sp_fmt_cstr(ek_build_out(b, ""))), NULL);
 }
 

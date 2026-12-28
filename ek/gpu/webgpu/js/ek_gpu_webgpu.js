@@ -76,16 +76,16 @@ const BUFFER_MOST = 512 * 1024 * 1024;
 
 /**
  * An adapter and device for one power preference, kept only if a frame
- * reaches the canvas. retry: whether the other preference is worth trying.
+ * reaches the canvas.
  * @param {GPUPowerPreference} powerPreference
  * @param {GPUCanvasContext} context
- * @returns {Promise<{ device?: GPUDevice, why: string, retry: boolean }>}
+ * @returns {Promise<{ device?: GPUDevice, why: string }>}
  */
 async function openDevice(powerPreference, context) {
   const adapter = await navigator.gpu.requestAdapter({ powerPreference });
   if (!adapter) {
     return { why: 'no WebGPU adapter: the browser turned GPU access off (blocklist, or its GPU process crashed this '
-      + 'session). See chrome://gpu or about:support.', retry: false };
+      + 'session). See chrome://gpu or about:support.' };
   }
   const info = adapter.info ?? {};
   const name = [info.vendor, info.architecture, info.device, info.description].filter(Boolean).join(' ')
@@ -106,7 +106,7 @@ async function openDevice(powerPreference, context) {
     // Limits a page doesn't ask for are the least any device has: 128 MB in a binding, where most GPUs take gigabytes.
     const most = Math.min(adapter.limits.maxStorageBufferBindingSize, adapter.limits.maxBufferSize, BUFFER_MOST);
     device = await adapter.requestDevice({ requiredFeatures,
-      requiredLimits: { maxStorageBufferBindingSize: most, maxBufferSize: Math.max(most, 1 << 28) } });
+      requiredLimits: { maxStorageBufferBindingSize: most, maxBufferSize: Math.min(Math.max(most, 1 << 28), adapter.limits.maxBufferSize) } });
   } catch (e) {
     // Firefox 158: once a page with a WebGPU device reloads or navigates in a
     // tab, every later requestDevice in that tab fails this way.
@@ -114,14 +114,12 @@ async function openDevice(powerPreference, context) {
       why: /parent device is lost/i.test(String(e))
         ? 'Firefox refuses new WebGPU devices in a tab where a WebGPU page already ran (a Firefox bug). Open the page in a new tab.'
         : `requestDevice failed: ${e}`,
-      retry: false,
     };
   }
-  const failed = await presentFails(device, context);
-  if (!failed) return { device, why: '', retry: false };
-  console.warn(`[warn] gpu: ${name} can't draw to this page's canvas (${failed}); trying the other GPU`);
+  const failed = await presentFails(device, context).catch(String);
+  if (!failed) return { device, why: '' };
   device.destroy();
-  return { why: `no GPU can draw to the canvas: ${failed}`, retry: true };
+  return { why: `${name} can't draw to this page's canvas (${failed})` };
 }
 
 /**
@@ -196,6 +194,8 @@ export async function createGpu(canvas) {
     const pick = new URLSearchParams(globalThis.location?.search ?? '').get('EK_GPU');
     /** @type {GPUPowerPreference[]} */
     const order = pick === 'integrated' ? ['low-power', 'high-performance'] : ['high-performance', 'low-power'];
+    /** @type {string[]} */
+    const whys = [];
     for (const powerPreference of order) {
       const got = await openDevice(powerPreference, context);
       if (got.device) {
@@ -203,9 +203,10 @@ export async function createGpu(canvas) {
         if (powerPreference === 'low-power' && pick !== 'integrated') notice = slowerGpuNotice();
         break;
       }
-      why = got.why;
-      if (!got.retry) break;
+      if (!whys.includes(got.why)) whys.push(got.why);
+      console.warn(`[warn] gpu: asked ${powerPreference}: ${got.why}`);
     }
+    if (!device) why = whys.join('; '); // pages take any reason for a failure: none when the second GPU does it
   }
   let lost = ''; // why the device is gone: nothing is drawn any more
   if (device) {
