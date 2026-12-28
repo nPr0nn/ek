@@ -428,6 +428,7 @@ typedef struct {
   u32 count;
 } ek_reflect_types_t;
 
+// The type's number; 0: there is nothing in it to save, and it isn't in the list.
 static u32 ek_reflect_pack_type(ek_arena_t *arena, ek_reflect_types_t *all, const ek_type_t *type) {
   if (type->kind != EK_TYPE_STRUCT && type->kind != EK_TYPE_ENUM) return (u32)type->kind;
   for (u32 i = 0; i < all->count; i++) {
@@ -444,12 +445,13 @@ static u32 ek_reflect_pack_type(ek_arena_t *arena, ek_reflect_types_t *all, cons
       const ek_type_t *ft = ek_field_type(f);
       if ((f->flags & EK_FIELD_NO_SAVE) || ft->kind == EK_TYPE_RAW) continue;
       u32 at = ek_reflect_pack_type(arena, all, ft);
+      if (!at) continue;
       const ek_type_t *packed = at < EK_REFLECT_FIRST ? ft : all->packed[at - EK_REFLECT_FIRST];
-      if (!packed->size) continue; // a struct with nothing to save
       fields[t->count++] = (ek_field_t){ .name = f->name, .type = packed, .offset = t->size, .count = f->count };
       t->size += f->count * packed->size;
     }
     t->fields = fields;
+    if (!t->size) return 0;
   }
   EK_ASSERT(all->count < EK_REFLECT_TYPES);
   all->from[all->count] = type;
@@ -507,8 +509,9 @@ sp_mem_slice_t ek_reflect_save(ek_arena_t *arena, const ek_type_t *type, const v
   ek_temp_t t = ek_scratch_begin(arena);
   ek_reflect_types_t *all = EK_PUSH(t.arena, ek_reflect_types_t);
   ek_reflect_pack_type(t.arena, all, type);
+  EK_ASSERT(all->count && "nothing in it to save");
   const ek_type_t *packed = all->packed[all->count - 1u];
-  EK_ASSERT(packed->size && packed->size <= EK_REFLECT_MOST);
+  EK_ASSERT(packed->size <= EK_REFLECT_MOST);
   ek_reflect_out_t types = {0};
   ek_reflect_put_types(&types, all);
   u64 size = sizeof(ek_reflect_header_t) + types.len + packed->size;
@@ -589,21 +592,31 @@ static const ek_type_t *ek_reflect_get_types(ek_reflect_in_t *in, ek_arena_t *ar
   return in->at == in->len && root->kind == EK_TYPE_STRUCT && root->size == value_size ? root : NULL;
 }
 
+// A save's header and description, checked; NULL when it isn't one. The value is its last h->value_size bytes.
+static const ek_type_t *ek_reflect_open(ek_arena_t *arena, sp_mem_slice_t bytes, ek_reflect_header_t *h) {
+  if (bytes.len < sizeof *h) return NULL;
+  EK_MEM_COPY(h, bytes.data, sizeof *h);
+  const u8 *body = (const u8 *)bytes.data + sizeof *h;
+  u64 size = bytes.len - sizeof *h;
+  if (h->magic != EK_REFLECT_MAGIC || h->zero || (u64)h->types_size + h->value_size != size || size > EK_REFLECT_MOST + EK_MB(16)) return NULL;
+  if (ek_crc32(0, body, size) != h->crc) return NULL;
+  ek_reflect_in_t in = { .data = body, .len = h->types_size };
+  return ek_reflect_get_types(&in, arena, h->value_size);
+}
+
+const ek_type_t *ek_reflect_saved_type(ek_arena_t *arena, sp_mem_slice_t bytes) {
+  ek_reflect_header_t h;
+  return ek_reflect_open(arena, bytes, &h);
+}
+
 ek_err_t ek_reflect_load(const ek_type_t *type, void *value, sp_mem_slice_t bytes, u32 *version) {
   EK_ASSERT(type->kind == EK_TYPE_STRUCT);
   ek_reflect_assert(type);
   ek_reflect_header_t h;
-  if (bytes.len < sizeof h) return EK_ERR_INVALID_DATA;
-  EK_MEM_COPY(&h, bytes.data, sizeof h);
-  const u8 *body = (const u8 *)bytes.data + sizeof h;
-  u64 size = bytes.len - sizeof h;
-  if (h.magic != EK_REFLECT_MAGIC || h.zero || (u64)h.types_size + h.value_size != size || size > EK_REFLECT_MOST + EK_MB(16)) return EK_ERR_INVALID_DATA;
-  if (ek_crc32(0, body, size) != h.crc) return EK_ERR_INVALID_DATA;
   ek_temp_t t = ek_scratch_begin(NULL);
-  ek_reflect_in_t in = { .data = body, .len = h.types_size };
-  const ek_type_t *saved = ek_reflect_get_types(&in, t.arena, h.value_size);
+  const ek_type_t *saved = ek_reflect_open(t.arena, bytes, &h);
   if (saved) {
-    ek_reflect_copy(type, value, saved, body + h.types_size, false, (ek_reflect_limits_t){0});
+    ek_reflect_copy(type, value, saved, (const u8 *)bytes.data + sizeof h + h.types_size, false, (ek_reflect_limits_t){0});
     if (version) *version = h.version;
   }
   ek_temp_end(t);

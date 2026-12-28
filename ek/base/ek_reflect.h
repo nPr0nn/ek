@@ -175,6 +175,8 @@ sp_mem_slice_t ek_reflect_save(ek_arena_t *arena, const ek_type_t *type, const v
 // Damaged or foreign bytes give EK_ERR_INVALID_DATA and leave value alone. What loads is within the fields' limits, and
 // finite. version may be NULL.
 ek_err_t ek_reflect_load(const ek_type_t *type, void *value, sp_mem_slice_t bytes, u32 *version);
+// The description in a save, for a reader that decides by it what to load (how many of something). NULL: not a save.
+const ek_type_t *ek_reflect_saved_type(ek_arena_t *arena, sp_mem_slice_t bytes);
 
 // The same as text, for settings and files people edit: JSON (reading also takes // comments and trailing commas).
 // Floats come back bit for bit. Names it doesn't know are skipped with a warning.

@@ -1685,6 +1685,11 @@ void ek_debug_arrow(ek_t *e, ek_vec3_t from, ek_vec3_t to, ek_color_t color);
   ek_vec2_t ek_phys2d_screen_to_world(ek_vec2_t screen_pt, const ek_phys2d_draw_config_t *cfg);
 #endif
 
+// Entities and components, for the games that want them (world/ek_world.h).
+#if !defined(EK_NO_WORLD)
+  #include "world/ek_world.h"
+#endif
+
 // The UI module: boxes, layout, widgets (ui/ek_ui.h).
 #include "ui/ek_ui.h"
 

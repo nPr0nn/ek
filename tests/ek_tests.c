@@ -5769,6 +5769,12 @@ static void image_filters_body(void *ctx) {
 static void test_phys2d(u32 *failures) { (void)failures; }
 #endif
 
+#if !defined(EK_NO_WORLD)
+  #include "world/world_tests.c"
+#else
+static void test_world(u32 *failures) { (void)failures; }
+#endif
+
 static void test_image_filters(u32 *failures) {
   ek_arena_t *arena = ek_arena_create(EK_MB(256)), *scratch = ek_arena_create(EK_MB(128)), *lanes = ek_arena_create(EK_MB(1));
   ek_lane_group_t *one = ek_lane_group_create(lanes, 1);
@@ -6527,6 +6533,11 @@ static void test_numbers(u32 *failures) {
   CHECK(!ek_f64_from_text(sp_str_lit("1e"), &v) && !ek_f64_from_text(sp_str_lit("."), &v) && !ek_f64_from_text(sp_str_lit("1x"), &v));
 }
 
+typedef struct { void *a, *b; } reflect_handles_t; // nothing to save
+EK_REFLECT(reflect_handles_t, EK_FIELD_RAW(a), EK_FIELD_RAW(b));
+typedef struct { u32 before; reflect_handles_t handles; u32 after; } reflect_holder_t;
+EK_REFLECT(reflect_holder_t, EK_FIELD(u32, before), EK_FIELD(reflect_handles_t, handles), EK_FIELD(u32, after));
+
 static void test_reflect(u32 *failures) {
   ek_arena_t *arena = ek_arena_create(EK_MB(64));
   ek_lane_group_t *one = ek_lane_group_create(arena, 1);
@@ -6555,6 +6566,9 @@ static void test_reflect(u32 *failures) {
   reflect_player_t back = { .secret = 5 };
   u32 version = 0;
   CHECK(ek_reflect_load(type, &back, save, &version) == EK_OK && version == 7 && reflect_same(&p, &back) && back.secret == 5 && !back.texture);
+  reflect_holder_t holder = { 1, { arena, arena }, 2 }, held = {0};
+  CHECK(ek_reflect_load(EK_TYPE(reflect_holder_t), &held, ek_reflect_save(arena, EK_TYPE(reflect_holder_t), &holder, 0), NULL) == EK_OK);
+  CHECK(held.before == 1 && held.after == 2 && !held.handles.a);
   p2 = (reflect_player2_t){ .lives = 3 };
   CHECK(ek_reflect_load(type2, &p2, save, NULL) == EK_OK && p2.speed == 100.0 && p2.lives == 3 && p2.bag_count == 2 && !p2.texture);
   p.weapon = REFLECT_STAFF; // the newer build has no such weapon: what was there stays
@@ -6684,7 +6698,7 @@ static void test_ui_inspect(u32 *failures) {
 // EK_FUZZ=SEED:ROUNDS (Linux) runs it alone, for longer. The sanitizer's stack says which parser; same seed, same case.
 typedef enum {
   FUZZ_MODEL, FUZZ_WAV, FUZZ_QOA, FUZZ_MP3, FUZZ_VORBIS, FUZZ_IMAGE, FUZZ_HDR, FUZZ_SVG, FUZZ_TTF, FUZZ_SCRIPT, FUZZ_ACTIONS,
-  FUZZ_LATEX, FUZZ_NET, FUZZ_BASE64, FUZZ_INFLATE, FUZZ_TILES, FUZZ_WINDOWS, FUZZ_MPEG1, FUZZ_SAVE, FUZZ_JSON, FUZZ_PACK, FUZZ_KINDS,
+  FUZZ_LATEX, FUZZ_NET, FUZZ_BASE64, FUZZ_INFLATE, FUZZ_TILES, FUZZ_WINDOWS, FUZZ_MPEG1, FUZZ_SAVE, FUZZ_JSON, FUZZ_PACK, FUZZ_WORLD, FUZZ_KINDS,
 } fuzz_kind_t;
 
 static void fuzz_one(ek_arena_t *arena, ek_arena_t *scratch, fuzz_kind_t kind, sp_mem_slice_t file, ek_ui_t *ui) {
@@ -6823,6 +6837,16 @@ static void fuzz_one(ek_arena_t *arena, ek_arena_t *scratch, fuzz_kind_t kind, s
       if (alive > 1 || p.item_count > 5 || p.time - p.time != 0.0 || p.speed - p.speed != 0.0f || (p.tilt < -45 || p.tilt > 45) || p.name[11]) __builtin_trap();
       break;
     }
+#if !defined(EK_NO_WORLD)
+    case FUZZ_WORLD:
+      if (file.len < sizeof(ek_reflect_header_t)) break;
+      ek_reflect_header_t h;
+      EK_MEM_COPY(&h, file.data, sizeof h);
+      h.crc = ek_crc32(0, (u8 *)file.data + sizeof h, file.len - sizeof h);
+      EK_MEM_COPY(file.data, &h, sizeof h);
+      wt_damaged(arena, file);
+      break;
+#endif
     case FUZZ_MPEG1: {
       ek_mpeg1_t *m = ek_mpeg1_open(file);
       ek_mpeg1_frame_t frame;
@@ -6899,6 +6923,9 @@ static void test_damaged_input(u32 *failures, u64 seed, u32 rounds, bool alone) 
   FUZZ_ADD(FUZZ_JSON, ((sp_mem_slice_t){ (void *)(uintptr_t)json.data, json.len }));
   u8 *message = ek_arena_push(keep, 512, 1);
   FUZZ_ADD(FUZZ_PACK, ((sp_mem_slice_t){ message, (u64)ek_reflect_pack(EK_TYPE(reflect_player_t), &player, NULL, message, 512) }));
+#if !defined(EK_NO_WORLD)
+  FUZZ_ADD(FUZZ_WORLD, wt_damaged_sample(keep));
+#endif
   FUZZ_ADD(FUZZ_WINDOWS, ((sp_mem_slice_t){ (void *)(uintptr_t)windows.data, windows.len }));
   { // a small model: a triangle, one of everything that points at something else
     enum { VERTICES = 3, INDICES = 3 };
@@ -7042,6 +7069,7 @@ int main(void) {
   test_images(&failures);
   test_image_filters(&failures);
   test_phys2d(&failures);
+  test_world(&failures);
   test_actions(&failures);
   test_sprite_anim(&failures);
   test_particles(&failures);

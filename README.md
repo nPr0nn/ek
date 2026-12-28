@@ -166,6 +166,7 @@ Each is one `main.c` in [`samples/`](samples); its first lines list its keys. Es
 | `34_radiance_cascades` | 2D global illumination on compute shaders, by a holographic solver and radiance cascades mixed (G switches): coloured lamps, spotlights and lasers to drag, walls to draw that cast soft shadows and bounce coloured light, sky and sun; caustics traced on the lanes through glass, lenses, prisms (a rainbow by dispersion) and mirrors (a nephroid in a ring); fog, smoke and beam splitters. Eleven scenes (Tab); GPU time a stage in the panel, `--bench` and `--check` (headless); debug views of the fluence, one cascade level, the distance field and the caustics; probes and their intervals drawn at the mouse; the bilinear fix on and off |
 | `35_game_kit` | What most 2D games write again: actions bound to keys and pads and bound again while it runs (Tab, kept in a save), an autotiled cave to run about in, sprite-sheet clips, dust, sparks, a flame, a trail, and a crystal whose hum pans and fades as you move |
 | `36_reflect` | One description of a struct and what comes with it: a panel that edits it, saves newer versions still read, JSON to copy and paste, undo; built with `-hot`, the state survives changes to its structs |
+| `37_world` | Entities and components: stations cloned from a prefab, their guns as children, shoot rocks that break apart, every system on every core; hold R to go back in time (a snapshot every other tick), F5 and F9 to save and load the world |
 
 Samples `01` to `04` test the layers under `ek.h` and include the engine's source themselves; the rest use `ek.h`
 only, like a game.
@@ -232,7 +233,7 @@ tools/         asset cooker, web server, demo renderer
 build.c        what there is to build here
 ```
 
-To strip it, build with `-DEK_NO_VIDEO` or `-DEK_NO_LATEX` and delete those folders; the top of
+To strip it, build with `-DEK_NO_VIDEO`, `-DEK_NO_LATEX` or `-DEK_NO_WORLD` and delete those folders; the top of
 [`ek/ek_engine.c`](ek/ek_engine.c) says which.
 
 ## Licence

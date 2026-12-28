@@ -113,6 +113,19 @@ for shot in a b c d e f; do [[ -s "$TMP/s35_1_$shot.png" ]] && cmp -s "$TMP/s35_
 check "35 on 1 and all lanes: same pixels (every step) and sound" "[[ $same35 == 1 && -s $TMP/35_1.wav ]] && cmp -s $TMP/35_1.wav $TMP/35_2.wav"
 check "35 the new binding is saved" "grep -q '^jump = key J' $TMP/saves35_1/bindings.txt"
 
+# 37: a world: every system on 1 and all lanes, a station cloned from a prefab, a save, back in time, the save loaded.
+i=0
+for lanes in 1 "$ALL"; do
+  i=$((i + 1))
+  sed "s#SHOT#$TMP/s37_$i#" tests/automation/37_world.ekin > "$TMP/37_$i.ekin"
+  EK_SAVE_DIR="$TMP/saves37_$i" EK_LANES=$lanes EK_HEADLESS=1 EK_REPLAY="$TMP/37_$i.ekin" "$OUT/37_world" > "$TMP/37_$i.log" 2>&1
+done
+check "37 a world runs clean" "grep -q 'back in time' $TMP/37_1.log && ! grep -qiE '\[error\]|validation|sanitizer|runtime error|warn' $TMP/37_1.log $TMP/37_2.log"
+same37=1
+for shot in a b c d; do [[ -s "$TMP/s37_1_$shot.png" ]] && cmp -s "$TMP/s37_1_$shot.png" "$TMP/s37_2_$shot.png" || same37=0; done
+check "37 on 1 and all lanes: same pixels (a clone, a save, back in time, a load)" "[[ $same37 == 1 ]]"
+check "37 what was saved is what loads" "[[ -n \$(grep -o 'saved: tick.*' $TMP/37_1.log) && \$(grep -o 'saved: tick.*' $TMP/37_1.log | cut -d: -f2) == \$(grep -o 'loaded: tick.*' $TMP/37_1.log | cut -d: -f2) ]]"
+
 # A broken script fails the run.
 printf '0 key_down A\n5 jump\n' > "$TMP/bad.ekin"
 EK_HEADLESS=1 EK_REPLAY="$TMP/bad.ekin" "$OUT/05_shapes" > "$TMP/bad.log" 2>&1
