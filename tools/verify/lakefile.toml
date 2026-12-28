@@ -1,0 +1,5 @@
+name = "ek_verify"
+defaultTargets = ["Ek"]
+
+[[lean_lib]]
+name = "Ek"

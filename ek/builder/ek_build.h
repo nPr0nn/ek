@@ -58,7 +58,7 @@ typedef enum {
   EK_BUILD_MODES,
 } ek_build_mode_t;
 
-#define EK_BUILD_MAX 32u // entries in a list given as an array
+#define EK_BUILD_MAX 512u // entries in a list given as an array
 
 typedef struct ek_build ek_build_t;
 typedef struct ek_build_program ek_build_program_t;

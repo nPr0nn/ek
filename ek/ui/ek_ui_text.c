@@ -290,10 +290,11 @@ static ek_ui_signal_t ek_ui_edit_widget(ek_ui_t *ui, sp_str_t label, c8 *buf, u3
     .cursor = EK_CURSOR_TEXT });
   ek_ui_signal_t s = ek_ui_signal(ui, f);
   // Activated from the keyboard or a pad: start editing.
-  if (s.focused && ui->nav_activate && ui->nav.v == f->key.v) {
+  if (ui->edit_next || (s.focused && ui->nav_activate && ui->nav.v == f->key.v)) {
+    ui->edit_next = false;
     ui->focus = f->key;
     ui->caret_reset = true;
-    ek_ui_keyboard_start(ui, f->key, ui->in.nav_gamepad);
+    ek_ui_keyboard_start(ui, f->key, ui->by_pad);
   } else if (ui->focus.v == f->key.v && ui->osk_mode == EK_UI_KEYBOARD_ALWAYS) {
     ek_ui_keyboard_start(ui, f->key, false);
   }
@@ -307,6 +308,7 @@ static ek_ui_signal_t ek_ui_edit_widget(ek_ui_t *ui, sp_str_t label, c8 *buf, u3
   f32 view_h = f->rect.height - f->desc.padding.top - f->desc.padding.bottom;
   ek_ui_edit_t ed = { buf, cap, len, multi };
   if (editing && ek_ui_edit_keys(ui, f, &ed, &st, wrap, view_h)) s.changed = true;
+  s.submitted = editing && !ui->focus.v;
   len = ed.len;
   sp_str_t text = { buf ? buf : "", len };
   // The mouse places the caret and drags a selection; double click selects a word, triple (or ctrl+a) all.
@@ -425,6 +427,8 @@ static ek_ui_signal_t ek_ui_edit_labelled(ek_ui_t *ui, sp_str_t label, c8 *buf, 
 ek_ui_signal_t ek_ui_text_field(ek_ui_t *ui, sp_str_t label, c8 *buf, u32 cap) {
   return ek_ui_edit_labelled(ui, label, buf, cap, false, 0.0f);
 }
+
+void ek_ui_edit_next(ek_ui_t *ui) { ui->edit_next = true; }
 
 ek_ui_signal_t ek_ui_text_area(ek_ui_t *ui, sp_str_t label, c8 *buf, u32 cap, f32 height) {
   return ek_ui_edit_labelled(ui, label, buf, cap, true, height);

@@ -8160,7 +8160,10 @@ static void init_vft(int enableNEON)
 /*      Arithmetics                                                     */
 /************************************************************************/
 
-#if !defined(__arm__) && !(defined(_MSC_VER) && defined(_M_ARM64)) // ek patch 0003: ARM64 MSVC compilers have __clz
+#if defined(_MSC_VER) && defined(_M_ARM64) // ek patch 0003: compilers for ARM64 Windows declare a __clz (clang 18 only declares it)
+#define __clz h264e_clz
+#endif
+#ifndef __arm__
 /**
 *   Count of leading zeroes
 */

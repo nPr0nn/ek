@@ -1,6 +1,9 @@
 // Base layer tests. Exit status is the number of failed checks.
 #define EK_BASE_ONLY
 #include "ek_engine.c"
+#include "api/ek_frame_time.h"
+#include "text/ek_grid_font.h" // the cooker's: the engine leaves it out
+#include "text/ek_grid_font.c"
 
 #define CHECK(x)                                                                              \
   do {                                                                                        \
@@ -346,14 +349,14 @@ static void test_script(u32 *failures) {
 
   // Floats round-trip bit for bit, in short decimals where they exist.
   c8 buf[32];
-  CHECK(sp_str_equal_cstr(ek_script_f32(480.0f, buf), "480"));
-  CHECK(sp_str_equal_cstr(ek_script_f32(-0.25f, buf), "-0.25"));
-  CHECK(sp_str_equal_cstr(ek_script_f32(0.1f, buf), "0.1"));
+  CHECK(sp_str_equal_cstr(ek_f32_to_text(480.0f, buf), "480"));
+  CHECK(sp_str_equal_cstr(ek_f32_to_text(-0.25f, buf), "-0.25"));
+  CHECK(sp_str_equal_cstr(ek_f32_to_text(0.1f, buf), "0.1"));
   f32 samples[] = { 0.0f, -0.0f, 1.0f / 60.0f, 0.016667123f, 1.0f / 3.0f, 1e-7f, 123456.789f, 3.4e38f, 1e-40f, -77.125f };
   bool all = true;
   for (u32 i = 0; i < EK_ARRAY_COUNT(samples); i++) {
     f32 back = 0;
-    all &= ek_script_parse_f32(ek_script_f32(samples[i], buf), &back) && f32_same(back, samples[i]);
+    all &= ek_f32_from_text(ek_f32_to_text(samples[i], buf), &back) && f32_same(back, samples[i]);
   }
   u32 seed = 7;
   for (u32 i = 0; i < 20000; i++) { // random bit patterns, NaNs and infinities included
@@ -361,12 +364,12 @@ static void test_script(u32 *failures) {
     f32 v;
     EK_MEM_COPY(&v, &seed, 4);
     f32 back = 0;
-    all &= ek_script_parse_f32(ek_script_f32(v, buf), &back) && f32_same(back, v);
+    all &= ek_f32_from_text(ek_f32_to_text(v, buf), &back) && f32_same(back, v);
   }
   CHECK(all);
   f32 x = 0;
-  CHECK(!ek_script_parse_f32(sp_str_lit("1.2.3"), &x) && !ek_script_parse_f32(sp_str_lit(""), &x));
-  CHECK(!ek_script_parse_f32(sp_str_lit("bits:12345G78"), &x));
+  CHECK(!ek_f32_from_text(sp_str_lit("1.2.3"), &x) && !ek_f32_from_text(sp_str_lit(""), &x));
+  CHECK(!ek_f32_from_text(sp_str_lit("bits:12345G78"), &x));
 
   // Hand-written: relative frames, sugar, defaults, out-of-order lines.
   sp_str_t text = sp_str_lit(
@@ -787,6 +790,147 @@ static void test_sort_big(u32 *failures) {
   ek_arena_destroy(arena);
 }
 
+// Keys holding small numbers in a field (the renderer's groups): with ek_sort_count_or's bound, sorting orders them
+// for every count. The largest number alone as the bound (2, for 0 1 2) left groups 0 and 1 tied in call order.
+// ek/net: addresses, messages over a byte stream, join codes.
+static bool net_addr_round(const c8 *text, bool port, const c8 *want) {
+  ek_net_addr_t a;
+  c8 out[EK_NET_ADDR_TEXT];
+  if (!ek_net_addr_parse(sp_cstr_as_str(text), &a)) return false;
+  ek_net_addr_format(&a, port, out);
+  return sp_cstr_equal(out, want);
+}
+
+static void test_net(u32 *failures) {
+  ek_net_addr_t a;
+  CHECK(net_addr_round("192.168.1.20", false, "192.168.1.20"));
+  CHECK(net_addr_round("10.0.0.1:27015", true, "10.0.0.1:27015"));
+  CHECK(net_addr_round("::1", false, "::1"));
+  CHECK(net_addr_round("2001:0db8:0000:0000:0000:ff00:0042:8329", false, "2001:db8::ff00:42:8329"));
+  CHECK(net_addr_round("[fe80::1:2]:443", true, "[fe80::1:2]:443"));
+  CHECK(net_addr_round("1:0:0:2:0:0:0:3", false, "1:0:0:2::3")); // the longest run of zeros
+  CHECK(net_addr_round("::ffff:1.2.3.4", false, "::ffff:102:304"));
+  CHECK(!ek_net_addr_parse(sp_str_lit("256.1.1.1"), &a) && !ek_net_addr_parse(sp_str_lit("1.2.3"), &a));
+  CHECK(!ek_net_addr_parse(sp_str_lit("1::2::3"), &a) && !ek_net_addr_parse(sp_str_lit("1.2.3.4:70000"), &a));
+  CHECK(!ek_net_addr_parse(sp_str_lit("1:2:3:4:5:6:7:8:9"), &a) && !ek_net_addr_parse(sp_str_lit("hello"), &a));
+  const struct { const c8 *text; ek_net_addr_kind_t kind; } kinds[] = {
+    { "127.0.0.1", EK_NET_ADDR_LOOPBACK }, { "10.1.2.3", EK_NET_ADDR_PRIVATE }, { "172.31.0.1", EK_NET_ADDR_PRIVATE },
+    { "172.32.0.1", EK_NET_ADDR_GLOBAL }, { "192.168.0.9", EK_NET_ADDR_PRIVATE }, { "100.64.0.1", EK_NET_ADDR_SHARED },
+    { "100.127.255.255", EK_NET_ADDR_SHARED }, { "100.128.0.1", EK_NET_ADDR_GLOBAL }, { "169.254.3.3", EK_NET_ADDR_LINK_LOCAL },
+    { "8.8.8.8", EK_NET_ADDR_GLOBAL }, { "224.0.0.251", EK_NET_ADDR_OTHER }, { "203.0.113.5", EK_NET_ADDR_OTHER },
+    { "::1", EK_NET_ADDR_LOOPBACK }, { "fd12::1", EK_NET_ADDR_PRIVATE }, { "fe80::1", EK_NET_ADDR_LINK_LOCAL },
+    { "2a02:1::1", EK_NET_ADDR_GLOBAL }, { "2001:db8::1", EK_NET_ADDR_OTHER }, { "ff02::1", EK_NET_ADDR_OTHER },
+  };
+  u32 wrong = 0;
+  for (u32 i = 0; i < sizeof kinds / sizeof kinds[0]; i++) {
+    wrong += !ek_net_addr_parse(sp_cstr_as_str(kinds[i].text), &a) || ek_net_addr_kind(&a) != kinds[i].kind;
+  }
+  CHECK(wrong == 0);
+
+  // Messages arrive whole however the bytes are cut: here one byte at a time, then all at once.
+  ek_arena_t *arena = ek_arena_create(EK_MB(1));
+  ek_net_stream_t *from = EK_PUSH(arena, ek_net_stream_t), *to = EK_PUSH(arena, ek_net_stream_t);
+  u8 msg[300], got[EK_NET_MESSAGE_MAX];
+  for (u32 i = 0; i < sizeof msg; i++) msg[i] = (u8)(i * 7u);
+  CHECK(ek_net_stream_put(from, msg, 1) && ek_net_stream_put(from, msg, 300) && ek_net_stream_put(from, msg, 2));
+  CHECK(!ek_net_stream_put(from, msg, 0) && !ek_net_stream_put(from, got, EK_NET_MESSAGE_MAX + 1u));
+  const u8 *bytes;
+  u32 pending = ek_net_stream_outgoing(from, &bytes), taken = 0;
+  s32 lens[3] = {0};
+  CHECK(pending == 2u + 1u + 2u + 300u + 2u + 2u);
+  for (u32 i = 0; i < pending; i++) {
+    u8 *space;
+    if (ek_net_stream_room(to, &space) == 0) break;
+    space[0] = bytes[i];
+    ek_net_stream_got(to, 1);
+    s32 n = ek_net_stream_take(to, got, sizeof got);
+    if (n > 0 && taken < 3) {
+      lens[taken] = n;
+      wrong += !EK_MEM_EQ(got, msg, (u32)n);
+      taken++;
+    }
+  }
+  ek_net_stream_sent(from, pending);
+  CHECK(taken == 3 && lens[0] == 1 && lens[1] == 300 && lens[2] == 2 && wrong == 0);
+  CHECK(ek_net_stream_outgoing(from, &bytes) == 0 && ek_net_stream_take(to, got, sizeof got) == 0);
+  u32 queued = 0; // the queue fills, then takes more as it is sent
+  while (ek_net_stream_put(from, got, 4000)) queued++;
+  ek_net_stream_sent(from, 4002u);
+  CHECK(queued == EK_NET_STREAM_OUT / 4002u && ek_net_stream_put(from, got, 4000));
+  // A stranger's bytes (an HTTP request) are no message: the stream is broken, and stays so.
+  ek_net_stream_t *junk = EK_PUSH(arena, ek_net_stream_t);
+  u8 *space;
+  ek_net_stream_room(junk, &space);
+  EK_MEM_COPY(space, "GET / HTTP/1.1\r\n", 16);
+  ek_net_stream_got(junk, 16);
+  CHECK(ek_net_stream_take(junk, got, sizeof got) == -1 && ek_net_stream_take(junk, got, sizeof got) == -1);
+
+  // Codes: what is written reads back; typos and strangers' text are told apart.
+  ek_net_code_t code = { .count = 2, .secret = 0xC0FFEE42u }, back;
+  ek_net_addr_parse(sp_str_lit("192.168.1.20:27015"), &code.addrs[0]);
+  ek_net_addr_parse(sp_str_lit("203.0.113.9:27015"), &code.addrs[1]);
+  c8 text[EK_NET_CODE_TEXT];
+  u32 len = ek_net_code_write(&code, text);
+  CHECK(len > 0 && len <= 32);
+  CHECK(ek_net_code_read(sp_cstr_as_str(text), &back) == EK_NET_CODE_OK && back.count == 2 && back.secret == code.secret &&
+        ek_net_addr_equal(&back.addrs[0], &code.addrs[0]) && ek_net_addr_equal(&back.addrs[1], &code.addrs[1]));
+  code.count = 1;
+  len = ek_net_code_write(&code, text);
+  CHECK(len <= 24); // IPv4 alone: about 20 characters
+  c8 lower[EK_NET_CODE_TEXT]; // pasted in lower case, with spaces, 0 and 1 typed as o and l
+  for (u32 i = 0; i <= len; i++) {
+    c8 c = text[i];
+    lower[i] = c == '0' ? 'o' : c == '1' ? 'l' : c == '-' ? ' ' : (c >= 'A' && c <= 'Z') ? (c8)(c - 'A' + 'a') : c;
+  }
+  CHECK(ek_net_code_read(sp_cstr_as_str(lower), &back) == EK_NET_CODE_OK && back.secret == code.secret);
+  u32 caught = 0, changes = 0; // every single-character change is caught (a check of 5 bits misses 1 in 32 at worst)
+  for (u32 i = 0; i < len; i++) {
+    if (text[i] == '-') continue;
+    c8 keep = text[i];
+    for (u32 v = 0; v < 32; v++) {
+      c8 c = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"[v];
+      if (c == keep) continue;
+      text[i] = c;
+      ek_net_code_err_t err = ek_net_code_read(sp_cstr_as_str(text), &back);
+      caught += err != EK_NET_CODE_OK || back.secret != code.secret || !ek_net_addr_equal(&back.addrs[0], &code.addrs[0]) ? 1u : 0u;
+      changes++;
+    }
+    text[i] = keep;
+  }
+  CHECK(caught * 32u >= changes * 31u);
+  CHECK(ek_net_code_read(sp_str_lit(""), &back) == EK_NET_CODE_EMPTY);
+  CHECK(ek_net_code_read(sp_str_lit("https://example.com"), &back) == EK_NET_CODE_BAD);
+  CHECK(ek_net_code_read(sp_str_lit("ABCD-EFGH-U"), &back) == EK_NET_CODE_BAD);
+  code = (ek_net_code_t){ .count = 3, .secret = 7 }; // IPv6 and a port per address
+  ek_net_addr_parse(sp_str_lit("192.168.1.20:1"), &code.addrs[0]);
+  ek_net_addr_parse(sp_str_lit("[2a02:1:2:3:4:5:6:7]:2"), &code.addrs[1]);
+  ek_net_addr_parse(sp_str_lit("8.8.4.4:3"), &code.addrs[2]);
+  len = ek_net_code_write(&code, text);
+  CHECK(ek_net_code_read(sp_cstr_as_str(text), &back) == EK_NET_CODE_OK && back.count == 3 &&
+        ek_net_addr_equal(&back.addrs[1], &code.addrs[1]) && back.addrs[2].port == 3);
+  ek_arena_destroy(arena);
+}
+
+static void test_sort_count_or(u32 *failures) {
+  ek_arena_t *arena = ek_arena_create(EK_MB(1));
+  u64 *keys = EK_PUSH_ARRAY(arena, u64, 256), *tmp = EK_PUSH_ARRAY(arena, u64, 256);
+  u32 wrong = 0;
+  for (u32 count = 1; count <= 64; count++) {
+    for (u32 depth_bits = 0; depth_bits <= 8; depth_bits += 8) {
+      u64 n = (u64)count * 4u;
+      for (u64 i = 0; i < n; i++) keys[i] = ((u64)(count - 1u - i % count) << depth_bits) << 32 | i; // highest first
+      u32 lo, hi;
+      ek_sort_bits(ek_sort_count_or(count) << depth_bits, 0, &lo, &hi);
+      if (lo != hi) ek_sort_u64(keys, NULL, tmp, NULL, n, 32u + lo, 32u + hi);
+      for (u64 i = 1; i < n; i++) wrong += (keys[i - 1] >> 32) > (keys[i] >> 32);
+    }
+    wrong += (ek_sort_count_or(count) & (count - 1u)) != count - 1u; // covers the largest
+  }
+  CHECK(wrong == 0);
+  CHECK(ek_sort_count_or(0) == 0 && ek_sort_count_or(1) == 0 && ek_sort_count_or(3) == 3 && ek_sort_count_or(5) == 7);
+  ek_arena_destroy(arena);
+}
+
 // The 2D camera: to_world undoes to_screen, and the matrix agrees with to_screen.
 static void test_camera(u32 *failures) {
   const ek_camera2d_t cams[] = {
@@ -1201,6 +1345,42 @@ static void test_environment(u32 *failures) {
   ek_arena_destroy(a);
 }
 
+// Dynamic resolution: down at once when the GPU runs over, back up slowly, steady inside the band, held while the
+// times are missing, and only ever whole steps between the bounds.
+static void test_dynres(u32 *failures) {
+  const f32 dt = 1.0f / 60.0f, budget = 16.0f;
+  ek_dynres_t d = {0};
+  CHECK(ek_dynres_update(&d, 0.0f, budget, dt, 0.5f, 1.0f) == 1.0f); // starts at the max, nothing measured
+  for (u32 i = 0; i < 60; i++) ek_dynres_update(&d, 40.0f, budget, dt, 0.5f, 1.0f); // the first second doesn't count
+  CHECK(d.scale == 1.0f);
+  for (u32 i = 0; i < 30; i++) ek_dynres_update(&d, 40.0f, budget, dt, 0.5f, 1.0f);
+  CHECK(d.scale == 0.5f); // 40 ms at full size: as low as allowed
+  // At 0.75 a frame costs 9/16 of full size: a GPU that takes 20 ms at full size settles where it fits.
+  d = (ek_dynres_t){0};
+  for (u32 i = 0; i < 600; i++) {
+    f32 s = d.scale > 0.0f ? d.scale : 1.0f;
+    ek_dynres_update(&d, 20.0f * s * s, budget, dt, 0.5f, 1.0f);
+  }
+  f32 settled = d.scale;
+  CHECK(settled < 1.0f && settled >= 0.5f);
+  CHECK(20.0f * settled * settled <= budget * 0.9f);
+  CHECK(ek_floorf(settled / EK_DYNRES_STEP) * EK_DYNRES_STEP == settled);
+  u32 changes = 0;
+  for (u32 i = 0; i < 600; i++) { // steady: no more changes
+    f32 before = d.scale;
+    ek_dynres_update(&d, 20.0f * before * before, budget, dt, 0.5f, 1.0f);
+    changes += d.scale != before;
+  }
+  CHECK(changes == 0);
+  // A light GPU: back up to full size.
+  for (u32 i = 0; i < 600; i++) ek_dynres_update(&d, 3.0f, budget, dt, 0.5f, 1.0f);
+  CHECK(d.scale == 1.0f);
+  // Missing times (0) and a fixed range keep the scale.
+  CHECK(ek_dynres_update(&d, 0.0f, budget, dt, 0.5f, 1.0f) == 1.0f);
+  CHECK(ek_dynres_update(&d, 50.0f, 0.0f, dt, 0.5f, 1.0f) == 1.0f);
+  CHECK(ek_dynres_update(&d, 50.0f, budget, dt, 0.75f, 0.75f) == 0.75f);
+}
+
 static void test_mesh_gen(u32 *failures) {
   ek_arena_t *a = ek_arena_create(EK_MB(64));
   struct { const char *name; ek_mesh_data_t m; f64 volume; } shapes[] = {
@@ -1261,6 +1441,101 @@ static void test_mesh_gen(u32 *failures) {
   CHECK(!ek_mesh_data_check(&(ek_mesh_data_t){ .positions = three, .vertex_count = 3, .indices = bad_index, .index_count = 3 }));
   CHECK(!ek_mesh_data_check(&(ek_mesh_data_t){ .positions = three, .vertex_count = 2 }));
   CHECK(ek_mesh_data_check(&(ek_mesh_data_t){ .positions = three, .vertex_count = 3 }));
+  ek_arena_destroy(a);
+}
+
+// Surfels of a cube: a disc per cell of each face, facing out; of a plane
+// with a two-texel texture, each half its texel's colour.
+static ek_surfel_part_t surfel_part(ek_arena_t *a, const ek_mesh_data_t *m) {
+  ek_mesh_vertex_t *v = EK_PUSH_ARRAY(a, ek_mesh_vertex_t, m->vertex_count);
+  ek_mesh_pack(m, v);
+  return (ek_surfel_part_t){ .vertices = v, .vertex_count = m->vertex_count, .indices = m->indices,
+                             .index_count = m->index_count, .transform = EK_MAT4_IDENTITY, .color = { 1.0f, 1.0f, 1.0f, 1.0f } };
+}
+
+typedef struct {
+  ek_arena_t *arena;
+  const ek_surfel_part_t *part;
+  ek_surfels_t out;
+} surfel_lanes_t;
+
+static void surfel_lane_body(void *ctx) {
+  surfel_lanes_t *t = ctx;
+  if (ek_lane_idx() == 0) ek_surfelize(t->arena, t->part, 1, 0.1f, &t->out); // the others help at the barrier
+  ek_lane_sync();
+}
+
+static void test_surfel(u32 *failures) {
+  ek_arena_t *a = ek_arena_create(EK_MB(256));
+  ek_lane_group_t *one = ek_lane_group_create(a, 1);
+  ek_lane_enter(ek_lane_group_ctx(one, 0)); // scratch arenas
+  ek_mesh_data_t cube = ek_mesh_gen_cube(a, 2.0f, 2.0f, 2.0f);
+  ek_surfel_part_t part = surfel_part(a, &cube);
+  ek_surfels_t s;
+  CHECK(ek_surfelize(a, &part, 1, 0.25f, &s) == EK_OK);
+  CHECK(s.count == 6u * 8u * 8u);
+  u32 off_face = 0, wrong_normal = 0, not_white = 0;
+  for (u64 i = 0; i < s.count; i++) {
+    const ek_surfel_t *f = &s.surfels[i];
+    ek_vec3_t p = { f->position[0], f->position[1], f->position[2] }, n = ek_mesh_oct_decode(f->normal);
+    f32 ax = ek_absf(p.x), ay = ek_absf(p.y), az = ek_absf(p.z), m = EK_MAX(ax, EK_MAX(ay, az));
+    if (ek_absf(m - 1.0f) > 1e-4f) off_face++;
+    ek_vec3_t out = ax == m ? (ek_vec3_t){ p.x > 0 ? 1.0f : -1.0f, 0, 0 } : ay == m ? (ek_vec3_t){ 0, p.y > 0 ? 1.0f : -1.0f, 0 }
+                                                                                   : (ek_vec3_t){ 0, 0, p.z > 0 ? 1.0f : -1.0f };
+    if (ek_vec3_dot(n, out) < 0.999f) wrong_normal++;
+    if (f->color != 0xFFFFFFFFu) not_white++;
+  }
+  CHECK(off_face == 0 && wrong_normal == 0 && not_white == 0);
+  CHECK(s.count && ek_absf(s.surfels[0].radius - 0.25f * 0.7f) < 1e-6f);
+  // Moved and scaled: the same cells' worth, where the transform puts them.
+  ek_surfel_part_t moved = part;
+  moved.transform = ek_mat4_mul(ek_mat4_translate((ek_vec3_t){ 10, 0, 0 }), ek_mat4_scale((ek_vec3_t){ 2, 2, 2 }));
+  ek_surfels_t big;
+  CHECK(ek_surfelize(a, &moved, 1, 0.5f, &big) == EK_OK && big.count == s.count);
+  u32 outside = 0;
+  for (u64 i = 0; i < big.count; i++) outside += ek_absf(big.surfels[i].position[0] - 10.0f) > 2.0001f;
+  CHECK(outside == 0);
+
+  // A textured plane, red on the left half of its uv, blue on the right.
+  ek_mesh_data_t plane = ek_mesh_gen_plane(a, 4.0f, 4.0f, 1, 1);
+  ek_surfel_part_t tp = surfel_part(a, &plane);
+  const u8 texels[8] = { 255, 0, 0, 255, 0, 0, 255, 255 };
+  tp.texture = texels;
+  tp.texture_width = 2;
+  tp.texture_height = 1;
+  tp.texture_clamp = true;
+  ek_surfels_t ts;
+  CHECK(ek_surfelize(a, &tp, 1, 0.5f, &ts) == EK_OK && ts.count == 64);
+  u32 red = 0, blue = 0;
+  for (u64 i = 0; i < ts.count; i++) {
+    red += ts.surfels[i].color == 0xFF0000FFu;
+    blue += ts.surfels[i].color == 0xFFFF0000u;
+  }
+  CHECK(red == 32 && blue == 32);
+  // Half see-through: nothing kept. Bad spacings and too many samples are errors.
+  tp.texture = NULL;
+  tp.color[3] = 0.25f;
+  CHECK(ek_surfelize(a, &tp, 1, 0.5f, &ts) == EK_OK && ts.count == 0);
+  CHECK(ek_surfelize(a, &part, 1, 0.0f, &ts) == EK_ERR_INVALID_ARGUMENT);
+  ek_mesh_data_t sphere = ek_mesh_gen_sphere(a, 1.5f, 48, 96);
+  ek_surfel_part_t sp = surfel_part(a, &sphere);
+  CHECK(ek_surfelize(a, &sp, 1, 1e-4f, &ts) == EK_ERR_UNSUPPORTED && ts.count == 0);
+  // The same bits on four lanes as on one.
+  sp.transform = EK_MAT4_IDENTITY;
+  ek_surfels_t solo;
+  CHECK(ek_surfelize(a, &sp, 1, 0.1f, &solo) == EK_OK && solo.count > 1000);
+  ek_lane_enter(NULL);
+  ek_lane_group_destroy(one);
+  surfel_lanes_t lt = { .arena = a, .part = &sp };
+  ek_lane_group_t *four = ek_lane_group_create(a, 4);
+  if (four) {
+    ek_lane_group_start(four, surfel_lane_body, &lt);
+    surfel_lane_body(&lt);
+    ek_lane_group_join(four);
+    ek_lane_group_destroy(four);
+  }
+  CHECK(lt.out.count == solo.count && lt.out.samples == solo.samples);
+  CHECK(lt.out.count == solo.count && sp_mem_is_equal(lt.out.surfels, solo.surfels, solo.count * sizeof(ek_surfel_t)));
   ek_arena_destroy(a);
 }
 
@@ -3006,7 +3281,8 @@ static void test_dsp(u32 *failures) {
   f32 worst = 0;
   for (u32 i = 0; i < 200000u; i++) { // cutoff and resonance thrown about on every sample, at full resonance half the time
     set = ek_svf_make(20.0f + 22000.0f * ek_hash_rand_f32(5, i), i & 1u ? 1.0f : ek_hash_rand_f32(6, i), 48000.0f);
-    worst = EK_MAX(worst, ek_absf(ek_svf_next(&sv, set, EK_PASS_LOW, ek_hash_rand_f32(7, i) * 2.0f - 1.0f)));
+    f32 heard = ek_absf(ek_svf_next(&sv, set, EK_PASS_LOW, ek_hash_rand_f32(7, i) * 2.0f - 1.0f));
+    worst = EK_MAX(worst, heard);
   }
   CHECK(worst < 200.0f);
   // Effects. An echo: the copy is where and as loud as asked, the next one feedback times that.
@@ -3611,6 +3887,10 @@ static void test_shapes_svg(u32 *failures) {
   CHECK(!closed && ek_absf(s.curves[first + count - 1u].p2.x - 110.0f) < 1e-3f && ek_absf(s.pen.y - 100.0f) < 1e-3f);
   CHECK(s.bounds.y <= 10.0f && s.bounds.x <= 0.0f);
   CHECK(!ek_shape_svg_path(&s, sp_str_lit("M0 0 L 10"))); // a missing number
+  ek_shape_reset(&s);
+  CHECK(ek_shape_svg_path(&s, sp_str_lit("M0 0 L 25e+01 1200e-02 L 1e99999999999999999999 0"))); // exponents of any length
+  CHECK(ek_absf(s.curves[0].p2.x - 250.0f) < 1e-3f && ek_absf(s.curves[0].p2.y - 12.0f) < 1e-4f);
+  ek_shape_reset(&s);
   CHECK(!ek_shape_svg_path(&s, sp_str_lit("12 L 3 4")));   // no command
   // Flattening: open contours keep both ends, closed ones don't repeat their first point.
   ek_shape_reset(&s);
@@ -4022,6 +4302,34 @@ static void test_ui(u32 *failures) {
   CHECK(cut && buf[0] == 0);
   CHECK(ek_ui_wants_keyboard(ui));
 
+  // A drag typed into: double click, type, Enter applies (clamped); Escape, or text that isn't a number, keeps it.
+  ek_ui_frame_begin(ui, &(ek_ui_input_t){ .mouse = { 700, 500 }, .dt = 1.0f / 60.0f, .size = { 800, 600 }, .scale = 1.0f,
+                                          .mouse_pressed = { true }, .mouse_down = { true } }); // a click away: no field has the keyboard
+  ek_ui_frame_end(ui);
+  struct { const char *text; u32 keys; s32 want; } typed[] = {
+    { "250", EK_UI_KEY_ENTER, 250 }, { "99999", EK_UI_KEY_ENTER, 1000 }, { "7", 0, 1000 }, { "4x", EK_UI_KEY_ENTER, 1000 },
+  };
+  s32 ms = 100;
+  for (u32 k = 0; k < EK_ARRAY_COUNT(typed); k++) {
+    bool opened = false;
+    for (u32 frame = 0; frame < 9; frame++) {
+      in = ui_input(30.0f, 10.0f);
+      in.mouse_pressed[0] = in.mouse_down[0] = frame == 1 || frame == 3;
+      in.mouse_released[0] = frame == 2 || frame == 4;
+      if (frame == 6) in.text = sp_cstr_as_str(typed[k].text);
+      if (frame == 7) {
+        in.keys = typed[k].keys;
+        if (!typed[k].keys) in.nav = EK_UI_NAV_CANCEL; // Escape
+      }
+      ek_ui_frame_begin(ui, &in);
+      ek_ui_drag_s32(ui, sp_str_lit("##ms"), &ms, 1.0f, 1, 1000);
+      if (frame == 5) opened = ek_ui_wants_keyboard(ui);
+      ek_ui_frame_end(ui);
+    }
+    CHECK(opened);
+    CHECK(ms == typed[k].want);
+  }
+
   ek_lane_enter(NULL);
   ek_lane_group_destroy(one);
   ek_arena_destroy(arena);
@@ -4063,6 +4371,12 @@ static f32 test_shape_length(const ek_shape_t *s) {
     for (u32 i = 0; i + 1u < n + (closed ? 1u : 0u); i++) len += ek_vec2_length((ek_vec2_t){ p[(i + 1u) % n].x - p[i].x, p[(i + 1u) % n].y - p[i].y });
   }
   return len;
+}
+
+static bool curves_same(const ek_shape_t *a, const ek_shape_t *b) { // by value: a copy may leave the padding out
+  bool same = a->curve_count == b->curve_count;
+  for (u32 i = 0; same && i < a->curve_count; i++) same = EK_MEM_EQ(&a->curves[i].p0, &b->curves[i].p0, 24) && a->curves[i].line == b->curves[i].line;
+  return same;
 }
 
 static void test_anim(u32 *failures) {
@@ -4129,9 +4443,9 @@ static void test_anim(u32 *failures) {
   CHECK(m.pairs == 1 && m.samples == 32);
   ek_shape_t out = ek_shape_make(arena, ek_morph_capacity(&m));
   ek_morph_shape(&m, 0.0f, &out);
-  CHECK(out.curve_count == circle.curve_count && sp_mem_is_equal(out.curves, circle.curves, sizeof(ek_curve_t) * circle.curve_count));
+  CHECK(curves_same(&out, &circle));
   ek_morph_shape(&m, 1.0f, &out);
-  CHECK(out.curve_count == square.curve_count && sp_mem_is_equal(out.curves, square.curves, sizeof(ek_curve_t) * square.curve_count));
+  CHECK(curves_same(&out, &square));
   f32 sign = test_shape_area(&circle, 0) > 0.0f ? 1.0f : -1.0f;
   for (u32 i = 1; i < 10; i++) {
     ek_morph_shape(&m, (f32)i / 10.0f, &out);
@@ -5691,8 +6005,987 @@ static void test_image_filters(u32 *failures) {
   ek_arena_destroy(arena);
 }
 
+// ---------------------------------------------------------------------------
+// The game kit: actions, sprite clips, particles, trails, tilemaps, positional sound.
+
+static void test_actions(u32 *failures) {
+  enum { LEFT, RIGHT, UP, DOWN, JUMP, COUNT };
+  static const char *const names[COUNT] = { "left", "right", "up", "down", "jump" };
+  ek_actions_t map = {0};
+  ek_input_t in = {0};
+  CHECK(ek_action_bind(&map, JUMP, ek_bind_key(EK_KEY_SPACE)) && ek_action_bind(&map, JUMP, ek_bind_pad(EK_PAD_SOUTH)));
+  CHECK(ek_action_bind(&map, JUMP, ek_bind_key(EK_KEY_SPACE)) && map.actions[JUMP].binds[2].kind == EK_BIND_NONE); // once
+  ek_action_bind(&map, LEFT, ek_bind_key(EK_KEY_A));
+  ek_action_bind(&map, LEFT, ek_bind_axis(EK_PAD_AXIS_LEFT_X, -1));
+  ek_action_bind(&map, RIGHT, ek_bind_axis(EK_PAD_AXIS_LEFT_X, 1));
+  ek_action_bind(&map, UP, ek_bind_key(EK_KEY_W));
+  ek_action_bind(&map, UP, ek_bind_axis(EK_PAD_AXIS_LEFT_Y, -1));
+  ek_action_bind(&map, DOWN, ek_bind_axis(EK_PAD_AXIS_LEFT_Y, 1));
+  CHECK(ek_action_find(&map, ek_bind_key(EK_KEY_W)) == UP && ek_action_find(&map, ek_bind_key(EK_KEY_Q)) == EK_ACTIONS_MAX);
+
+  in.keys[EK_KEY_SPACE] = (ek_button_t){ .down = true, .transitions = 1 };
+  ek_actions_apply(&map, &in, 0.1f);
+  CHECK(ek_action_pressed(&map, JUMP) && ek_action_down(&map, JUMP) && !ek_action_released(&map, JUMP));
+  in.keys[EK_KEY_SPACE].transitions = 0;
+  ek_actions_apply(&map, &in, 0.1f);
+  CHECK(!ek_action_pressed(&map, JUMP) && ek_action_down(&map, JUMP) && ek_absf(map.actions[JUMP].seconds - 0.1f) < 1e-6f);
+  // A second button for the same action isn't a second press while the first is held.
+  in.pads[3].connected = true;
+  in.pads[3].buttons[EK_PAD_SOUTH] = (ek_button_t){ .down = true, .transitions = 1 };
+  ek_actions_apply(&map, &in, 0.1f);
+  CHECK(!ek_action_pressed(&map, JUMP));
+  in.keys[EK_KEY_SPACE] = (ek_button_t){ .transitions = 1 };
+  in.pads[3].buttons[EK_PAD_SOUTH].transitions = 0;
+  ek_actions_apply(&map, &in, 0.1f);
+  CHECK(ek_action_down(&map, JUMP) && !ek_action_released(&map, JUMP));
+  in.keys[EK_KEY_SPACE].transitions = 0;
+  in.pads[3].buttons[EK_PAD_SOUTH] = (ek_button_t){ .transitions = 1 };
+  ek_actions_apply(&map, &in, 0.1f);
+  CHECK(ek_action_released(&map, JUMP) && !ek_action_down(&map, JUMP));
+  in.pads[3].buttons[EK_PAD_SOUTH] = (ek_button_t){ .transitions = 2 }; // a tap inside one frame
+  ek_actions_apply(&map, &in, 0.1f);
+  CHECK(ek_action_pressed(&map, JUMP) && ek_action_released(&map, JUMP) && !ek_action_down(&map, JUMP));
+  in.pads[3].buttons[EK_PAD_SOUTH] = (ek_button_t){0};
+  ek_actions_apply(&map, &in, 0.1f);
+  CHECK(!ek_action_pressed(&map, JUMP) && !ek_action_released(&map, JUMP));
+
+  // Sticks: a round deadzone, edges without chatter, and only the map's pad.
+  in.pads[3].axes[EK_PAD_AXIS_LEFT_X] = -0.1f;
+  ek_actions_apply(&map, &in, 0.1f);
+  ek_vec2_t v = ek_action_vec2(&map, LEFT, RIGHT, UP, DOWN);
+  CHECK(v.x == 0.0f && v.y == 0.0f && ek_action_value(&map, LEFT) == 0.0f);
+  in.pads[3].axes[EK_PAD_AXIS_LEFT_X] = -1.0f;
+  in.pads[3].axes[EK_PAD_AXIS_LEFT_Y] = 0.1f; // under the deadzone alone, kept in the direction
+  ek_actions_apply(&map, &in, 0.1f);
+  v = ek_action_vec2(&map, LEFT, RIGHT, UP, DOWN);
+  CHECK(v.x < -0.99f && v.y > 0.09f && ek_absf(ek_sqrtf(v.x * v.x + v.y * v.y) - 1.0f) < 1e-5f && ek_action_pressed(&map, LEFT));
+  in.pads[3].axes[EK_PAD_AXIS_LEFT_X] = -0.45f;
+  ek_actions_apply(&map, &in, 0.1f);
+  CHECK(ek_action_down(&map, LEFT));
+  in.pads[3].axes[EK_PAD_AXIS_LEFT_X] = -0.35f;
+  ek_actions_apply(&map, &in, 0.1f);
+  CHECK(!ek_action_down(&map, LEFT));
+  in.pads[3].axes[EK_PAD_AXIS_LEFT_X] = -0.45f;
+  ek_actions_apply(&map, &in, 0.1f);
+  CHECK(!ek_action_down(&map, LEFT));
+  map.pad = 1;
+  ek_actions_apply(&map, &in, 0.1f);
+  CHECK(map.actions[LEFT].analog == 0.0f);
+  map.pad = 0;
+  in = (ek_input_t){0};
+  in.keys[EK_KEY_A].down = in.keys[EK_KEY_W].down = true;
+  ek_actions_apply(&map, &in, 0.1f);
+  v = ek_action_vec2(&map, LEFT, RIGHT, UP, DOWN);
+  CHECK(ek_absf(v.x * v.x + v.y * v.y - 1.0f) < 1e-5f && v.x < 0.0f && v.y < 0.0f);
+
+  // Capture, and text there and back.
+  ek_bind_t got;
+  CHECK(!ek_bind_capture(&in, &got));
+  in.wheel.y = -1.0f;
+  CHECK(ek_bind_capture(&in, &got) && ek_bind_same(got, ek_bind_wheel(false, -1)));
+  ek_action_bind(&map, DOWN, got);
+  ek_arena_t *arena = ek_arena_create(EK_MB(1));
+  sp_str_t text = ek_actions_write(arena, &map, names, COUNT);
+  ek_actions_t back = {0};
+  CHECK(ek_actions_read(&back, text, names, COUNT) == COUNT);
+  for (u32 a = 0; a < COUNT; a++) CHECK(EK_MEM_EQ(back.actions[a].binds, map.actions[a].binds, sizeof(map.actions[a].binds)));
+  sp_str_t odd = sp_str_lit("jump = key NOPE, , pad, key ENTER\r\nfly = key A\n\n = \nup");
+  CHECK(ek_actions_read(&back, odd, names, COUNT) == 1);
+  CHECK(ek_bind_same(back.actions[JUMP].binds[0], ek_bind_key(EK_KEY_ENTER)) && back.actions[JUMP].binds[1].kind == EK_BIND_NONE);
+  CHECK(ek_bind_same(back.actions[UP].binds[0], ek_bind_key(EK_KEY_W)));
+  for (u32 i = 0; i < 3000u; i++) { // any text
+    c8 noise[64];
+    for (u32 k = 0; k < 64u; k++) noise[k] = "=,\n -+jumpkeyA\xff"[ek_hash_rand(i, k) % 15u];
+    ek_actions_read(&back, (sp_str_t){ .data = noise, .len = ek_hash_rand(i, 99) % 65u }, names, COUNT);
+  }
+  ek_arena_destroy(arena);
+}
+
+static void test_sprite_anim(u32 *failures) {
+  ek_sheet_t sheet = { .cell_width = 16, .cell_height = 24, .columns = 4, .margin = 1, .spacing = 2 };
+  ek_rect_t r = ek_sheet_cell(&sheet, 6);
+  CHECK(r.x == 37.0f && r.y == 27.0f && r.width == 16.0f && r.height == 24.0f);
+  static const u16 cells[3] = { 9, 7, 5 };
+  static const f32 seconds[3] = { 0.5f, 0.25f, 0.25f };
+  const ek_sprite_clip_t clips[] = { { .first = 4, .count = 4, .fps = 10 },
+                                     { .count = 3, .cells = cells, .seconds = seconds, .mode = EK_CLIP_ONCE },
+                                     { .first = 0, .count = 4, .fps = 10, .mode = EK_CLIP_PING_PONG } };
+  ek_sprite_player_t p = {0};
+  CHECK(ek_sprite_player_update(&p, clips, 3, 0.0f) == 4 && ek_sprite_player_entered(&p, 0));
+  CHECK(ek_sprite_player_update(&p, clips, 3, 0.25f) == 6 && ek_sprite_player_entered(&p, 1) && ek_sprite_player_entered(&p, 2) && !ek_sprite_player_entered(&p, 0));
+  CHECK(ek_sprite_player_update(&p, clips, 3, 0.2f) == 4 && ek_sprite_player_entered(&p, 0));
+  ek_sprite_player_update(&p, clips, 3, 1e6f); // no matter how long the stall
+  CHECK(p.time < 0.4f);
+  ek_sprite_player_play(&p, 1, false);
+  CHECK(ek_sprite_player_update(&p, clips, 3, 0.4f) == 9 && !p.done);
+  CHECK(ek_sprite_player_update(&p, clips, 3, 0.2f) == 7);
+  CHECK(ek_sprite_player_update(&p, clips, 3, 9.0f) == 5 && p.done && ek_sprite_player_entered(&p, 2));
+  CHECK(ek_sprite_player_update(&p, clips, 3, 9.0f) == 5 && !p.entered);
+  ek_sprite_player_play(&p, 2, false);
+  static const u32 bounce[8] = { 0, 1, 2, 3, 2, 1, 0, 1 };
+  bool same = true;
+  for (u32 i = 0; i < 8u; i++) same &= ek_sprite_player_update(&p, clips, 3, i ? 0.1f : 0.05f) == bounce[i];
+  CHECK(same && ek_absf(ek_sprite_clip_length(&clips[2]) - 0.6f) < 1e-5f);
+  CHECK(ek_sprite_player_update(&(ek_sprite_player_t){ .clip = 7 }, clips, 3, 0.1f) == 0);
+}
+
+static void test_particles(u32 *failures) {
+  ek_arena_t *arena = ek_arena_create(EK_MB(8));
+  ek_emitter_t how = { .rate = 100, .life = { 0.5f, 1.0f }, .speed = { 1, 2 }, .direction = { 0, -1, 0 }, .spread = 60, .flat = true,
+                       .gravity = { 0, 10, 0 }, .size = { 2, 4 }, .frames = 4 };
+  ek_particles_t p = ek_particles_make(arena, 64, 7), q = ek_particles_make(arena, 64, 7);
+  CHECK(ek_particles_emit(&p, &how, (ek_vec3_t){ 5, 5, 0 }, 100) == 64 && ek_particles_emit(&q, &how, (ek_vec3_t){ 5, 5, 0 }, 64) == 64);
+  bool cone = true;
+  for (u32 i = 0; i < 64u; i++) {
+    ek_vec3_t v = p.items[i].velocity;
+    f32 speed = ek_vec3_length(v);
+    cone &= v.z == 0.0f && speed > 0.999f && speed < 2.001f && -v.y / speed > 0.8659f && p.items[i].life >= 0.5f;
+  }
+  CHECK(cone && EK_MEM_EQ(p.items, q.items, sizeof(ek_particle_t) * 64u));
+  CHECK(ek_particle_color(&p.items[0], &how).a == 255 && ek_particle_frame(&p.items[0], &how) == 0);
+  ek_particles_update(&p, &how, 0.75f);
+  bool ordered = p.count > 0 && p.count < 64;
+  for (u32 i = 1; i < p.count; i++) ordered &= p.items[i].id > p.items[i - 1].id;
+  CHECK(ordered && ek_particle_frame(&p.items[0], &how) == 3 && ek_particle_size(&p.items[0], &how) < 2.0f);
+  ek_particles_update(&p, &how, 1.0f);
+  CHECK(p.count == 0);
+  for (u32 i = 0; i < 30u; i++) ek_particles_stream(&p, &how, (ek_vec3_t){0}, 1.0f / 60.0f);
+  CHECK(p.count >= 49u && p.count <= 50u);
+  ek_particles_stream(&p, &how, (ek_vec3_t){0}, 1000.0f);
+  CHECK(p.count == 64u && p.owed <= 1.0f);
+  how.flat = false; // the cone in 3D, about any axis
+  how.direction = (ek_vec3_t){ 1, 2, -3 };
+  ek_particles_clear(&p);
+  ek_particles_emit(&p, &how, (ek_vec3_t){0}, 64);
+  cone = true;
+  for (u32 i = 0; i < 64u; i++) cone &= ek_vec3_dot(ek_vec3_normalize(p.items[i].velocity), ek_vec3_normalize(how.direction)) > 0.8659f;
+  CHECK(cone);
+
+  ek_trail_t t = {0};
+  for (u32 i = 0; i < 200u; i++) ek_trail_update(&t, (ek_vec3_t){ (f32)i, 0, 0 }, 1.0f, 100.0f, 0.1f);
+  f32 age;
+  CHECK(t.count == EK_TRAIL_POINTS && ek_trail_point(&t, EK_TRAIL_POINTS - 1u, &age).x == 199.0f && age == 0.0f && ek_trail_point(&t, 0, &age).x == 136.0f);
+  ek_trail_update(&t, (ek_vec3_t){ 199.5f, 0, 0 }, 1.0f, 100.0f, 0.1f);
+  CHECK(ek_trail_point(&t, t.count - 1u, NULL).x == 199.0f); // too near for a new one
+  ek_trail_update(&t, (ek_vec3_t){ 199.5f, 0, 0 }, 1.0f, 1.0f, 0.1f);
+  CHECK(t.count < 12u);
+  ek_arena_destroy(arena);
+}
+
+static void test_tilemap(u32 *failures) {
+  ek_arena_t *arena = ek_arena_create(EK_MB(1));
+  ek_tilemap_t map = ek_tilemap_make(arena, 8, 6, 16.0f);
+  map.origin = (ek_vec2_t){ 100, 50 };
+  static const u8 kinds[2] = { EK_TILE_SOLID, EK_TILE_ONE_WAY };
+  map.kinds = kinds;
+  map.kind_count = 2;
+  CHECK(ek_tilemap_read_csv(&map, sp_str_lit("0,0,0,0,0,0,0,0\n0,0,0,0,0,0,0,0\n0,0,0,0,2,0,0,0\n0,0,0,0,0,0,0,1\n0,0,0,0,0,0,0,1\n1,1,1,1,1,1,1,1\n")));
+  CHECK(!ek_tilemap_read_csv(&(ek_tilemap_t){ .tiles = EK_PUSH_ARRAY(arena, u32, 4), .width = 4, .height = 1 }, sp_str_lit("1,2,3")));
+  CHECK(ek_tilemap_kind(&map, 7, 3) == EK_TILE_SOLID && ek_tilemap_kind(&map, 4, 2) == EK_TILE_ONE_WAY && ek_tilemap_kind(&map, -1, 9) == EK_TILE_EMPTY);
+  s32 x, y;
+  ek_tilemap_at(&map, (ek_vec2_t){ 99.0f, 66.5f }, &x, &y);
+  CHECK(x == -1 && y == 1);
+
+  // Falls to the floor (y 50 + 5 * 16 = 130), however fast; then walks into the wall at x 212.
+  ek_tile_move_t m = ek_tilemap_move(&map, (ek_rect_t){ 110, 60, 10, 20 }, (ek_vec2_t){ 0, 5000 }, false);
+  CHECK(m.floor && m.box.y == 110.0f && m.box.x == 110.0f);
+  m = ek_tilemap_move(&map, m.box, (ek_vec2_t){ 3, 2 }, false);
+  CHECK(m.floor && !m.right && m.box.x == 113.0f && m.box.y == 110.0f);
+  m = ek_tilemap_move(&map, m.box, (ek_vec2_t){ 5000, 0 }, false);
+  CHECK(m.right && m.box.x == 202.0f);
+  // Many small steps along the floor never catch on a tile's edge.
+  ek_rect_t box = { 110, 110, 10, 20 };
+  bool smooth = true;
+  for (u32 i = 0; i < 400u; i++) {
+    m = ek_tilemap_move(&map, box, (ek_vec2_t){ 0.3f, 0.7f }, false);
+    smooth &= m.floor && (!m.right || m.box.x == 202.0f);
+    box = m.box;
+  }
+  CHECK(smooth && box.x == 202.0f);
+  // One way: up through it, down onto it, or down through it when asked. Its top: 82, x 164 to 180.
+  m = ek_tilemap_move(&map, (ek_rect_t){ 165, 100, 10, 20 }, (ek_vec2_t){ 0, -45 }, false);
+  CHECK(!m.ceiling && m.box.y == 55.0f);
+  m = ek_tilemap_move(&map, m.box, (ek_vec2_t){ 0, 30 }, false);
+  CHECK(m.floor && m.box.y == 62.0f);
+  CHECK(!ek_tilemap_move(&map, m.box, (ek_vec2_t){ 0, 5 }, true).floor);
+  m = ek_tilemap_move(&map, (ek_rect_t){ 110, 60, 10, 20 }, (ek_vec2_t){ -5000, -5000 }, false); // out of the map: free
+  CHECK(!m.left && !m.ceiling && m.box.x == -4890.0f);
+
+  ek_tile_hit_t h = ek_tilemap_raycast(&map, (ek_vec2_t){ 110, 100 }, (ek_vec2_t){ 1000, 0 });
+  CHECK(h.hit && h.x == 7 && h.y == 3 && ek_absf(h.point.x - 212.0f) < 1e-3f && h.normal.x == -1.0f && h.normal.y == 0.0f);
+  h = ek_tilemap_raycast(&map, (ek_vec2_t){ 110, -900 }, (ek_vec2_t){ 0, 2000 });
+  CHECK(h.hit && h.x == 0 && h.y == 5 && ek_absf(h.point.y - 130.0f) < 1e-2f && h.normal.y == -1.0f);
+  CHECK(!ek_tilemap_raycast(&map, (ek_vec2_t){ 110, 100 }, (ek_vec2_t){ 50, 0 }).hit && !ek_tilemap_raycast(&map, (ek_vec2_t){ 0, 0 }, (ek_vec2_t){ -9, 40 }).hit);
+  // Random boxes: a move never ends inside a solid tile it wasn't in.
+  bool clear = true;
+  for (u32 i = 0; i < 5000u; i++) {
+    ek_rect_t b = { 100 + ek_hash_rand_f32(1, i) * 100.0f, 50 + ek_hash_rand_f32(2, i) * 60.0f, 9, 19 };
+    if (b.x + b.width > 212.0f && b.y + b.height > 98.0f) continue;
+    m = ek_tilemap_move(&map, b, (ek_vec2_t){ (ek_hash_rand_f32(3, i) - 0.5f) * 300.0f, (ek_hash_rand_f32(4, i) - 0.3f) * 300.0f }, false);
+    for (s32 ty = 0; ty < 6; ty++) {
+      for (s32 tx = 0; tx < 8; tx++) {
+        ek_rect_t t = ek_tilemap_rect(&map, tx, ty);
+        if (ek_tilemap_kind(&map, tx, ty) != EK_TILE_SOLID) continue;
+        clear &= m.box.x + m.box.width <= t.x + 0.05f || m.box.x >= t.x + 15.95f || m.box.y + m.box.height <= t.y + 0.05f || m.box.y >= t.y + 15.95f;
+      }
+    }
+  }
+  CHECK(clear);
+
+  static const u8 land[9] = { 0, 1, 0, 1, 1, 1, 0, 1, 1 };
+  CHECK(ek_autotile_edges(land, 3, 3, 1, 1, false) == 15 && ek_autotile_edges(land, 3, 3, 1, 0, false) == 4 && ek_autotile_edges(land, 3, 3, 1, 0, true) == 5);
+  CHECK(ek_autotile_blob_mask(ek_autotile_blob(land, 3, 3, 1, 1, false)) == (1u | 4u | 8u | 16u | 64u));
+  u32 pieces = 0;
+  for (u32 i = 0; i < 512u; i++) { // every neighbourhood gives a piece whose mask it has
+    u8 g[9];
+    for (u32 k = 0; k < 9u; k++) g[k] = (u8)(k == 4 || (i >> k & 1u));
+    u32 piece = ek_autotile_blob(g, 3, 3, 1, 1, false);
+    pieces = EK_MAX(pieces, piece + 1u);
+  }
+  CHECK(pieces == 47u && ek_autotile_blob_mask(46) == 255u && ek_autotile_blob_mask(0) == 0u);
+  ek_arena_destroy(arena);
+}
+
+static void test_spatial(u32 *failures, ek_arena_t *arena) {
+  ek_listener_t me = {0};
+  ek_spatial_t s = { .position = { 0, 0, -1 } };
+  ek_spatial_mix_t m = ek_spatial_mix(&me, &s);
+  CHECK(m.gain == 1.0f && m.pan == 0.0f && m.pitch == 1.0f);
+  s.position = (ek_vec3_t){ 10, 0, 0 };
+  m = ek_spatial_mix(&me, &s);
+  CHECK(m.pan > 0.89f && m.gain < 0.11f && m.gain > 0.05f);
+  me.forward = (ek_vec3_t){ 0, 0, 1 }; // turned round: the other ear
+  CHECK(ek_spatial_mix(&me, &s).pan < -0.89f);
+  s.position.x = 50.0f;
+  CHECK(ek_spatial_mix(&me, &s).gain == 0.0f);
+  f32 last = 2.0f;
+  bool falls = true;
+  for (f32 d = 1.0f; d < 60.0f; d += 0.5f) {
+    s.position.x = d;
+    f32 g = ek_spatial_mix(&me, &s).gain;
+    falls &= g <= last;
+    last = g;
+  }
+  CHECK(falls);
+  s = (ek_spatial_t){ .position = { 0, 0, 20 }, .velocity = { 0, 0, -34.3f }, .doppler = 1.0f }; // coming at a tenth of sound's speed
+  CHECK(ek_absf(ek_spatial_mix(&me, &s).pitch - 1.0f / 0.9f) < 1e-4f);
+  s.velocity.z = 1e9f;
+  m = ek_spatial_mix(&me, &s);
+  CHECK(m.pitch > 0.5f && m.pitch < 1.0f);
+
+  // Through the mixer: the place multiplies the voice's own volume, and moving it during a fade leaves the fade alone.
+  static s16 pcm[48000];
+  for (u32 i = 0; i < 48000u; i++) pcm[i] = 16384;
+  ek_audio_sound_t sound = { .codec = EK_AUDIO_PCM16, .info = { 1, 48000, 48000 }, .pcm = pcm };
+  ek_mixer_t *mixer = ek_mixer_create(arena, 48000);
+  static f32 out[9600 * 2];
+  audio_send(mixer, (ek_mix_cmd_t){ .op = EK_MIX_PLAY, .handle = 5, .play = { .sound = &sound, .params = { .gain = 1, .pitch = 1, .loop = true,
+             .spatial = true, .space_gain = 0.5f, .space_pitch = 1 } } });
+  ek_mixer_render(mixer, out, 1000);
+  CHECK(audio_near(out[1998], 0.25f, 1e-4f) && audio_near(out[1999], 0.25f, 1e-4f));
+  audio_send(mixer, (ek_mix_cmd_t){ .op = EK_MIX_GAIN, .handle = 5, .value = 0.0f, .ramp = 4800 });
+  for (u32 i = 0; i < 6u; i++) {
+    audio_send(mixer, (ek_mix_cmd_t){ .op = EK_MIX_SPACE, .handle = 5, .play = { .params = { .space_gain = 0.5f, .space_pitch = 1 } } });
+    ek_mixer_render(mixer, out, 800);
+    if (i == 2) CHECK(audio_near(out[1598], 0.125f, 0.004f));
+  }
+  CHECK(audio_near(out[1598], 0.0f, 0.002f));
+}
+
+// Navigation from the game engine's users (2026-12-27): Down goes through a scrolled list to its end before it leaves
+// it, and the on-screen keyboard types into a field inside a popup. Then what a form asks of a text field.
+static void test_ui_nav_lists(u32 *failures) {
+  ek_arena_t *arena = ek_arena_create(EK_MB(256));
+  ek_lane_group_t *one = ek_lane_group_create(arena, 1);
+  ek_lane_enter(ek_lane_group_ctx(one, 0));
+  ek_ui_theme_t theme = ek_ui_theme_dark();
+  theme.animation = 0.0f;
+  static const char *const names[] = { "i0", "i1", "i2", "i3", "i4", "i5", "i6", "i7", "i8", "i9", "i10", "i11" };
+  const f32 heights[] = { 100.0f, 112.0f, 128.0f };
+  for (u32 h = 0; h < EK_ARRAY_COUNT(heights); h++) {
+    ek_ui_t *ui = ek_ui_create(arena, &(ek_ui_host_t){ .measure = ui_measure });
+    ek_ui_set_theme(ui, &theme);
+    ui_run_t r = { ui, ui_input(700, 500) };
+    // Every third frame a step: the first shows the focus, 12 go down (past the last item: Done), 12 back up.
+    for (u32 f = 0; f < 80; f++) {
+      u32 step = f / 3u;
+      ui_step(&r, f % 3u || !step || step > 25u ? 0u : step <= 13u ? EK_UI_NAV_DOWN : EK_UI_NAV_UP, 0);
+      ek_ui_frame_begin(ui, &r.in);
+      u32 at = 99;
+      EK_UI_BOX(ui, "panel", .direction = EK_UI_COLUMN) {
+        ek_ui_list_begin(ui, sp_str_lit("list"), heights[h]);
+        for (u32 i = 0; i < EK_ARRAY_COUNT(names); i++) if (ek_ui_button(ui, sp_cstr_as_str(names[i])).focused) at = i;
+        ek_ui_list_end(ui);
+        if (ek_ui_button(ui, sp_str_lit("Done")).focused) at = 12;
+      }
+      ek_ui_frame_end(ui);
+      if (f % 3u == 2u && step && step <= 25u) CHECK(at == (step <= 13u ? step - 1u : 25u - step));
+    }
+  }
+
+  for (u32 popup = 0; popup < 2; popup++) {
+    ek_ui_t *ui = ek_ui_create(arena, &(ek_ui_host_t){ .measure = ui_measure });
+    ek_ui_set_theme(ui, &theme);
+    ui_run_t r = { ui, ui_input(700, 500) };
+    r.in.nav_gamepad = true;
+    c8 buf[32] = {0};
+    for (u32 f = 0; f < 24; f++) { // show the focus, begin the field, then q, right, w
+      ui_step(&r, f == 2 ? EK_UI_NAV_DOWN : f == 15 ? EK_UI_NAV_RIGHT : f == 4 || f == 12 || f == 18 ? EK_UI_NAV_ACTIVATE : 0u, 0);
+      ek_ui_frame_begin(ui, &r.in);
+      if (popup && !f) ek_ui_popup_open(ui, sp_str_lit("pop"), &(ek_ui_popup_t){ .anchor = { 10, 10, 100, 20 } });
+      if (!popup || ek_ui_popup_begin(ui, sp_str_lit("pop"))) {
+        ek_ui_text_field(ui, sp_str_lit("name"), buf, sizeof(buf));
+        if (popup) ek_ui_popup_end(ui);
+      }
+      ek_ui_frame_end(ui);
+    }
+    CHECK(ek_ui_keyboard_open(ui) && ek_ui_wants_text(ui));
+    CHECK(sp_str_equal_cstr(sp_cstr_as_str(buf), "qw"));
+  }
+
+  // A window that opens with its field being edited; Enter submits it, once.
+  ek_ui_t *ui = ek_ui_create(arena, &(ek_ui_host_t){ .measure = ui_measure });
+  ek_ui_set_theme(ui, &theme);
+  ui_run_t r = { ui, ui_input(700, 500) };
+  c8 buf[32] = {0};
+  u32 submitted = 0;
+  for (u32 f = 0; f < 8; f++) {
+    ui_step(&r, 0, f == 5 ? EK_UI_KEY_ENTER : 0u);
+    if (f == 3) r.in.text = sp_str_lit("ann");
+    ek_ui_frame_begin(ui, &r.in);
+    if (!f) ek_ui_edit_next(ui);
+    submitted += ek_ui_text_field(ui, sp_str_lit("name"), buf, sizeof(buf)).submitted ? 1u : 0u;
+    ek_ui_frame_end(ui);
+    CHECK(ek_ui_wants_text(ui) == (f < 5));
+    if (f < 5) CHECK(!submitted);
+  }
+  CHECK(submitted == 1 && sp_str_equal_cstr(sp_cstr_as_str(buf), "ann"));
+  ek_lane_enter(NULL);
+  ek_lane_group_destroy(one);
+  ek_arena_destroy(arena);
+}
+
+// Smoothed frame times (ek_frame_set_smoothing): even on a display's grid, true to the clock in sum, hitches kept.
+static void test_frame_time(u32 *failures) {
+  const f32 period = 1.0f / 60.0f;
+  f32 owed = 0.0f, low = 1.0f, high = 0.0f;
+  f64 real = 0.0, given = 0.0;
+  for (u32 i = 0; i < 6000; i++) {
+    // The clock read up to 2 ms late each frame.
+    f32 late = 0.002f * ek_hash_rand_f32(7, i), before = i ? 0.002f * ek_hash_rand_f32(7, i - 1u) : 0.0f;
+    f32 measured = period + late - before, dt = ek_frame_time(measured, period, &owed);
+    real += (f64)measured;
+    given += (f64)dt;
+    if (i > 100) low = EK_MIN(low, dt), high = EK_MAX(high, dt);
+  }
+  CHECK(high - low < 0.0002f);
+  CHECK(ek_absf((f32)(real - given)) < 0.004f);
+  owed = 0.0f;
+  CHECK(ek_absf(ek_frame_time(period * 3.02f, period, &owed) - period * 3.0f) < 0.0001f); // two frames missed
+  owed = 0.0f;
+  CHECK(ek_frame_time(0.0100f, period, &owed) == 0.0100f && owed == 0.0f); // off the grid: as measured
+  CHECK(ek_frame_time(0.0123f, 0.0f, &owed) == 0.0123f);                   // no display known
+  CHECK(ek_frame_time(0.0f, period, &owed) == 0.0f);
+}
+
+// Fonts drawn as text (text/ek_grid_font.c, the cooker's): the TrueType file loads and measures as drawn; files that
+// aren't such fonts are refused, whatever is in them.
+static void test_grid_font(u32 *failures) {
+  ek_arena_t *arena = ek_arena_create(EK_MB(256));
+  sp_str_t good = sp_str_lit(
+    "# test\nem 8\nascent 6\ndescent 2\nleading 1\nspace 3\ngap 1\n\n"
+    "top 4 a o\n.### ###\n#..# #.#\n#..# #.#\n#..# #.#\n.### ###\n\n"
+    "top 7 .acute\n.#\n#.\n\nmark .acute \xc3\xa1 a\n");
+  for (u32 halves = 1; halves <= 9; halves++) {
+    sp_mem_slice_t ttf = ek_grid_font_cook(arena, good, halves);
+    CHECK(ttf.len > 12 && ((const u8 *)ttf.data)[1] == 1);
+    ek_ttf_t font;
+    CHECK(ek_ttf_open(&font, ttf, 0) == EK_OK);
+    CHECK(ek_ttf_glyph(&font, 'a') && ek_ttf_glyph(&font, 'o') && ek_ttf_glyph(&font, 0xe1) && !ek_ttf_glyph(&font, 'b'));
+  }
+  const char *const bad[] = {
+    "", "em 8\n", "em 8\nspin 3\n", "em 8\ntop 1 a\n##\n#\n", "em 8\ntop 1 a a\n# #\n", "em 99999999999\ntop 1 a\n#\n",
+    "em 8\ntop 90 a\n#\n", "em 8\ntop 1 a\n# #\n", "em 8\nmark .x b a\n", "em 8\ntop 1 .m a\n. #\n\nmark .m b a\n",
+    "em 8\ntop 1 .m a\n# #\n\nmark .m b\n", "em 8\ntop 1 \xf0\x9f\x98\x80\n#\n", "em 8\ngap -4\ntop 1 a\n#\n",
+  };
+  for (u32 i = 0; i < EK_ARRAY_COUNT(bad); i++) CHECK(!ek_grid_font_cook(arena, sp_cstr_as_str(bad[i]), 2).len);
+  // Damaged ones: no crash (the sanitizers watch), a font or nothing.
+  for (u32 i = 0; i < 2000; i++) {
+    ek_temp_t temp = ek_temp_begin(arena);
+    c8 *text = EK_PUSH_ARRAY(arena, c8, good.len);
+    EK_MEM_COPY(text, good.data, good.len);
+    for (u32 k = 0; k < 3; k++) text[ek_hash_rand(i, k * 2u) % good.len] = (c8)ek_hash_rand(i, k * 2u + 1u);
+    ek_grid_font_cook(arena, (sp_str_t){ .data = text, .len = good.len }, 1u + i % 9u);
+    ek_temp_end(temp);
+  }
+  ek_arena_destroy(arena);
+}
+// ---------------------------------------------------------------------------
+// Reflection
+
+typedef enum { REFLECT_SWORD = 3, REFLECT_BOW = 7, REFLECT_STAFF = -2 } reflect_weapon_t;
+EK_REFLECT_ENUM(reflect_weapon_t, EK_VALUE(REFLECT_SWORD), EK_VALUE(REFLECT_BOW), EK_VALUE(REFLECT_STAFF));
+
+typedef struct {
+  u16 id;
+  f32 charge;
+  bool worn;
+} reflect_item_t;
+EK_REFLECT(reflect_item_t, EK_FIELD(u16, id), EK_FIELD(f32, charge, .max = 1, .step = 0.01), EK_FIELD(bool, worn));
+
+typedef struct {
+  ek_vec2_t pos;
+  f32 speed;
+  reflect_weapon_t weapon;
+  c8 name[12];
+  reflect_item_t items[5];
+  u32 item_count;
+  s64 score;
+  u64 seed;
+  f64 time;
+  bool alive;
+  s8 tilt;
+  void *texture;
+  u32 secret;
+} reflect_player_t;
+EK_REFLECT(reflect_player_t, EK_FIELD(ek_vec2_t, pos, .min = -100, .max = 100, .step = 0.5), EK_FIELD(f32, speed, .max = 400),
+           EK_FIELD(reflect_weapon_t, weapon), EK_FIELD(c8, name), EK_FIELD(reflect_item_t, items, .len = "item_count"),
+           EK_FIELD(u32, item_count), EK_FIELD(s64, score), EK_FIELD(u64, seed), EK_FIELD(f64, time), EK_FIELD(bool, alive),
+           EK_FIELD(s8, tilt, .min = -45, .max = 45), EK_FIELD_RAW(texture),
+           EK_FIELD(u32, secret, .flags = EK_FIELD_NO_SAVE | EK_FIELD_NO_SEND));
+
+// A later version of the same: moved, renamed, resized, retyped, gone and new.
+typedef enum { REFLECT2_AXE, REFLECT2_BOW } reflect_weapon2_t;
+EK_REFLECT_ENUM(reflect_weapon2_t, { "REFLECT_AXE", REFLECT2_AXE }, { "REFLECT_BOW", REFLECT2_BOW });
+typedef struct {
+  c8 name[6];
+  s32 score;
+  reflect_item_t bag[3];
+  u8 bag_count;
+  f64 speed;
+  reflect_weapon2_t weapon;
+  ek_vec3_t pos;
+  u32 lives;
+  void *texture;
+  u8 alive;
+} reflect_player2_t;
+EK_REFLECT(reflect_player2_t, EK_FIELD(c8, name), EK_FIELD(s32, score), EK_FIELD(reflect_item_t, bag, .was = "items", .len = "bag_count"),
+           EK_FIELD(u8, bag_count, .was = "item_count"), EK_FIELD(f64, speed, .max = 100), EK_FIELD(reflect_weapon2_t, weapon),
+           EK_FIELD(ek_vec3_t, pos), EK_FIELD(u32, lives), EK_FIELD_RAW(texture), EK_FIELD(u8, alive));
+
+typedef struct { u32 a, b, c; } reflect_hole_t;
+EK_REFLECT(reflect_hole_t, EK_FIELD(u32, a), EK_FIELD(u32, c));
+typedef struct { u32 a; u32 used[4]; f32 count; } reflect_len_t;
+EK_REFLECT(reflect_len_t, EK_FIELD(u32, a), EK_FIELD(u32, used, .len = "count"), EK_FIELD(f32, count));
+
+static reflect_player_t reflect_player(void) {
+  reflect_player_t p = { .pos = { 1.5f, -20.0f }, .speed = 123.456f, .weapon = REFLECT_BOW, .name = "Zo\xC3\xAB \"Z\"\n", .item_count = 2,
+                         .score = INT64_MIN, .seed = UINT64_MAX, .time = 1.0 / 3.0, .alive = true, .tilt = -7, .texture = &p, .secret = 99 };
+  p.items[0] = (reflect_item_t){ 65535, 0.25f, true };
+  p.items[1] = (reflect_item_t){ 12, 1.0f, false };
+  return p;
+}
+static bool reflect_same(const reflect_player_t *a, const reflect_player_t *b) {
+  return a->pos.x == b->pos.x && a->pos.y == b->pos.y && a->speed == b->speed && a->weapon == b->weapon && sp_cstr_equal(a->name, b->name) &&
+         a->item_count == b->item_count && a->items[0].id == b->items[0].id && a->items[0].charge == b->items[0].charge &&
+         a->items[0].worn == b->items[0].worn && a->items[1].id == b->items[1].id && a->score == b->score && a->seed == b->seed &&
+         a->time == b->time && a->alive == b->alive && a->tilt == b->tilt;
+}
+
+static void test_numbers(u32 *failures) {
+  c8 buf[32];
+  static const struct { f32 v; const c8 *text; } known[] = {
+    { 0.0f, "0" }, { -0.0f, "-0" }, { 0.05f, "0.05" }, { 100.0f, "100" }, { 1e20f, "1e20" }, { 16777216.0f, "16777216" }, { 3e-9f, "0.000000003" },
+    { 2.5e-20f, "25e-21" }, { 3.4028235e38f, "34028235e31" } };
+  for (u32 i = 0; i < EK_ARRAY_COUNT(known); i++) {
+    sp_str_t s = ek_f32_to_text(known[i].v, buf);
+    if (!sp_str_equal_cstr(s, known[i].text)) EK_LOG(EK_LOG_ERROR, "test", "wrote {} for {}", sp_fmt_str(s), sp_fmt_cstr(known[i].text));
+    CHECK(sp_str_equal_cstr(s, known[i].text));
+  }
+  bool all32 = true, all64 = true;
+  u32 long32 = 0;
+  for (u32 i = 0; i < 20000; i++) {
+    u32 bits = ek_hash_rand(5, i);
+    f32 v, back;
+    EK_MEM_COPY(&v, &bits, 4);
+    sp_str_t s = ek_f32_to_text(v, buf);
+    all32 = all32 && s.len < 32 && ek_f32_from_text(s, &back) && EK_MEM_EQ(&back, &v, 4);
+    long32 += s.data[0] == 'b';
+    u64 wide = (u64)ek_hash_rand(6, i) << 32 | ek_hash_rand(7, i);
+    f64 w, wback;
+    EK_MEM_COPY(&w, &wide, 8);
+    s = ek_f64_to_text(w, buf);
+    all64 = all64 && s.len < 32 && ek_f64_from_text(s, &wback) && EK_MEM_EQ(&wback, &w, 8);
+  }
+  CHECK(all32);
+  CHECK(all64);
+  CHECK(long32 < 1000); // nearly all have a decimal: the rest are mostly NaN and tiny
+  f64 v = 0.0;
+  CHECK(ek_f64_from_text(sp_str_lit("1.5E+3"), &v) && v == 1500.0);
+  CHECK(ek_f64_from_text(sp_str_lit("123456789012345678901234567890"), &v) && v > 1.2345e29 && v < 1.2346e29);
+  CHECK(ek_f64_from_text(sp_str_lit("1e99999"), &v) && v > 1e300);
+  CHECK(!ek_f64_from_text(sp_str_lit("1e"), &v) && !ek_f64_from_text(sp_str_lit("."), &v) && !ek_f64_from_text(sp_str_lit("1x"), &v));
+}
+
+static void test_reflect(u32 *failures) {
+  ek_arena_t *arena = ek_arena_create(EK_MB(64));
+  ek_lane_group_t *one = ek_lane_group_create(arena, 1);
+  ek_lane_enter(ek_lane_group_ctx(one, 0));
+  const ek_type_t *type = EK_TYPE(reflect_player_t), *type2 = EK_TYPE(reflect_player2_t);
+
+  // Descriptions.
+  CHECK(!ek_type_check(arena, type).len && !ek_type_check(arena, type2).len);
+  CHECK(sp_str_contains(ek_type_check(arena, EK_TYPE(reflect_hole_t)), sp_str_lit("reflect_hole_t.a: the field after it isn't listed")));
+  CHECK(sp_str_contains(ek_type_check(arena, EK_TYPE(reflect_len_t)), sp_str_lit("reflect_len_t.used: .len")));
+  CHECK(ek_type_field(type, sp_str_lit("items"))->count == 5 && !ek_type_field(type, sp_str_lit("item")));
+  CHECK(ek_type_hash(type) != ek_type_hash(type2) && ek_type_hash(type) == ek_type_hash(ek_type_clone(arena, type)));
+  reflect_player_t p = reflect_player();
+  CHECK(sp_str_equal_cstr(ek_type_value_name(EK_TYPE(reflect_weapon_t), &p.weapon), "REFLECT_BOW"));
+
+  // Hot reload's conversion.
+  reflect_player2_t p2 = { .lives = 3, .pos = { 0, 0, 9 } };
+  p.item_count = 5;
+  ek_reflect_convert(type2, &p2, ek_type_clone(arena, type), &p);
+  CHECK(sp_cstr_equal(p2.name, "Zo\xC3\xAB ") && p2.score == INT32_MIN && p2.bag_count == 3 && p2.bag[0].id == 65535 && p2.bag[1].charge == 1.0f);
+  CHECK(p2.speed == (f64)123.456f && p2.weapon == REFLECT2_BOW && p2.pos.x == 1.5f && p2.pos.z == 9.0f && p2.lives == 3 && p2.texture == p.texture && p2.alive == 1);
+  p.item_count = 2;
+
+  // Saves: the same build, then a newer one; limits hold there.
+  sp_mem_slice_t save = ek_reflect_save(arena, type, &p, 7);
+  reflect_player_t back = { .secret = 5 };
+  u32 version = 0;
+  CHECK(ek_reflect_load(type, &back, save, &version) == EK_OK && version == 7 && reflect_same(&p, &back) && back.secret == 5 && !back.texture);
+  p2 = (reflect_player2_t){ .lives = 3 };
+  CHECK(ek_reflect_load(type2, &p2, save, NULL) == EK_OK && p2.speed == 100.0 && p2.lives == 3 && p2.bag_count == 2 && !p2.texture);
+  p.weapon = REFLECT_STAFF; // the newer build has no such weapon: what was there stays
+  p.speed = 1e30f;
+  p.items[0].charge = -5.0f;
+  EK_MEM_SET(&p.time, 0xFF, 8); // NaN
+  p.item_count = 4000;
+  save = ek_reflect_save(arena, type, &p, 0);
+  back = (reflect_player_t){ .time = 4.0 };
+  CHECK(ek_reflect_load(type, &back, save, NULL) == EK_OK && back.weapon == REFLECT_STAFF && back.speed == 400.0f && back.items[0].charge == 0.0f && back.time == 4.0 && back.item_count == 5);
+  p2.weapon = REFLECT2_AXE;
+  CHECK(ek_reflect_load(type2, &p2, save, NULL) == EK_OK && p2.weapon == REFLECT2_AXE);
+  ((u8 *)save.data)[save.len - 3u] ^= 1u;
+  back = (reflect_player_t){ .tilt = 1 };
+  CHECK(ek_reflect_load(type, &back, save, NULL) == EK_ERR_INVALID_DATA && back.tilt == 1);
+  save.len = 10;
+  CHECK(ek_reflect_load(type, &back, save, NULL) == EK_ERR_INVALID_DATA);
+
+  // JSON.
+  p = reflect_player();
+  sp_str_t json = ek_reflect_to_json(arena, type, &p);
+  CHECK(sp_str_contains(json, sp_str_lit("\"pos\": { \"x\": 1.5, \"y\": -20 }")) && sp_str_contains(json, sp_str_lit("\"weapon\": \"REFLECT_BOW\"")));
+  CHECK(!sp_str_contains(json, sp_str_lit("item_count")) && !sp_str_contains(json, sp_str_lit("secret")) && !sp_str_contains(json, sp_str_lit("texture")));
+  back = (reflect_player_t){0};
+  ek_json_error_t error;
+  bool read = ek_reflect_from_json(type, &back, json, &error);
+  if (!read) EK_LOG(EK_LOG_ERROR, "test", "line {}: {}\n{}", sp_fmt_uint(error.line), sp_fmt_cstr(error.what), sp_fmt_str(json));
+  CHECK(read && !error.line && reflect_same(&p, &back));
+  back = (reflect_player_t){ .speed = 5, .item_count = 3 };
+  CHECK(ek_reflect_from_json(type, &back, sp_str_lit("// mine\n{ \"other\": [1, {\"a\": [\"]\"]}, true], \"items\": [{\"id\": 4},], \"tilt\": 1000, \"name\": \"\\u00e9\\ud83d\\ude00 long name\", }"), NULL));
+  CHECK(back.speed == 5.0f && back.item_count == 1 && back.items[0].id == 4 && back.tilt == 45 && sp_cstr_equal(back.name, "\xC3\xA9\xF0\x9F\x98\x80 long"));
+  static const struct { const c8 *text; u32 line; const c8 *what; } wrong[] = {
+    { "{\n\"speed\": 3,\n\"weapon\": \"SPOON\" }", 3, "weapon: not one of its values" }, { "{ \"speed\": \"fast\" }", 1, "speed: a number was expected" },
+    { "{ \"alive\": 1 }", 1, "alive: true or false was expected" }, { "{ \"speed\": 1 \"tilt\": 2 }", 1, "speed: a , or } was expected" },
+    { "{ \"name\": \"abc", 1, "the text's closing quote is missing" }, { "[]", 1, "a { was expected" }, { "{} x", 1, "something after the closing }" },
+    { "{ \"items\": [[]] }", 1, "a { was expected" }, { "{ \"zzz\": }", 1, "a value was expected" } };
+  for (u32 i = 0; i < EK_ARRAY_COUNT(wrong); i++) {
+    back = (reflect_player_t){ .speed = 5 };
+    bool ok = ek_reflect_from_json(type, &back, sp_cstr_as_str(wrong[i].text), &error);
+    if (ok || !sp_cstr_equal(error.what, wrong[i].what)) EK_LOG(EK_LOG_ERROR, "test", "json {}: {}", sp_fmt_uint(i), sp_fmt_cstr(error.what));
+    CHECK(!ok && error.line == wrong[i].line && sp_cstr_equal(error.what, wrong[i].what) && back.speed == 5.0f);
+  }
+
+  // Messages.
+  u8 msg[512];
+  reflect_player_t sent = reflect_player(), got = {0};
+  s32 whole = ek_reflect_pack(type, &sent, NULL, msg, sizeof msg);
+  CHECK(whole > 0 && ek_reflect_unpack(type, &got, msg, (u32)whole) && reflect_same(&sent, &got) && !got.secret);
+  CHECK(ek_reflect_pack(type, &sent, &sent, msg, sizeof msg) == 0 && ek_reflect_pack(type, &sent, NULL, msg, 8) == -1);
+  reflect_player_t now = sent;
+  now.pos.x = 1.6f; // under half a step: no news
+  CHECK(ek_reflect_pack(type, &now, &sent, msg, sizeof msg) == 0);
+  now.pos.x = 90.2f;
+  s32 moved = ek_reflect_pack(type, &now, &sent, msg, sizeof msg);
+  CHECK(moved > 0 && moved <= 4 && ek_reflect_unpack(type, &got, msg, (u32)moved) && got.pos.x == 90.0f && got.pos.y == -20.0f && got.score == sent.score);
+  CHECK(ek_reflect_pack(type, &now, &got, msg, sizeof msg) == 0); // the other end's rounded copy is as good a base
+  bool chain = true;
+  for (u32 i = 0; i < 500; i++) { // both ends stay the same through any run of changes
+    reflect_player_t before = now;
+    u32 h = ek_hash_rand(9, i);
+    if (h & 1u) now.pos.y = (f32)(h % 300u) - 150.0f;
+    if (h & 2u) now.items[(h >> 8) % 5u].charge = (f32)(h >> 16) / 65536.0f;
+    if (h & 4u) now.weapon = h & 8u ? REFLECT_SWORD : REFLECT_STAFF;
+    if (h & 16u) now.name[(h >> 5) % 11u] = (c8)('a' + h % 26u);
+    if (h & 32u) now.alive = !now.alive;
+    if (h & 64u) now.seed = h;
+    if (h & 128u) now.item_count = (h >> 9) % 6u;
+    s32 n = ek_reflect_pack(type, &now, &before, msg, sizeof msg);
+    chain = chain && n >= 0 && (n == 0 || ek_reflect_unpack(type, &got, msg, (u32)n)) && ek_reflect_pack(type, &now, &got, msg, sizeof msg) == 0;
+  }
+  CHECK(chain);
+  EK_LOG(EK_LOG_INFO, "test", "reflect: {} bytes in memory, {} in a save, {} in a whole message, {} for one move", sp_fmt_uint(sizeof sent),
+         sp_fmt_uint(ek_reflect_save(arena, type, &sent, 0).len), sp_fmt_int(whole), sp_fmt_int(moved));
+  ek_lane_enter(NULL);
+  ek_lane_group_destroy(one);
+  ek_arena_destroy(arena);
+}
+
+
+// The inspector under a mouse that clicks, drags and types anywhere: values stay within their limits, texts end, only
+// changes are reported, and what is hidden, read-only or raw isn't touched.
+static void test_ui_inspect(u32 *failures) {
+  ek_arena_t *arena = ek_arena_create(EK_MB(256));
+  ek_lane_group_t *one = ek_lane_group_create(arena, 1);
+  ek_lane_enter(ek_lane_group_ctx(one, 0));
+  ek_ui_t *ui = ek_ui_create(arena, &(ek_ui_host_t){ .measure = ui_measure });
+  ek_ui_theme_t theme = ek_ui_theme_dark();
+  theme.animation = 0.0f;
+  ek_ui_set_theme(ui, &theme);
+  ui_run_t r = { ui, ui_input(500, 700) };
+  reflect_player_t p = reflect_player();
+  void *texture = p.texture;
+  p.speed = 100.0f; // hold what the panel holds from the start
+  u32 changes = 0;
+  bool honest = true, in_range = true, down = false;
+  for (u32 f = 0; f < 3000; f++) {
+    u32 h = ek_hash_rand(36, f);
+    ui_step(&r, 0, h % 97u == 0 ? EK_UI_KEY_BACKSPACE : 0u);
+    if (!down || h % 3u == 0) r.in.mouse = (ek_vec2_t){ (f32)(h >> 8 & 511u), (f32)(h >> 17 & 1023u) * 0.7f };
+    bool now = down ? h % 4u != 0 : h % 3u == 0;
+    r.in.mouse_pressed[0] = now && !down;
+    r.in.mouse_released[0] = !now && down;
+    r.in.mouse_down[0] = down = now;
+    if (h % 11u == 0) r.in.text = sp_str_lit("7");
+    reflect_player_t before = p;
+    bool changed = false;
+    ek_ui_frame_begin(ui, &r.in);
+    EK_UI_BOX(ui, "panel", .direction = EK_UI_COLUMN, .width = EK_UI_FIXED(480)) changed = ek_ui_inspect(ui, sp_str_lit("p"), EK_TYPE(reflect_player_t), &p);
+    ek_ui_frame_end(ui);
+    honest = honest && (changed || EK_MEM_EQ(&before, &p, sizeof p));
+    in_range = in_range && p.pos.x >= -100.0f && p.pos.x <= 100.0f && p.pos.y >= -100.0f && p.pos.y <= 100.0f && p.speed >= 0.0f && p.speed <= 400.0f &&
+               p.tilt >= -45 && p.tilt <= 45 && p.item_count <= 5 && !p.name[11] && ek_type_value_index(EK_TYPE(reflect_weapon_t), (const u8 *)&p.weapon) < 3;
+    changes += changed;
+  }
+  CHECK(honest);
+  CHECK(in_range);
+  CHECK(p.texture == texture);
+  CHECK(changes > 100);
+  ek_lane_enter(NULL);
+  ek_lane_group_destroy(one);
+  ek_arena_destroy(arena);
+}
+
+// Every parser of files, saves and messages on damaged input. Each case is a valid sample with bytes changed, cut,
+// repeated or swapped for numbers at the edges, at the end of an arena of its own, so the address sanitizer sees a read
+// one byte past it. Nothing is checked but that they return: run it with ./build -verification test.
+// EK_FUZZ=SEED:ROUNDS (Linux) runs it alone, for longer. The sanitizer's stack says which parser; same seed, same case.
+typedef enum {
+  FUZZ_MODEL, FUZZ_WAV, FUZZ_QOA, FUZZ_MP3, FUZZ_VORBIS, FUZZ_IMAGE, FUZZ_HDR, FUZZ_SVG, FUZZ_TTF, FUZZ_SCRIPT, FUZZ_ACTIONS,
+  FUZZ_LATEX, FUZZ_NET, FUZZ_BASE64, FUZZ_INFLATE, FUZZ_TILES, FUZZ_WINDOWS, FUZZ_MPEG1, FUZZ_SAVE, FUZZ_JSON, FUZZ_PACK, FUZZ_KINDS,
+} fuzz_kind_t;
+
+static void fuzz_one(ek_arena_t *arena, ek_arena_t *scratch, fuzz_kind_t kind, sp_mem_slice_t file, ek_ui_t *ui) {
+  sp_str_t text = { .data = (const c8 *)file.data, .len = (u32)file.len };
+  ek_audio_info_t info = {0};
+  s16 *pcm = NULL, heard[2304];
+  switch (kind) {
+    case FUZZ_MODEL: {
+      ek_model_view_t m;
+      sp_mem_slice_t aligned = { ek_arena_push(arena, file.len + 16u, 16), file.len };
+      EK_MEM_COPY(aligned.data, file.data, file.len);
+      if (ek_model_parse(aligned, &m) == EK_OK) ek_model_world_matrices(&m, EK_PUSH_ARRAY(arena, ek_mat4_t, m.header->node_count + 1u));
+      break;
+    }
+    case FUZZ_WAV: ek_wav_decode(arena, scratch, file, &info, &pcm); break;
+    case FUZZ_QOA: {
+      ek_qoa_desc_t desc;
+      ek_qoa_decode(arena, file, &desc, &pcm);
+      break;
+    }
+    case FUZZ_MP3: {
+      if (ek_mp3_info(scratch, file, &info) != EK_OK) break;
+      void *mp3 = ek_mp3_open(file, NULL, ek_arena_push(arena, EK_MP3_MEMORY, 16));
+      for (u32 i = 0; mp3 && i < 40u && ek_mp3_read(mp3, heard, 1152u); i++) {}
+      if (mp3) ek_mp3_seek(mp3, 5000);
+      break;
+    }
+    case FUZZ_VORBIS: {
+      u32 memory = 0;
+      if (ek_vorbis_info(file, scratch, &info, &memory) != EK_OK) break;
+      void *ogg = ek_vorbis_open(file, ek_arena_push(arena, memory, 16), memory);
+      for (u32 i = 0; ogg && i < 40u && ek_vorbis_read(ogg, heard, 1024u, 2); i++) {}
+      if (ogg) ek_vorbis_seek(ogg, 3000);
+      break;
+    }
+    case FUZZ_IMAGE: {
+      ek_image_anim_t anim;
+      ek_image_decode_anim(arena, scratch, file, &anim);
+      break;
+    }
+    case FUZZ_HDR: {
+      ek_image_hdr_t hdr;
+      ek_image_decode_hdr(arena, file, &hdr);
+      break;
+    }
+    case FUZZ_SVG: {
+      ek_svg_doc_t doc;
+      sp_str_t why = {0};
+      ek_svg_parse(text, arena, &doc, &why);
+      break;
+    }
+    case FUZZ_TTF: {
+      ek_ttf_t font;
+      if (!ek_ttf_count(file) || ek_ttf_open(&font, file, 0) != EK_OK) break;
+      c8 name[64];
+      ek_ttf_axis_t axes[8];
+      ek_ttf_name_default(&font, name, sizeof(name));
+      u32 axis_count = EK_MIN(ek_ttf_axes(&font, axes, 8), 8u);
+      f32 user[8] = {0};
+      for (u32 i = 0; i < axis_count; i++) user[i] = axes[i].max;
+      if (axis_count) ek_ttf_set_variation(&font, user, axis_count);
+      for (u32 c = 'A'; c < 'A' + 60u; c++) {
+        ek_ttf_outline_t outline;
+        ek_ttf_box_t box;
+        f32 advance, bearing;
+        u32 glyph = ek_ttf_glyph(&font, c);
+        ek_ttf_outline(&font, glyph, arena, &outline);
+        ek_ttf_glyph_box(&font, glyph, &box);
+        ek_ttf_hmetrics(&font, glyph, &advance, &bearing);
+        ek_ttf_kern(&font, glyph, c - 'A');
+      }
+      break;
+    }
+    case FUZZ_SCRIPT: {
+      ek_script_t script;
+      ek_script_error_t error;
+      ek_script_parse(arena, scratch, text, &script, &error);
+      break;
+    }
+    case FUZZ_ACTIONS: {
+      static const char *const names[] = { "jump", "move" };
+      ek_actions_read(EK_PUSH(arena, ek_actions_t), text, names, 2);
+      break;
+    }
+    case FUZZ_LATEX: {
+      sp_str_t why = {0};
+      ek_latex_parse(arena, text, &why);
+      break;
+    }
+    case FUZZ_NET: {
+      ek_net_addr_t addr;
+      ek_net_code_t code;
+      ek_net_addr_parse(text, &addr);
+      ek_net_code_read(text, &code);
+      ek_net_stream_t *stream = EK_PUSH(arena, ek_net_stream_t);
+      u8 *space, *msg = ek_arena_push(arena, 64, 1);
+      u32 room = ek_net_stream_room(stream, &space), n = (u32)EK_MIN((u64)room, file.len);
+      EK_MEM_COPY(space, file.data, n);
+      ek_net_stream_got(stream, n);
+      while (ek_net_stream_take(stream, msg, 64) > 0) {}
+      break;
+    }
+    case FUZZ_BASE64: {
+      sp_mem_slice_t out;
+      ek_base64_decode(arena, text, &out);
+      break;
+    }
+    case FUZZ_INFLATE: {
+      sp_mem_slice_t out;
+      ek_inflate(arena, file, EK_DEFLATE_GZIP, EK_MB(4), &out);
+      ek_inflate(arena, file, EK_DEFLATE_ZLIB, EK_MB(4), &out);
+      break;
+    }
+    case FUZZ_TILES: {
+      ek_tilemap_t map = ek_tilemap_make(arena, 4, 3, 16);
+      ek_tilemap_read_csv(&map, text);
+      break;
+    }
+    case FUZZ_WINDOWS: ek_ui_windows_load(ui, text); break;
+    case FUZZ_SAVE: case FUZZ_JSON: case FUZZ_PACK: {
+      reflect_player_t p = reflect_player();
+      if (kind == FUZZ_JSON) ek_reflect_from_json(EK_TYPE(reflect_player_t), &p, text, NULL);
+      if (kind == FUZZ_PACK) ek_reflect_unpack(EK_TYPE(reflect_player_t), &p, file.data, (u32)file.len);
+      if (kind == FUZZ_SAVE && file.len >= sizeof(ek_reflect_header_t)) { // with a right CRC: past the first door
+        ek_reflect_header_t h;
+        EK_MEM_COPY(&h, file.data, sizeof h);
+        h.crc = ek_crc32(0, (u8 *)file.data + sizeof h, file.len - sizeof h);
+        EK_MEM_COPY(file.data, &h, sizeof h);
+        ek_reflect_load(EK_TYPE(reflect_player_t), &p, file, NULL);
+        reflect_player2_t p2 = {0};
+        ek_reflect_load(EK_TYPE(reflect_player2_t), &p2, file, NULL);
+        if (p2.bag_count > 3 || p2.speed > 100.0) __builtin_trap();
+      }
+      u8 alive;
+      EK_MEM_COPY(&alive, &p.alive, 1);
+      if (alive > 1 || p.item_count > 5 || p.time - p.time != 0.0 || p.speed - p.speed != 0.0f || (p.tilt < -45 || p.tilt > 45) || p.name[11]) __builtin_trap();
+      break;
+    }
+    case FUZZ_MPEG1: {
+      ek_mpeg1_t *m = ek_mpeg1_open(file);
+      ek_mpeg1_frame_t frame;
+      ek_mpeg1_audio_t audio;
+      for (u32 i = 0; m && i < 4u; i++) ek_mpeg1_decode_video(m, &frame), ek_mpeg1_decode_audio(m, &audio);
+      if (m) ek_mpeg1_destroy(m);
+      break;
+    }
+    default: break;
+  }
+}
+
+static void test_damaged_input(u32 *failures, u64 seed, u32 rounds, bool alone) {
+  ek_arena_t *keep = ek_arena_create(EK_MB(256)), *arena = ek_arena_create(EK_GB(1)), *scratch = ek_arena_create(EK_GB(1)), *input = ek_arena_create(EK_MB(1));
+  ek_lane_group_t *one = ek_lane_group_create(keep, 1);
+  ek_lane_enter(ek_lane_group_ctx(one, 0));
+  ek_ui_t *ui = ek_ui_create(keep, &(ek_ui_host_t){ .measure = ui_measure });
+  struct { fuzz_kind_t kind; sp_mem_slice_t file; } samples[64];
+  u32 count = 0;
+#define FUZZ_ADD(k, slice) (samples[count].kind = (k), samples[count++].file = (slice))
+#define FUZZ_TEXT(k, s) FUZZ_ADD(k, ((sp_mem_slice_t){ (void *)(uintptr_t)(s), sizeof(s) - 1u }))
+  // most: bytes of the file used, 0 all (a head is enough for the slow ones).
+  static const struct { fuzz_kind_t kind; const c8 *path; u32 most; } files[] = {
+    { FUZZ_WAV, "samples/13_audio/data/jump.wav", 4000 },
+    { FUZZ_QOA, "samples/13_audio/data/coin.qoa", 9000 },
+    { FUZZ_MP3, "tests/data/tone.mp3", 9000 },
+    { FUZZ_VORBIS, "tests/data/tone.ogg", 9000 },
+    { FUZZ_MPEG1, "samples/24_video/data/demo.mpg", 60000 },
+    { FUZZ_TTF, "tests/data/fonts/base.ttf", 0 },
+    { FUZZ_TTF, "tests/data/fonts/TestGVARFour.ttf", 0 },
+    { FUZZ_TTF, "tests/data/fonts/cff1_flex.otf", 0 },
+    { FUZZ_TTF, "tests/data/fonts/AdobeVFPrototype-Subset.otf", 0 },
+    { FUZZ_TTF, "tests/data/fonts/SourceSansVariable-Roman.anchor.ttf", 0 },
+    { FUZZ_TTF, "tests/data/fonts/TTC.ttc", 0 },
+    { FUZZ_SCRIPT, "tests/automation/03_keyboard.ekin", 6000 },
+  };
+  for (u32 i = 0; i < EK_ARRAY_COUNT(files); i++) {
+    sp_mem_slice_t file;
+    if (ek_platform_file_read(NULL, keep, sp_cstr_as_str(files[i].path), &file) != EK_OK) continue; // the web
+    if (files[i].most) file.len = EK_MIN(file.len, (u64)files[i].most);
+    FUZZ_ADD(files[i].kind, file);
+  }
+  ek_image_t pic = ek_image_make(keep, 24, 17, EK_BLUE);
+  ek_image_fill_rect(pic, (ek_image_rect_t){ 3, 4, 9, 8 }, EK_YELLOW, EK_IMAGE_REPLACE);
+  for (u32 f = 0; f < EK_IMAGE_FORMATS; f++) {
+    FUZZ_ADD(FUZZ_IMAGE, ek_image_encode(keep, scratch, pic, &(ek_image_encode_t){ .format = (ek_image_format_t)f }));
+  }
+  FUZZ_TEXT(FUZZ_HDR, "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 2 +X 9\n\x02\x02\x00\x09\x89\x10\x89\x20\x04\x01\x02\x03\x04\x85\x30\x89\x80"
+                      "\x02\x02\x00\x09\x89\x10\x89\x20\x89\x30\x89\x80");
+  static const c8 svg[] =
+    "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'><defs><linearGradient id='g' x1='0' x2='1'><stop offset='0' "
+    "stop-color='#f00'/><stop offset='100%' stop-color='rgb(1,2,3)'/></linearGradient></defs><g transform='rotate(20 5 5) "
+    "scale(2)'><path d='M1 2L3 4H9V7C1 2 3 4 5 6S7 8 9 1Q1 2 3 4T5 6A4 5 30 0 1 9 9Z' fill='url(#g)'/></g><rect x='1' y='2' "
+    "width='9' height='8' rx='2' style='fill:red;stroke:#123'/><polygon points='1,2 3,4 5,1'/></svg>";
+  FUZZ_TEXT(FUZZ_SVG, svg);
+  FUZZ_TEXT(FUZZ_LATEX, "\\frac{a^{2}+\\sqrt[3]{x_1}}{\\left(\\sum_{i=0}^{n} i\\right)} \\begin{pmatrix}1&2\\\\3&4\\end{pmatrix} \\text{if }x");
+  FUZZ_TEXT(FUZZ_ACTIONS, "jump = key SPACE, pad SOUTH, axis LEFT_Y -\nmove = key A, mouse LEFT\n");
+  FUZZ_TEXT(FUZZ_NET, "192.168.1.20:4000");
+  FUZZ_TEXT(FUZZ_NET, "[2001:db8::1:192.0.2.1]:65535");
+  FUZZ_TEXT(FUZZ_NET, "\x04\x00ping\x02\x00ok\x05\x00hello");
+  static c8 code_text[EK_NET_CODE_TEXT];
+  ek_net_code_t code = { .count = 2, .secret = 0x12345678u };
+  ek_net_addr_parse(sp_str_lit("10.0.0.7:4000"), &code.addrs[0]);
+  ek_net_addr_parse(sp_str_lit("[2001:db8::7]:4001"), &code.addrs[1]);
+  FUZZ_ADD(FUZZ_NET, ((sp_mem_slice_t){ (u8 *)code_text, ek_net_code_write(&code, code_text) }));
+  FUZZ_TEXT(FUZZ_BASE64, "aGVsbG8gd29ybGQsIGhlbGxvIHdvcmxkIQ==");
+  FUZZ_ADD(FUZZ_INFLATE, ek_deflate(keep, scratch, (sp_mem_slice_t){ (void *)(uintptr_t)svg, sizeof(svg) }, EK_DEFLATE_GZIP, 6));
+  FUZZ_ADD(FUZZ_INFLATE, ek_deflate(keep, scratch, (sp_mem_slice_t){ (void *)(uintptr_t)svg, sizeof(svg) }, EK_DEFLATE_ZLIB, 6));
+  FUZZ_TEXT(FUZZ_TILES, "1,2,3,4\n5,6,7,8\n9,10,11,12\n");
+  sp_str_t windows = ek_ui_windows_save(ui, keep);
+  reflect_player_t player = reflect_player();
+  FUZZ_ADD(FUZZ_SAVE, ek_reflect_save(keep, EK_TYPE(reflect_player_t), &player, 1));
+  sp_str_t json = ek_reflect_to_json(keep, EK_TYPE(reflect_player_t), &player);
+  FUZZ_ADD(FUZZ_JSON, ((sp_mem_slice_t){ (void *)(uintptr_t)json.data, json.len }));
+  u8 *message = ek_arena_push(keep, 512, 1);
+  FUZZ_ADD(FUZZ_PACK, ((sp_mem_slice_t){ message, (u64)ek_reflect_pack(EK_TYPE(reflect_player_t), &player, NULL, message, 512) }));
+  FUZZ_ADD(FUZZ_WINDOWS, ((sp_mem_slice_t){ (void *)(uintptr_t)windows.data, windows.len }));
+  { // a small model: a triangle, one of everything that points at something else
+    enum { VERTICES = 3, INDICES = 3 };
+    u64 at = (sizeof(ek_model_header_t) + 15u) & ~15ull;
+    u8 *b = ek_arena_push(keep, 4096, 16);
+    ek_model_header_t *h = (ek_model_header_t *)b;
+    *h = (ek_model_header_t){ .magic = EK_MODEL_MAGIC, .version = EK_MODEL_VERSION, .vertex_count = VERTICES, .index_count = INDICES,
+                              .primitive_count = 1, .mesh_count = 1, .node_count = 2, .material_count = 1, .image_count = 1 };
+#define FUZZ_SECTION(field, n, type) (h->field = at, at = (at + (n) * sizeof(type) + 15u) & ~15ull)
+    FUZZ_SECTION(vertices_at, VERTICES, ek_mesh_vertex_t);
+    FUZZ_SECTION(indices_at, INDICES, u32);
+    FUZZ_SECTION(primitives_at, 1, ek_model_primitive_t);
+    FUZZ_SECTION(meshes_at, 1, ek_model_mesh_t);
+    FUZZ_SECTION(nodes_at, 2, ek_model_node_t);
+    FUZZ_SECTION(materials_at, 1, ek_model_material_t);
+    FUZZ_SECTION(images_at, 1, ek_model_image_t);
+#undef FUZZ_SECTION
+    h->size = at;
+    for (u32 i = 0; i < INDICES; i++) ((u32 *)(b + h->indices_at))[i] = i;
+    *(ek_model_primitive_t *)(b + h->primitives_at) = (ek_model_primitive_t){ .vertex_count = VERTICES, .index_count = INDICES };
+    *(ek_model_mesh_t *)(b + h->meshes_at) = (ek_model_mesh_t){ .primitive_count = 1 };
+    ek_model_node_t *nodes = (ek_model_node_t *)(b + h->nodes_at);
+    nodes[0].parent = -1;
+    for (u32 t = 0; t < EK_MODEL_TEX_COUNT; t++) ((ek_model_material_t *)(b + h->materials_at))->textures[t].image = -1;
+    ek_model_view_t view;
+    CHECK(ek_model_parse((sp_mem_slice_t){ b, at }, &view) == EK_OK);
+    FUZZ_ADD(FUZZ_MODEL, ((sp_mem_slice_t){ b, at }));
+  }
+#undef FUZZ_TEXT
+#undef FUZZ_ADD
+  static const u32 edges[] = { 0, 1, 0x7f, 0xff, 0x7fff, 0x8000, 0xffff, 0x7fffffff, 0x80000000u, 0xffffffffu };
+  u64 ran[FUZZ_KINDS] = {0};
+  for (u32 s = 0; s < count; s++) {
+    if (!samples[s].file.len) continue;
+    fuzz_kind_t kind = samples[s].kind;
+    u32 times = kind == FUZZ_MPEG1 ? EK_MAX(rounds / 40u, 1u) : kind == FUZZ_VORBIS || kind == FUZZ_MP3 ? EK_MAX(rounds / 8u, 1u) : rounds;
+    for (u32 i = 0; i < times; i++) {
+      ek_rng_t rng = ek_rng_seed(seed * 1000003u + i, s);
+      u64 len = samples[s].file.len;
+      if (ek_rng_u32(&rng) % 4u == 0) len = ek_rng_u32(&rng) % (len + 1u);
+      ek_arena_clear(input);
+      u8 *bad = ek_arena_push(input, EK_MAX(len, 1u), 16);
+      EK_MEM_COPY(bad, samples[s].file.data, len);
+      for (u32 k = ek_rng_u32(&rng) % 6u; len && k > 0; k--) {
+        u64 head = EK_MIN(len, 256u), at = ek_rng_u32(&rng) % (ek_rng_u32(&rng) % 2u ? head : len);
+        u32 edge = edges[ek_rng_u32(&rng) % EK_ARRAY_COUNT(edges)], bytes = 1u << ek_rng_u32(&rng) % 3u;
+        switch (ek_rng_u32(&rng) % 4u) {
+          case 0: bad[at] = (u8)ek_rng_u32(&rng); break;
+          case 1: bad[at] ^= (u8)(1u << (ek_rng_u32(&rng) % 8u)); break;
+          case 2:
+            for (u32 b = 0; b < bytes && at + b < len; b++) bad[at + b] = (u8)(edge >> (8u * (s & 1u ? b : bytes - 1u - b)));
+            break;
+          default: { // a piece of it again somewhere else
+            u64 from = ek_rng_u32(&rng) % len, n = 1u + ek_rng_u32(&rng) % 32u, room = len - EK_MAX(at, from);
+            __builtin_memmove(bad + at, bad + from, (size_t)EK_MIN(n, room));
+          }
+        }
+      }
+      fuzz_one(arena, scratch, kind, (sp_mem_slice_t){ bad, len }, ui);
+      ek_arena_clear(arena);
+      ek_arena_clear(scratch);
+      ran[kind]++;
+    }
+  }
+  for (u32 k = 0; alone && k < FUZZ_KINDS; k++) EK_LOG(EK_LOG_INFO, "fuzz", "kind {}: {} cases", sp_fmt_uint(k), sp_fmt_uint(ran[k]));
+  ek_lane_enter(NULL);
+  ek_lane_group_destroy(one);
+  ek_arena_destroy(input);
+  ek_arena_destroy(scratch);
+  ek_arena_destroy(arena);
+  ek_arena_destroy(keep);
+}
+
 int main(void) {
   u32 failures = 0;
+#if defined(EK_PLATFORM_LINUX)
+  const c8 *fuzz = getenv("EK_FUZZ");
+  if (fuzz) {
+    u32 of[2] = {0}, at = 0; // seed, rounds
+    for (; *fuzz; fuzz++) {
+      if (*fuzz == ':') at = 1;
+      else if (*fuzz >= '0' && *fuzz <= '9') of[at] = of[at] * 10u + (u32)(*fuzz - '0');
+    }
+    test_damaged_input(&failures, of[0], of[1], true);
+    return failures != 0;
+  }
+#endif
   test_arena(&failures);
   test_arena_chained(&failures);
   test_pool(&failures);
@@ -5711,9 +7004,13 @@ int main(void) {
   test_math_matrices(&failures);
   test_math_quat(&failures);
   test_math_geometry(&failures);
+  test_dynres(&failures);
   test_mesh_gen(&failures);
+  test_surfel(&failures);
   test_environment(&failures);
   test_sort_big(&failures);
+  test_sort_count_or(&failures);
+  test_net(&failures);
   test_trig(&failures);
   test_lanes(&failures);
   test_ttf(&failures);
@@ -5728,6 +7025,13 @@ int main(void) {
   test_ui(&failures);
   test_ui_pool(&failures);
   test_ui_nav(&failures);
+  test_ui_nav_lists(&failures);
+  test_numbers(&failures);
+  test_reflect(&failures);
+  test_ui_inspect(&failures);
+  test_frame_time(&failures);
+  test_grid_font(&failures);
+  test_damaged_input(&failures, 1, 60, false);
   test_ui_apps(&failures);
   test_anim(&failures);
   test_redteam_regressions(&failures);
@@ -5738,6 +7042,13 @@ int main(void) {
   test_images(&failures);
   test_image_filters(&failures);
   test_phys2d(&failures);
+  test_actions(&failures);
+  test_sprite_anim(&failures);
+  test_particles(&failures);
+  test_tilemap(&failures);
+  ek_arena_t *spatial = ek_arena_create(EK_MB(64));
+  test_spatial(&failures, spatial);
+  ek_arena_destroy(spatial);
   if (failures) {
     EK_LOG(EK_LOG_ERROR, "test", "{} checks failed", sp_fmt_uint(failures));
   } else {

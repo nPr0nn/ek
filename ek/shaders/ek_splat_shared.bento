@@ -1,0 +1,207 @@
+// What the splat programs share (include-only): the records ek/render/ek_render_splat.c writes, and a splat's
+// projection (EWA: its 3D Gaussian seen as a 2D one on screen) and light. splat_project.bento runs it once a splat in a
+// compute pass (the GPU sort's path); splat.bento's splat_direct_vs runs it per vertex when the CPU sorted.
+//
+// A splat is a flat Gaussian disc on a surface (a surfel): standard deviation `radius` across it, `radius * thickness`
+// along its normal. Its covariance is radius² I + (thick² - radius²) n nᵀ, so the screen one is a few dot products.
+module ek_splat_shared;
+
+import std;
+
+// Must match ek_render_splat_scene_t: one per scene.
+[[layout(.Std140)]]
+export struct SplatScene {
+	view:     f32x4x4,
+	proj:     f32x4x4,
+	camera:   f32x4,   // xyz: position (an orthographic camera's: any point on its plane); w: 1 for orthographic
+	forward:  f32x4,   // xyz: where the camera looks
+	viewport: f32x4,   // width, height, 1 / width, 1 / height
+	sky:      f32x4,   // ambient from above (linear)
+	ground:   f32x4,   // ambient from below
+	info:     u32x4,   // x: instances, y: the sort's count (a power of two), z: draws, w: lights
+	info2:    u32x4,   // x: the scene's first key pair; y: its first projected record; z: the CPU-sorted index list's
+	                   // first u32 in frame memory; w: 0
+	lights:   [array; 64]f32x4,  // 16 light records, 4 float4s each (mesh.bento's)
+	draws:    [array; 160]f32x4, // 32 draw records, 5 float4s each (DRAW_FLOAT4S)
+}
+
+export const DRAW_FLOAT4S: u32 = 5;
+export const MAX_LIGHTS: u32 = 16;
+// Draw flags (record word 3.w).
+export const DRAW_SOFT: u32 = 1;      // Gaussian falloff (else a crisp disc)
+export const DRAW_UNLIT: u32 = 2;     // colours as they are
+
+// The record of a splat in the cloud buffer: two u32x4s.
+//   a: position (xyz, f32 bits), radius (f32 bits)
+//   b: x normal (octahedral, snorm16x2), y colour (sRGB bytes, straight alpha), z, w 0
+// A projected splat: two u32x4s.
+//   a: centre in clip space after the divide (x, y, depth; f32 bits), w: the quad's reach in standard deviations
+//      (f32 bits: negative for crisp, 0 culled)
+//   b: x, y: the quad's two half axes in NDC (half2 each, times the reach), z, w: colour (rgb linear, alpha; half2s)
+export struct Projected {
+	a: u32x4,
+	b: u32x4,
+}
+
+export fn oct_decode(packed: u32) -> f32x3 {
+	let e = std::unpack_snorm2x16(packed);
+	let n = f32x3 { e, 1.0 - std::abs(e.x) - std::abs(e.y) };
+	if n.z < 0.0 {
+		let s = std::select(n.xy >= f32x2 { 0.0, 0.0 }, f32x2 { 1.0, 1.0 }, f32x2 { -1.0, -1.0 });
+		n = f32x3 { (1.0 - std::abs(n.yx)) * s, n.z };
+	}
+	return std::normalize(n);
+}
+
+fn srgb_to_linear(c: f32x3) -> f32x3 {
+	return std::select(c <= f32x3 { 0.04045, 0.04045, 0.04045 }, c / 12.92,
+		std::pow((c + 0.055) / 1.055, f32x3 { 2.4, 2.4, 2.4 }));
+}
+
+// The light reaching a surface facing n at p (mesh.bento's falloffs, no shadows), each light's share quantised into
+// bands steps when bands > 0 (a toon look).
+fn lighting(scene: &constant SplatScene, p: f32x3, n: f32x3, bands: u32) -> f32x3 {
+	let up = n.y * 0.5 + 0.5;
+	let light = scene.ground.xyz + (scene.sky.xyz - scene.ground.xyz) * up;
+	let count = std::min(scene.info.w, MAX_LIGHTS);
+	let i: u32 = 0;
+	for ; i < count; i += 1 {
+		let l0 = scene.lights[i * 4];
+		let l1 = scene.lights[i * 4 + 1];
+		let l2 = scene.lights[i * 4 + 2];
+		let l3 = scene.lights[i * 4 + 3];
+		let kind = std::float_bits_to_uint(l1.w);
+		let dir: f32x3 = -l1.xyz;
+		let strength = 1.0;
+		if kind != 0 {
+			let to = l0.xyz - p;
+			let d2 = std::max(std::dot(to, to), 1e-4);
+			dir = to * std::inverse_sqrt(d2);
+			let w = std::saturate(1.0 - std::pow(d2 / (l0.w * l0.w), 2.0));
+			strength = w * w / (d2 + 1.0);
+			if kind == 2 {
+				let s = std::saturate((std::dot(-dir, l1.xyz) - l3.x) * l3.y);
+				strength *= s * s;
+			}
+		}
+		let lit = std::saturate(std::dot(n, dir)) * strength;
+		if bands > 0 { // a toon look: the light in steps
+			lit = std::floor(lit * bands as f32 + 0.5) / bands as f32;
+		}
+		light += l2.xyz * lit;
+	}
+	return light;
+}
+
+// Splat s (its two record words) of draw `draw`, projected and lit.
+[[inline(true)]]
+export fn project(scene: &constant SplatScene, draw: u32, a: u32x4, b: u32x4) -> Projected {
+	let r0 = scene.draws[draw * DRAW_FLOAT4S];
+	let r1 = scene.draws[draw * DRAW_FLOAT4S + 1];
+	let r2 = scene.draws[draw * DRAW_FLOAT4S + 2];
+	let info = std::float_bits_to_uint(scene.draws[draw * DRAW_FLOAT4S + 3]);
+	let style = scene.draws[draw * DRAW_FLOAT4S + 4]; // scale, opacity, thickness, reach
+	let local = f32x4 { std::uint_bits_to_float(a.xyz), 1.0 };
+	let world = f32x3 { std::dot(r0, local), std::dot(r1, local), std::dot(r2, local) };
+	let tv = (scene.view * f32x4 { world, 1.0 }).xyz;
+	let clip = scene.proj * f32x4 { tv, 1.0 };
+	let out = Projected { u32x4 { 0, 0, 0, 0 }, u32x4 { 0, 0, 0, 0 } };
+	let ortho = scene.camera.w > 0.5;
+	let z = -tv.z;
+	if clip.w <= 1e-6 || (!ortho && z <= 1e-6) {
+		return out;
+	}
+	let ndc = clip.xyz / clip.w;
+	// The view's linear part times the model's: rows of B = V3 A.
+	let v = scene.view;
+	let ax = f32x3 { r0.x, r1.x, r2.x };
+	let ay = f32x3 { r0.y, r1.y, r2.y };
+	let az = f32x3 { r0.z, r1.z, r2.z };
+	let b0 = f32x3 { std::dot(f32x3 { v[0].x, v[1].x, v[2].x }, ax), std::dot(f32x3 { v[0].x, v[1].x, v[2].x }, ay),
+	                 std::dot(f32x3 { v[0].x, v[1].x, v[2].x }, az) };
+	let b1 = f32x3 { std::dot(f32x3 { v[0].y, v[1].y, v[2].y }, ax), std::dot(f32x3 { v[0].y, v[1].y, v[2].y }, ay),
+	                 std::dot(f32x3 { v[0].y, v[1].y, v[2].y }, az) };
+	let b2 = f32x3 { std::dot(f32x3 { v[0].z, v[1].z, v[2].z }, ax), std::dot(f32x3 { v[0].z, v[1].z, v[2].z }, ay),
+	                 std::dot(f32x3 { v[0].z, v[1].z, v[2].z }, az) };
+	// The projection's Jacobian at tv, in pixels (y up).
+	let fx = scene.proj[0].x * scene.viewport.x * 0.5;
+	let fy = scene.proj[1].y * scene.viewport.y * 0.5;
+	let jx = ortho ? f32x3 { fx, 0.0, 0.0 } : f32x3 { fx / z, 0.0, fx * tv.x / (z * z) };
+	let jy = ortho ? f32x3 { 0.0, fy, 0.0 } : f32x3 { 0.0, fy / z, fy * tv.y / (z * z) };
+	// Rows of J B (2x3).
+	let mx = b0 * jx.x + b1 * jx.y + b2 * jx.z;
+	let my = b0 * jy.x + b1 * jy.y + b2 * jy.z;
+	let n = oct_decode(b.x);
+	let radius = std::uint_bits_to_float(a.w) * style.x;
+	let thick = radius * style.z;
+	let st2 = radius * radius;
+	let dn = thick * thick - st2;
+	let nx = std::dot(mx, n);
+	let ny = std::dot(my, n);
+	// The screen covariance, and the low-pass filter of EWA splatting (a pixel's worth of blur).
+	let cxx = st2 * std::dot(mx, mx) + dn * nx * nx + 0.3;
+	let cxy = st2 * std::dot(mx, my) + dn * nx * ny;
+	let cyy = st2 * std::dot(my, my) + dn * ny * ny + 0.3;
+	let mid = 0.5 * (cxx + cyy);
+	let rad = std::sqrt(std::max(mid * mid - (cxx * cyy - cxy * cxy), 0.0));
+	let l1 = mid + rad;
+	let l2 = std::max(mid - rad, 0.01);
+	let e1 = std::abs(cxy) > 1e-9 ? std::normalize(f32x2 { cxy, l1 - cxx }) : (cxx >= cyy ? f32x2 { 1.0, 0.0 } : f32x2 { 0.0, 1.0 });
+	let e2 = f32x2 { -e1.y, e1.x };
+	let reach = style.w;
+	let to_ndc = f32x2 { 2.0 * scene.viewport.z, 2.0 * scene.viewport.w };
+	let h1 = e1 * std::sqrt(l1) * reach * to_ndc;
+	let h2 = e2 * std::sqrt(l2) * reach * to_ndc;
+	let extent = std::abs(h1) + std::abs(h2);
+	if ndc.z < 0.0 || ndc.z > 1.0 || std::abs(ndc.x) - extent.x > 1.0 || std::abs(ndc.y) - extent.y > 1.0 {
+		return out;
+	}
+	// Light: the normal through the model (its cofactor), turned to face the camera.
+	let cx = std::cross(ay, az);
+	let cy = std::cross(az, ax);
+	let cz = std::cross(ax, ay);
+	let det = std::dot(ax, cx);
+	let wn = std::normalize(cx * n.x + cy * n.y + cz * n.z) * (det < 0.0 ? -1.0 : 1.0);
+	let to_eye = ortho ? -scene.forward.xyz : scene.camera.xyz - world;
+	if std::dot(wn, to_eye) < 0.0 {
+		wn = -wn;
+	}
+	let color = std::unpack_unorm4x8(b.y);
+	let rgb = srgb_to_linear(color.xyz);
+	if (info.w & DRAW_UNLIT) == 0 {
+		rgb *= lighting(scene, world, wn, (info.w >> 8) & 0xFF);
+	}
+	let soft = (info.w & DRAW_SOFT) != 0;
+	out.a = u32x4 { std::float_bits_to_uint(ndc), std::float_bits_to_uint(soft ? reach : -reach) };
+	out.b = u32x4 { std::pack_half2x16(h1), std::pack_half2x16(h2), std::pack_half2x16(rgb.xy),
+	                std::pack_half2x16(f32x2 { rgb.z, color.w * style.y }) };
+	return out;
+}
+
+// The sort key of a projected splat: far first (its view depth's bits made to order as unsigned integers, then
+// inverted), culled ones last. ek_render_splat.c makes the same keys on the CPU.
+export fn depth_key(scene: &constant SplatScene, draw: u32, a: u32x4, visible: b32) -> u32 {
+	let r0 = scene.draws[draw * DRAW_FLOAT4S];
+	let r1 = scene.draws[draw * DRAW_FLOAT4S + 1];
+	let r2 = scene.draws[draw * DRAW_FLOAT4S + 2];
+	let local = f32x4 { std::uint_bits_to_float(a.xyz), 1.0 };
+	let world = f32x3 { std::dot(r0, local), std::dot(r1, local), std::dot(r2, local) };
+	let z = std::dot(world - scene.camera.xyz, scene.forward.xyz);
+	let bits = std::float_bits_to_uint(z);
+	let ordered = (bits & 0x80000000) != 0 ? ~bits : bits | 0x80000000;
+	return visible ? ~ordered : 0xFFFFFFFF;
+}
+
+// The draw instance g (scene-local) belongs to, and its splat in the cloud buffer.
+export fn find_draw(scene: &constant SplatScene, g: u32) -> u32x2 {
+	let d: u32 = 0;
+	let found: u32 = 0;
+	for ; d < scene.info.z; d += 1 {
+		let info = std::float_bits_to_uint(scene.draws[d * DRAW_FLOAT4S + 3]);
+		if g >= info.z && g < info.z + info.y {
+			found = d;
+		}
+	}
+	let info = std::float_bits_to_uint(scene.draws[found * DRAW_FLOAT4S + 3]);
+	return u32x2 { found, info.x + (g - info.z) };
+}

@@ -1,0 +1,412 @@
+// Sample 33's particle solver: smoothed-particle hydrodynamics with a near density (Clavet et al. 2005, "Particle-based
+// viscoelastic fluid simulation": the pressure plus a short-range one that keeps particles apart and gives the surface
+// its beads). main.c dispatches, for each substep:
+//   sph_spawn       new particles from the mouse and the pipe (when there are any to make)
+//   sph_predict     gravity and the mouse's push; the bin each particle will be in
+//   sph_count       how many each bin will hold, and the running count within each block of 256 bins
+//   sph_blocks      the running count of the blocks
+//   sph_bins        the particles into their bins' order (a to b), and where each will be
+//   sph_density     density and near density from the 3x3 bins round each particle
+//   sph_forces      pressure, near pressure and viscosity into the velocity, then the positions moved, kept out of the
+//                   rock (b to a)
+// and sph_view once a frame: the particles smoothed onto the cells, the view field fluid_view.bento draws.
+// No atomics (our WGSL target has none), and no sort: a particle moves at most half a kernel a substep and a bin is a
+// kernel wide, so a bin's particles all come from the 3x3 bins round it as they were. Each bin gathers its own from
+// them. (A bitonic sort of every particle each substep was 28 dispatches for 32768, two thirds of the GPU's time.)
+// Particles made since the last substep are in no bin: every bin looks through them.
+import std;
+import fluid_shared;
+
+struct Sph {
+	[[constant(0)]] p:     fluid_shared::Params,
+	[[storage(4)]]  parts: [array; _]f32x4, // a, b (position, velocity), aux (density, near density, pressure, near pressure), then what a neighbour's forces read (from tiles.w: both pressures over their densities squared, velocity)
+	[[storage(5)]]  keys:  [array; _]u32,   // the bin each particle of a goes to: x | y << 16; from HOMES, the one it is in
+	[[storage(6)]]  cells: [array; _]u32,   // kinds (n), bins (psec.w: starts then ends; tiles.x: as they were), tiles.y: the blocks' counts
+}
+
+const HOMES: u32 = 32768; // FL_PARTICLES
+
+// From the bins on: where b's particles are a step ahead, what neighbours look at first (eight bytes instead of sixteen,
+// and no sum). A binding has one type in all of a file's programs (WGSL's rule), so sph_view writes the field as pairs.
+struct Near {
+	[[constant(0)]] p:     fluid_shared::Params,
+	[[storage(4)]]  parts: [array; _]f32x4,
+	[[storage(6)]]  cells: [array; _]u32,
+	[[storage(7)]]  ahead: [array; _]f32x2,
+}
+
+struct View {
+	[[constant(0)]] p:     fluid_shared::Params,
+	[[storage(4)]]  parts: [array; _]f32x4,
+	[[storage(6)]]  cells: [array; _]u32,
+	[[storage(7)]]  field: [array; _]f32x2, // the view field: four a cell
+}
+
+struct Gather {
+	[[constant(0)]] p:     fluid_shared::Params,
+	[[storage(4)]]  parts: [array; _]f32x4,
+	[[storage(5)]]  keys:  [array; _]u32,
+	[[storage(6)]]  cells: [array; _]u32,
+	[[storage(7)]]  ahead: [array; _]f32x2,
+}
+
+// The run of sorted particles in three bins of a row side by side: bins of a row follow each other. x: the first, y:
+// past the last.
+fn row_run(d: &constant fluid_shared::Params, cells: &storage [array; _]u32, b: u32x2, by: i32) -> u32x2 {
+	let y = b.y as i32 + by;
+	if y < 0 || y >= d.parts.w as i32 {
+		return u32x2 { 0, 0 };
+	}
+	let row = (y as u32) * d.parts.z;
+	let x0 = std::max(b.x, 1) - 1;
+	let x1 = std::min(b.x + 1, d.parts.z - 1);
+	return u32x2 { cells[d.psec.w + row + x0], cells[d.psec.w + d.spawn.w + row + x1] };
+}
+
+fn bin_of(d: &constant fluid_shared::Params, pos: f32x2) -> u32x2 {
+	let b = std::floor(pos / d.sph.x);
+	let bx = std::clamp(b.x, 0.0, (d.parts.z - 1) as f32) as u32;
+	let by = std::clamp(b.y, 0.0, (d.parts.w - 1) as f32) as u32;
+	return u32x2 { bx, by };
+}
+
+fn kind_at(cells: &storage [array; _]u32, w: u32, h: u32, pos: f32x2) -> u32 {
+	if pos.x < 0.0 || pos.y < 0.0 || pos.x >= w as f32 || pos.y >= h as f32 {
+		return fluid_shared::ROCK;
+	}
+	return cells[(pos.y as u32) * w + (pos.x as u32)];
+}
+
+fn solid_at(cells: &storage [array; _]u32, w: u32, h: u32, pos: f32x2) -> b32 {
+	return fluid_shared::solid(kind_at(cells, w, h, pos));
+}
+
+fn predicted(d: &constant fluid_shared::Params, pv: f32x4) -> f32x2 {
+	return pv.xy + pv.zw * d.sph2.y;
+}
+
+// New particles on a lattice over the spawn rect (spawn_v.z apart, a little jitter), row by row from its bottom: they
+// start at the rest spacing, not on top of each other.
+[[stage(.Compute), workgroup_size(256, 1, 1)]]
+fn sph_spawn(d: Sph) with (dispatch: std::Dispatch) {
+	let t = dispatch.thread.id.x;
+	thread if t >= d.p.spawn.y {
+		return;
+	}
+	let r = d.p.spawn_r;
+	let gap = std::max(d.p.spawn_v.z, 0.1);
+	let cols = std::max((2.0 * r.z / gap) as u32, 1);
+	let col = t % cols;
+	let row = t / cols;
+	let hx = fluid_shared::pcg(d.p.spawn.z ^ (t * 0x9E3779B9));
+	let hy = fluid_shared::pcg(hx + 0x632BE5AB);
+	let jitter = (f32x2 { fluid_shared::rand(hx), fluid_shared::rand(hy) } - 0.5) * (0.1 * gap);
+	let x = r.x - r.z + (col as f32 + 0.5) * gap;
+	let y = r.y + r.w - (row as f32 + 0.5) * gap;
+	let at = d.p.psec.x + d.p.spawn.x + t;
+	d.parts[at] = f32x4 { f32x2 { x, y } + jitter, d.p.spawn_v.xy };
+}
+
+[[stage(.Compute), workgroup_size(256, 1, 1)]]
+fn sph_predict(d: Sph) with (dispatch: std::Dispatch) {
+	let i = dispatch.thread.id.x;
+	thread if i >= d.p.parts.x {
+		return;
+	}
+	let at = d.p.psec.x + i;
+	let pv = d.parts[at];
+	let v = pv.zw + f32x2 { 0.0, d.p.step.y * d.p.step.x };
+	if d.p.mouse.w > 1.5 {
+		v = v + (d.p.mouse_v.xy - v) * (fluid_shared::brush(pv.xy, d.p.mouse.xy, d.p.mouse.z) * d.p.mouse_v.z);
+	}
+	let pv2 = f32x4 { pv.xy, v };
+	d.parts[at] = pv2;
+	let b = bin_of(&d.p, predicted(&d.p, pv2));
+	// One bin from the one it is in at most: one that was moved further (put back into the open from under new rock) gets
+	// there a bin a substep, and none is ever lost. The new ones are in none yet.
+	if i < d.p.tiles.z {
+		let home = u32x2 { d.keys[HOMES + i] & 0xFFFF, d.keys[HOMES + i] >> 16 };
+		b = std::clamp(b, std::max(home, u32x2 { 1, 1 }) - 1, home + 1);
+	}
+	d.keys[i] = b.x | (b.y << 16);
+}
+
+// The run of particles in the old bins x - 1 to x + 1 of row y: bins of a row follow each other.
+fn old_run(d: &constant fluid_shared::Params, cells: &storage [array; _]u32, x: u32, y: i32) -> u32x2 {
+	if y < 0 || y >= d.parts.w as i32 {
+		return u32x2 { 0, 0 };
+	}
+	let row = d.tiles.x + (y as u32) * d.parts.z;
+	return u32x2 { cells[row + std::max(x, 1) - 1], cells[row + d.spawn.w + std::min(x + 1, d.parts.z - 1)] };
+}
+
+// Into the new bins' starts each bin's place within its block of 256, into their ends its count.
+[[stage(.Compute), workgroup_size(256, 1, 1)]]
+fn sph_count(d: Sph) with (wg: std::WorkGroup) {
+	let sums: workgroup [array; 256]u32;
+	let t = wg.thread.index;
+	let b = wg.id.x * 256 + t;
+	let bins = d.p.parts.z * d.p.parts.w;
+	let n: u32 = 0;
+	if b < bins {
+		let x = b % d.p.parts.z;
+		let y = b / d.p.parts.z;
+		let key = x | (y << 16);
+		let q: i32 = -1;
+		for ; q <= 1; q += 1 {
+			let run = old_run(&d.p, &d.cells, x, y as i32 + q);
+			let j = run.x;
+			for ; j < run.y; j += 1 {
+				n = n + (d.keys[j] == key ? 1 : 0);
+			}
+		}
+		let j = d.p.tiles.z; // the new ones
+		for ; j < d.p.parts.x; j += 1 {
+			n = n + (d.keys[j] == key ? 1 : 0);
+		}
+	}
+	let sum = n;
+	sums[t] = sum;
+	let step: u32 = 1;
+	workgroup for ; step < 256; step = step << 1 {
+		std::barrier(.Workgroup, .Workgroup, 0x108);
+		let before = sums[t >= step ? t - step : 0];
+		std::barrier(.Workgroup, .Workgroup, 0x108);
+		sum = t >= step ? sum + before : sum;
+		sums[t] = sum;
+	}
+	if b < bins {
+		d.cells[d.p.psec.w + b] = sum - n;
+		d.cells[d.p.psec.w + d.p.spawn.w + b] = n;
+	}
+	thread if t == 255 {
+		d.cells[d.p.tiles.y + wg.id.x] = sum;
+	}
+}
+
+[[stage(.Compute), workgroup_size(256, 1, 1)]]
+fn sph_blocks(d: Sph) with (wg: std::WorkGroup) {
+	let sums: workgroup [array; 256]u32;
+	let t = wg.thread.index;
+	let n: u32 = t < (d.p.parts.z * d.p.parts.w + 255) / 256 ? d.cells[d.p.tiles.y + t] : 0;
+	let sum = n;
+	sums[t] = sum;
+	let step: u32 = 1;
+	workgroup for ; step < 256; step = step << 1 {
+		std::barrier(.Workgroup, .Workgroup, 0x108);
+		let before = sums[t >= step ? t - step : 0];
+		std::barrier(.Workgroup, .Workgroup, 0x108);
+		sum = t >= step ? sum + before : sum;
+		sums[t] = sum;
+	}
+	d.cells[d.p.tiles.y + t] = sum - n;
+}
+
+// A thread a bin, again through the same particles in the same order: each goes to the bin's next place.
+[[stage(.Compute), workgroup_size(256, 1, 1)]]
+fn sph_bins(d: Gather) with (dispatch: std::Dispatch) {
+	let b = dispatch.thread.id.x;
+	thread if b >= d.p.parts.z * d.p.parts.w {
+		return;
+	}
+	let at = d.cells[d.p.tiles.y + b / 256] + d.cells[d.p.psec.w + b];
+	d.cells[d.p.psec.w + b] = at;
+	d.cells[d.p.psec.w + d.p.spawn.w + b] = at + d.cells[d.p.psec.w + d.p.spawn.w + b];
+	let x = b % d.p.parts.z;
+	let y = b / d.p.parts.z;
+	let key = x | (y << 16);
+	let q: i32 = -1;
+	for ; q <= 2; q += 1 {
+		// The three rows, then the new ones.
+		let run = q < 2 ? old_run(&d.p, &d.cells, x, y as i32 + q) : u32x2 { d.p.tiles.z, d.p.parts.x };
+		let j = run.x;
+		for ; j < run.y; j += 1 {
+			if d.keys[j] == key {
+				let pv = d.parts[d.p.psec.x + j];
+				d.parts[d.p.psec.y + at] = pv;
+				d.ahead[at] = predicted(&d.p, pv);
+				d.keys[HOMES + at] = key;
+				at += 1;
+			}
+		}
+	}
+}
+
+[[stage(.Compute), workgroup_size(256, 1, 1)]]
+fn sph_density(d: Near) with (dispatch: std::Dispatch) {
+	let i = dispatch.thread.id.x;
+	thread if i >= d.p.parts.x {
+		return;
+	}
+	let h = d.p.sph.x;
+	let h2 = h * h;
+	let me = d.ahead[i];
+	let b = bin_of(&d.p, me);
+	let sum2 = 0.0; // of (h - r)², and (h - r)³: the kernels' constants come out of the sums
+	let sum3 = 0.0;
+	let by: i32 = -1;
+	for ; by <= 1; by += 1 {
+		let run = row_run(&d.p, &d.cells, b, by);
+		let j = run.x;
+		for ; j < run.y; j += 1 {
+			let off = d.ahead[j] - me;
+			let r2 = std::dot(off, off);
+			if r2 < h2 {
+				let x = h - std::sqrt(r2);
+				sum2 = sum2 + x * x;
+				sum3 = sum3 + x * x * x;
+			}
+		}
+	}
+	// Itself at least: one still on its way to its bin is in none of these.
+	let rho = std::max(sum2, h2) * fluid_shared::k_density(0.0, h) / h2;
+	let near = std::max(sum3, h2 * h) * fluid_shared::k_near(0.0, h) / (h2 * h);
+	let c2 = d.p.sph.z * d.p.sph.z;
+	let pressure = c2 * (rho - d.p.sph.y);
+	// Pulling (below the rest density) only a little: enough for a surface that holds together.
+	pressure = pressure < 0.0 ? pressure * 0.1 : pressure;
+	// The near pressure pushes only past what the still lattice has: all of it, from zero, had the water start squeezed
+	// and burst when it was let go.
+	let close = d.p.sph.w * d.p.sph.w * std::max(near - d.p.body2.y, 0.0);
+	d.parts[d.p.psec.z + i] = f32x4 { rho, near, pressure, close };
+	// One read a neighbour for the forces (two, at random places, were half their time on Intel).
+	d.parts[d.p.tiles.w + i] = f32x4 { pressure / (rho * rho), close / (near * near), d.parts[d.p.psec.y + i].zw };
+}
+
+// A particle moved by its velocity, kept out of the rock: position, velocity.
+fn moved(p: &constant fluid_shared::Params, cells: &storage [array; _]u32, from: f32x2, velocity: f32x2) -> f32x4 {
+	let w = p.size.x;
+	let h = p.size.y;
+	let pos = from;
+	let v = velocity;
+	let bounce = p.sph2.z;
+	if solid_at(cells, w, h, pos) {
+		// Rock built over it: to the nearest open cell up, beside or down.
+		let k: u32 = 1;
+		let found = false;
+		for ; k < 64 && !found; k += 1 {
+			let q: u32 = 0;
+			for ; q < 4 && !found; q += 1 {
+				let step = k as f32;
+				let to = pos + f32x2 { q == 1 ? -step : (q == 2 ? step : 0.0), q == 0 ? -step : (q == 3 ? step : 0.0) };
+				if !solid_at(cells, w, h, to) {
+					pos = std::floor(to) + 0.5;
+					v = f32x2 { 0.0, 0.0 };
+					found = true;
+				}
+			}
+		}
+	}
+	let next = pos + v * p.step.x;
+	if solid_at(cells, w, h, next) {
+		// Like a tile game: keep the axis that is free, bounce the other.
+		if !solid_at(cells, w, h, f32x2 { next.x, pos.y }) {
+			next = f32x2 { next.x, pos.y };
+			v = f32x2 { v.x * 0.98, -v.y * bounce };
+		} else if !solid_at(cells, w, h, f32x2 { pos.x, next.y }) {
+			next = f32x2 { pos.x, next.y };
+			v = f32x2 { -v.x * bounce, v.y * 0.98 };
+		} else {
+			next = pos;
+			v = -v * bounce;
+		}
+	}
+	return f32x4 { next, v };
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The view field: the particles (as sph_bins left them, in bin order) smoothed onto the cells.
+
+[[stage(.Compute), workgroup_size(256, 1, 1)]]
+fn sph_forces(d: Near) with (dispatch: std::Dispatch) {
+	let i = dispatch.thread.id.x;
+	thread if i >= d.p.parts.x {
+		return;
+	}
+	let h = d.p.sph.x;
+	let h2 = h * h;
+	let pv = d.parts[d.p.psec.y + i];
+	let me = d.ahead[i];
+	let mine = d.parts[d.p.tiles.w + i];
+	let b = bin_of(&d.p, me);
+	let slope = -fluid_shared::k_density_slope(0.0, h) / h;    // x (h - r)
+	let near_slope = -fluid_shared::k_near_slope(0.0, h) / h2; // x (h - r)²
+	let acc = f32x2 { 0.0, 0.0 };
+	let visc = f32x2 { 0.0, 0.0 };
+	let by: i32 = -1;
+	for ; by <= 1; by += 1 {
+		let run = row_run(&d.p, &d.cells, b, by);
+		let j = run.x;
+		for ; j < run.y; j += 1 {
+			let off = me - d.ahead[j];
+			let r2 = std::dot(off, off);
+			if r2 < h2 && j != i {
+				let r = std::sqrt(r2);
+				let dir = off / std::max(r, 0.0001);
+				if r <= 0.0001 {
+					// Two particles on one spot: apart in a direction from their indices.
+					let a = fluid_shared::rand(fluid_shared::pcg(i * 0x9E3779B9 + j)) * 6.2831853;
+					dir = f32x2 { std::cos(a), std::sin(a) };
+				}
+				let theirs = d.parts[d.p.tiles.w + j];
+				let x = h - r;
+				let y = h2 - r2;
+				acc = acc + dir * (x * ((mine.x + theirs.x) * slope + (mine.y + theirs.y) * near_slope * x));
+				visc = visc + (theirs.zw - pv.zw) * (y * y * y);
+			}
+		}
+	}
+	let dt = d.p.step.x;
+	let v = pv.zw + (acc + visc * (d.p.sph2.x * fluid_shared::k_smooth(0.0, h) / (h2 * h2 * h2 * d.p.sph.y))) * dt;
+	let speed = std::length(v);
+	if speed > d.p.step.w {
+		v = v * (d.p.step.w / speed);
+	}
+	d.parts[d.p.psec.x + i] = moved(&d.p, &d.cells, pv.xy, v);
+}
+
+[[stage(.Compute), workgroup_size(256, 1, 1)]]
+fn sph_view(d: View) with (dispatch: std::Dispatch) {
+	let c = dispatch.thread.id.x;
+	let w = d.p.size.x;
+	thread if c >= d.p.size.z {
+		return;
+	}
+	let h = d.p.sph.x;
+	let me = f32x2 { (c % w) as f32 + 0.5, (c / w) as f32 + 0.5 };
+	let b = bin_of(&d.p, me);
+	let sum = 0.0;
+	let vel = f32x2 { 0.0, 0.0 };
+	let pressure = 0.0;
+	let density = 0.0;
+	let nearest = 1000.0;
+	let nearest_speed = 0.0;
+	let by: i32 = -1;
+	for ; by <= 1; by += 1 {
+		let run = row_run(&d.p, &d.cells, b, by);
+		let j = run.x;
+		for ; j < run.y; j += 1 {
+			let pv = d.parts[d.p.psec.y + j];
+			let r = std::length(predicted(&d.p, pv) - me);
+			if r < h {
+				let wgt = fluid_shared::k_smooth(r, h);
+				let aux = d.parts[d.p.psec.z + j];
+				sum = sum + wgt;
+				vel = vel + pv.zw * wgt;
+				pressure = pressure + aux.z * wgt;
+				density = density + aux.x * wgt;
+				if r < nearest {
+					nearest = r;
+					nearest_speed = std::length(pv.zw);
+				}
+			}
+		}
+	}
+	let inv = sum > 0.0 ? 1.0 / sum : 0.0;
+	let fill = sum / std::max(d.p.sph2.w, 0.0001);
+	// Pressure over the rest density: per unit of the water's own density, as the grid's is (g times depth when still).
+	d.field[c * 4] = f32x2 { fill, vel.x * inv };
+	d.field[c * 4 + 1] = f32x2 { vel.y * inv, pressure * inv / std::max(d.p.sph.y, 0.0001) };
+	d.field[c * 4 + 2] = f32x2 { nearest, density * inv / std::max(d.p.sph.y, 0.0001) };
+	d.field[c * 4 + 3] = f32x2 { nearest_speed, 0.0 };
+}

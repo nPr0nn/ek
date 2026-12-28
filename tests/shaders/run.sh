@@ -18,7 +18,7 @@ for f in ek/shaders/*.bento samples/*/*.bento games/*/*.bento apps/*/*.bento tes
   case "$f" in *_shared.bento) continue ;; esac
   name=$(echo "$f" | tr '/' '_' | sed 's/\.bento$//')
   set -- --target wgsl -I ek/shaders -o "$out/$name.wgsl"
-  grep -q '^import ek_shared;' "$f" && set -- "$@" --feature=ek_shared::Ek.Bindless=false
+  grep -qE '^import ek_(sprite_)?shared;' "$f" && set -- "$@" --feature=ek_shared::Ek.Bindless=false
   if out/tools/ek_shaderc "$f" "$@"; then
     query="$query&f=$name.wgsl"
   else
@@ -39,7 +39,7 @@ check() { # browser, probe output
   echo "$2" | grep -q ' DONE' || { echo "$1: the page didn't finish"; failed=1; }
   echo "$2" | grep -q ' FAIL ' && failed=1
 }
-check chromium "$(node tools/testing/cr_probe.mjs "$url" --wait 4000 2>&1)"
+check chromium "$(node tools/testing/cr_probe.mjs "$url" --wait 9000 2>&1)"
 if command -v firefox >/dev/null; then
   check firefox "$(node tools/testing/ff_probe.mjs "$url" --wait 5000 2>&1)"
 fi

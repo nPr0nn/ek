@@ -1,0 +1,93 @@
+// Sample 31's post effect (ek_shader_load(e, "pixel_art")): the small render target drawn over the window, each art
+// pixel snapped to the palette with a 4x4 Bayer dither, and inked where it borders an empty one (its silhouette) or a
+// much darker one (creases). Params (f32s, see main.c's pixel_params_t):
+//   0 dither strength (0..1), 1 outline strength (0..1), 2 crease threshold (luma), 3 colours in the palette,
+//   then the palette: sRGB colours as float4s from word 4.
+import std;
+import ek_sprite_shared;
+
+const MAX_COLORS: u32 = 64;
+
+// What it reads of the sprite program's output (ek_sprite_shared.bento lists it all).
+struct EffectIn {
+	[[constant(0)]]                     batch: f32x4,
+	[[storage(1)]]                      frame: [array; _]u32,
+	[[texture(0)]]                      tex:   [texture; 2]f32,
+	[[sampler(0)]]                      smp:   sampler,
+	[[location(0)]]                     uv:    f32x2,
+	[[location(1)]]                     color: f32x4,
+	[[location(2), interpolate(.Flat)]] slot:  u32,
+	[[location(4), interpolate(.Flat)]] data:  u32,
+	[[location(5), interpolate(.Flat)]] extra: u32,
+}
+
+struct Painted {
+	[[color(0)]] color: f32x4,
+}
+
+fn luma(c: f32x3) -> f32 {
+	return std::dot(c, f32x3 { 0.30, 0.59, 0.11 });
+}
+
+// The art pixel at p (texel coordinates), straight sRGB colour and alpha.
+fn texel(slot: u32, tex: [texture; 2]f32, smp: sampler, size: f32x2, p: f32x2) -> f32x4 {
+	let c = ek_sprite_shared::sample(slot, tex, smp, (std::floor(p) + 0.5) / size);
+	if c.w <= 0.0 {
+		return f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	}
+	return f32x4 { ek_sprite_shared::to_srgb(c.xyz / c.w), c.w };
+}
+
+[[stage(.Fragment)]]
+fn effect_fs(i: EffectIn) -> Painted {
+	let size = ek_sprite_shared::size(i.extra);
+	let p = std::floor(i.uv * size);
+	let body = texel(i.slot, i.tex, i.smp, size, p);
+	thread if body.w < 0.5 {
+		kill;
+	}
+	let dither = ek_sprite_shared::param(&i.frame, i.data, 0);
+	let ink = ek_sprite_shared::param(&i.frame, i.data, 1);
+	let crease = ek_sprite_shared::param(&i.frame, i.data, 2);
+	let colors = std::min(ek_sprite_shared::param(&i.frame, i.data, 3) as u32, MAX_COLORS);
+
+	// The dither: a 4x4 Bayer matrix, its threshold centred on 0.
+	let bx = (p.x as u32) & 3;
+	let by = (p.y as u32) & 3;
+	let b = ((bx ^ by) & 1) << 3 | (by & 1) << 2 | ((bx ^ by) & 2) | (by & 2) >> 1;
+	let c = body.xyz + (b as f32 / 16.0 - 0.47) * dither * 0.12;
+
+	// The nearest palette colour, by weighted squared distance (the eye's weights), plus the luma's.
+	let best = body.xyz;
+	let best_d = 1e9;
+	let k: u32 = 0;
+	for ; k < colors; k += 1 {
+		let q = ek_sprite_shared::param4(&i.frame, i.data, 4 + k * 4).xyz;
+		let e = c - q;
+		let dl = luma(c) - luma(q);
+		let d = std::dot(e * e, f32x3 { 0.30, 0.59, 0.11 }) + 0.25 * dl * dl;
+		if d < best_d {
+			best_d = d;
+			best = q;
+		}
+	}
+	if colors == 0 {
+		best = std::saturate(c);
+	}
+
+	// Ink: a neighbour that is empty (the silhouette) or much darker (a crease, drawn on the lighter side).
+	let edge = 0.0;
+	let n: u32 = 0;
+	for ; n < 4; n += 1 {
+		let o = n == 0 ? f32x2 { 1.0, 0.0 } : (n == 1 ? f32x2 { -1.0, 0.0 } : (n == 2 ? f32x2 { 0.0, 1.0 } : f32x2 { 0.0, -1.0 }));
+		let q = texel(i.slot, i.tex, i.smp, size, p + o);
+		if q.w < 0.5 {
+			edge = 1.0;
+		} else if luma(body.xyz) - luma(q.xyz) > crease {
+			edge = std::max(edge, 0.6);
+		}
+	}
+	let inked = best + (best * 0.64 - best) * 0.65 * ink * edge;
+	let linear = ek_sprite_shared::to_linear(inked);
+	return { f32x4 { linear, 1.0 } * i.color.w };
+}

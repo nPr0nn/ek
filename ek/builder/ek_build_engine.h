@@ -41,9 +41,12 @@ typedef struct {
   const c8 *dir;    // its folder: main.c, data/ and shaders (*.bento, *.slang)
   const c8 *source; // dir/main.c; it may include the game's other .c files
   const c8 *sources[EK_BUILD_MAX]; // more .c files, compiled on their own
+  const c8 *shaders[EK_BUILD_MAX]; // more folders of shaders (an engine extension's): each folder's go to
+                                   // <out>/data/<the folder's name>/. In a folder called shaders they sit beside the
+                                   // engine's own (data/shaders/): prefix their names
   const c8 *data;   // dir/data; copied to <out>/data/<name>/
   const c8 *assets; // dir/assets; cooked into <out>/data/<name>/ (glTF: .gltf with its files, .glb -> .ekmodel,
-                    // at the same place inside), not copied
+                    // at the same place inside; letters drawn as text: .grid -> .ttf), not copied
   const c8 *flags;  // compiling the game: "-Igame/include"
   const c8 *libs;   // linking it
   const c8 *group;  // see ek_build_program_t

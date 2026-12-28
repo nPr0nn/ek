@@ -20,7 +20,8 @@ struct Batch {
 	m1:          f32x4, // second row
 	target_size: f32x2, // pixels
 	base:        u32,   // the batch's first index in the storage binding (which starts 256-byte aligned)
-	classes:     u32,   // Ek.Bindless: the class table's first sprite slot (12 words a slot)
+	classes:     u32,   // Ek.Bindless: the class table's first word in frame memory
+	blocks:      u32,   // the block table's first word
 }
 
 // Must match ek_render_sprite_t (48 bytes). Compact: a parallelogram, corner 0 and the edges to corners 1 and 3
@@ -41,7 +42,7 @@ const SLUG_FRAME: u32 = 0x200; // the Slug record is in frame memory (data: its 
 struct Data {
 	[[constant(0)]] batch:   Batch,
 	[[storage(0)]]  indices: [array; _]u32,
-	[[storage(1)]]  sprites: [array; _]Sprite, // the frame's transient memory
+	[[storage(1)]]  sprites: [array; _]u32x4,  // the frame's transient memory
 	[[storage(2)]]  glyphs:  [array; _]u32,    // Slug glyph records (ek/text/ek_slug.c)
 }
 
@@ -130,19 +131,56 @@ fn mix4(a: f32x4, b: f32x4, t: f32) -> f32x4 {
 	return a + (b - a) * t;
 }
 
-// Word w of frame memory, which the shader sees as 48-byte records.
-fn frame_word(sprites: &storage [array; _]Sprite, w: u32) -> u32 {
-	let r = sprites[w / 12];
-	let k = w % 12;
-	let v = k < 4 ? r.a : (k < 8 ? r.b : r.c);
-	return v[k & 3];
+// Word w of frame memory.
+fn frame_word(sprites: &storage [array; _]u32x4, w: u32) -> u32 {
+	return sprites[w >> 2][w & 3];
+}
+
+// The 48-byte record at slot (a wide sprite's, a shape's, a stroke's points').
+fn record(sprites: &storage [array; _]u32x4, slot: u32) -> Sprite {
+	return { sprites[slot * 3], sprites[slot * 3 + 1], sprites[slot * 3 + 2] };
+}
+
+// The sprite an index names (block << 10 | its place there), in the form its block holds (EK_RENDER_FORM_*): in full,
+// or what it has of its own and where a full one is (look) that has the rest.
+fn read_sprite(sprites: &storage [array; _]u32x4, blocks: u32, slot: u32) -> Sprite {
+	let block = frame_word(sprites, blocks + (slot >> 10));
+	let form = block >> 30;
+	let base = block & 0x3FFFFFFF;
+	let i = slot & 1023;
+	let at = base + i * (form == 0 ? 1 : form);
+	let s: Sprite;
+	s.a = sprites[at];
+	if form < 2 { // small: place, colour, look; spun: the look turned, its cosine and sine after the block's 1024 places
+		let look = s.a.w;
+		let color = s.a.z;
+		s.a = u32x4 { s.a.xy, sprites[look].zw };
+		s.b = sprites[look + 1];
+		s.c = u32x4 { color, sprites[look + 2].yzw };
+		if form == 0 {
+			let pair = sprites[base + 1024 + (i >> 1)];
+			let turn = bits2((i & 1) == 0 ? pair.xy : pair.zw);
+			let w = std::uint_bits_to_float(s.a.z);
+			let h = std::uint_bits_to_float(s.b.y);
+			s.a = u32x4 { s.a.xy, std::float_bits_to_uint(turn * w) };
+			s.b = u32x4 { std::float_bits_to_uint(f32x2 { -turn.y, turn.x } * h), s.b.zw };
+		}
+	} else if form == 2 { // loose: place, edges, colour, look
+		let t = sprites[at + 1];
+		s.b = u32x4 { t.xy, sprites[t.w + 1].zw };
+		s.c = u32x4 { t.z, sprites[t.w + 2].yzw };
+	} else {
+		s.b = sprites[at + 1];
+		s.c = sprites[at + 2];
+	}
+	return s;
 }
 
 [[stage(.Vertex)]]
 fn vertex_main(b: Data) -> VertexOut with (vert: std::Vertex) {
 	let vertex_id = vert.index as u32;
 	let index = b.indices[b.batch.base + vert.instance as u32];
-	let s = b.sprites[index & 0x1FFFFF];
+	let s = read_sprite(&b.sprites, b.batch.blocks, index & 0x1FFFFF);
 	let p0 = bits2(s.a.xy);
 	let p1 = p0 + bits2(s.a.zw);
 	let p3 = p0 + bits2(s.b.xy);
@@ -154,7 +192,7 @@ fn vertex_main(b: Data) -> VertexOut with (vert: std::Vertex) {
 	let data = s.c.z;
 	let extra = s.c.w;
 	if (s.c.y & WIDE) != 0 {
-		let w = b.sprites[s.c.z];
+		let w = record(&b.sprites, s.c.z);
 		p2 = bits2(w.a.xy);
 		suv = f32x4 { bits2(w.a.zw), bits2(w.b.xy) };
 		data = w.b.z;
@@ -168,7 +206,7 @@ fn vertex_main(b: Data) -> VertexOut with (vert: std::Vertex) {
 	let q = f32x2 { std::dot(b.batch.m0.xy, p) + b.batch.m0.z, std::dot(b.batch.m1.xy, p) + b.batch.m1.z };
 	let slot: u32;
 	const if (ek_shared::Ek.Bindless) {
-		slot = frame_word(&b.sprites, b.batch.classes * 12 + (index >> 21)); // the class's texture | sampler << 16
+		slot = frame_word(&b.sprites, b.batch.classes + (index >> 21)); // the class's texture | sampler << 16
 	} else {
 		slot = index >> 29;
 	}
@@ -209,7 +247,7 @@ fn vertex_main(b: Data) -> VertexOut with (vert: std::Vertex) {
 }
 
 // Slug records live in the global buffer (glyphs, persistent paths) or in frame memory (paths made this frame).
-fn slug_word(sprites: &storage [array; _]Sprite, glyphs: &storage [array; _]u32, frame: b32, i: u32) -> u32 {
+fn slug_word(sprites: &storage [array; _]u32x4, glyphs: &storage [array; _]u32, frame: b32, i: u32) -> u32 {
 	let w: u32;
 	if frame {
 		w = frame_word(sprites, i);
@@ -219,7 +257,7 @@ fn slug_word(sprites: &storage [array; _]Sprite, glyphs: &storage [array; _]u32,
 	return w;
 }
 
-fn slug_float(sprites: &storage [array; _]Sprite, glyphs: &storage [array; _]u32, frame: b32, i: u32) -> f32 {
+fn slug_float(sprites: &storage [array; _]u32x4, glyphs: &storage [array; _]u32, frame: b32, i: u32) -> f32 {
 	return std::uint_bits_to_float(slug_word(sprites, glyphs, frame, i));
 }
 
@@ -256,7 +294,7 @@ fn even_odd(w: f32) -> f32 {
 }
 
 // One ray of the two (axis 0 horizontal, 1 vertical): its coverage (x) and weight (y).
-fn slug_axis(sprites: &storage [array; _]Sprite, glyphs: &storage [array; _]u32, frame: b32, g: u32, em: f32x2,
+fn slug_axis(sprites: &storage [array; _]u32x4, glyphs: &storage [array; _]u32, frame: b32, g: u32, em: f32x2,
              ppa: f32, axis: u32, header: u32) -> f32x2 {
 	let curves = g + slug_word(sprites, glyphs, frame, g + 5);
 	let count = header & 0xFFFF;
@@ -295,7 +333,7 @@ fn slug_axis(sprites: &storage [array; _]Sprite, glyphs: &storage [array; _]u32,
 	return f32x2 { cov, wgt };
 }
 
-fn slug_coverage(sprites: &storage [array; _]Sprite, glyphs: &storage [array; _]u32, frame: b32, g: u32, em: f32x2,
+fn slug_coverage(sprites: &storage [array; _]u32x4, glyphs: &storage [array; _]u32, frame: b32, g: u32, em: f32x2,
                  ppe: f32x2, eo: b32) -> f32 {
 	let bands = slug_word(sprites, glyphs, frame, g);
 	let hbands = bands & 0xFFFF;
@@ -475,19 +513,15 @@ fn shape_distance(shape: u32, flags: u32, p: f32x2, A: Sprite, B: Sprite) -> f32
 	return d;
 }
 
-fn stroke_point(sprites: &storage [array; _]Sprite, first: u32, k: u32) -> f32x2 {
-	let r = sprites[first + k / 3];
-	let m = k % 3;
-	return bits2(m == 0 ? r.a.xy : (m == 1 ? r.b.xy : r.c.xy));
+fn stroke_point(sprites: &storage [array; _]u32x4, first: u32, k: u32) -> f32x2 {
+	return bits2(sprites[first * 3 + k].xy);
 }
 
-fn stroke_length(sprites: &storage [array; _]Sprite, first: u32, k: u32) -> f32 {
-	let r = sprites[first + k / 3];
-	let m = k % 3;
-	return std::uint_bits_to_float(m == 0 ? r.a.z : (m == 1 ? r.b.z : r.c.z));
+fn stroke_length(sprites: &storage [array; _]u32x4, first: u32, k: u32) -> f32 {
+	return std::uint_bits_to_float(sprites[first * 3 + k].z);
 }
 
-fn stroke_dir(sprites: &storage [array; _]Sprite, pts: u32, a: u32, b: u32) -> f32x2 {
+fn stroke_dir(sprites: &storage [array; _]u32x4, pts: u32, a: u32, b: u32) -> f32x2 {
 	let d = stroke_point(sprites, pts, b) - stroke_point(sprites, pts, a);
 	let len = std::length(d);
 	return len > 0.0 ? d / len : f32x2 { 1.0, 0.0 };
@@ -519,7 +553,7 @@ fn join_distance(p: f32x2, v: f32x2, da: f32x2, db: f32x2, hw: f32, join: u32, l
 
 // The polyline's distance here, from the run's segments and their neighbours; a pixel whose nearest segment belongs
 // to another run returns far away, so every pixel is drawn by one run (ties go to the lower segment).
-fn stroke_distance(sprites: &storage [array; _]Sprite, flags: u32, p: f32x2, A: Sprite, B: Sprite) -> f32 {
+fn stroke_distance(sprites: &storage [array; _]u32x4, flags: u32, p: f32x2, A: Sprite, B: Sprite) -> f32 {
 	let pts = B.a.x;
 	let count = B.a.y;
 	let first = B.a.z;
@@ -649,9 +683,9 @@ struct ShapeIn {
 	em_per_px: f32x4,
 }
 
-fn shape_fragment(sprites: &storage [array; _]Sprite, sl: Slots, i: ShapeIn) -> f32x4 {
-	let A = sprites[i.data];
-	let B = sprites[i.data + 1];
+fn shape_fragment(sprites: &storage [array; _]u32x4, sl: Slots, i: ShapeIn) -> f32x4 {
+	let A = record(sprites, i.data);
+	let B = record(sprites, i.data + 1);
 	let shape = A.a.x & 0xFF;
 	let flags = A.a.x >> 8;
 	let thickness = std::uint_bits_to_float(A.a.y);
@@ -766,6 +800,21 @@ fn pbr_neutral(color: f32x3) -> f32x3 {
 	return result;
 }
 
+// A 3D scene's image (KIND_SCENE): its HDR texels tonemapped at the exposure (data's bits), premultiplied; the colour
+// grades it, extra (0..255) darkens its edges (the vignette).
+fn scene_color(sl: Slots, slot: u32, uv: f32x2, data: u32, extra: u32, color: f32x4) -> f32x4 {
+	let hdr = sample_slot(sl, slot, uv, 0.0);
+	let r = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	if hdr.w > 0.0 {
+		let c = pbr_neutral(std::max(hdr.xyz / hdr.w, f32x3 { 0.0, 0.0, 0.0 }) * std::uint_bits_to_float(data));
+		let d = std::length(uv - f32x2 { 0.5, 0.5 }) * 1.41421;
+		let edge = std::saturate((d - 0.3) / 0.7);
+		c *= 1.0 - ((extra & 255) as f32 / 255.0) * edge * edge * (3.0 - 2.0 * edge);
+		r = f32x4 { c * color.xyz, 1.0 } * std::min(hdr.w, 1.0) * color.w;
+	}
+	return r;
+}
+
 struct FragmentIn {
 	...Data,
 	...Maps,
@@ -781,13 +830,7 @@ fn fragment_main(i: FragmentIn) -> Painted {
 	let sl = Slots { i.tex0, i.smp0, i.tex1, i.smp1, i.tex2, i.smp2, i.tex3, i.smp3,
 	                 i.tex4, i.smp4, i.tex5, i.smp5, i.tex6, i.smp6, i.tex7, i.smp7 };
 	if i.kind == KIND_SCENE {
-		let hdr = sample_slot(sl, i.slot, i.uv, 0.0);
-		let r = f32x4 { 0.0, 0.0, 0.0, 0.0 };
-		if hdr.w > 0.0 {
-			let c = pbr_neutral(std::max(hdr.xyz / hdr.w, f32x3 { 0.0, 0.0, 0.0 }) * std::uint_bits_to_float(i.data));
-			r = f32x4 { c, 1.0 } * std::min(hdr.w, 1.0) * i.color;
-		}
-		return { r };
+		return { scene_color(sl, i.slot, i.uv, i.data, i.extra, i.color) };
 	}
 	if i.kind == KIND_SLUG {
 		// Pixels per em along each em axis: the pixel's width there. Its footprint's box (|dx| + |dy|) would blur
@@ -805,7 +848,7 @@ fn fragment_main(i: FragmentIn) -> Painted {
 		let paint = i.extra >> 3;
 		let color = i.color;
 		if paint != 0 {
-			color *= paint_color(i.sprites[paint - 1], i.uv, sl, i.slot, i.em_per_px);
+			color *= paint_color(record(&i.sprites, paint - 1), i.uv, sl, i.slot, i.em_per_px);
 		}
 		return { color * c };
 	}
@@ -826,7 +869,7 @@ fn fragment_main(i: FragmentIn) -> Painted {
 			return { acc / wsum };
 		}
 		// The result inside a rounded rect: record a = radii (tl tr br bl), b.xy = size, c = the uv rect.
-		let rec = i.sprites[i.extra];
+		let rec = record(&i.sprites, i.extra);
 		let radii = std::uint_bits_to_float(rec.a);
 		let size = bits2(rec.b.xy);
 		let uvr = std::uint_bits_to_float(rec.c);
@@ -871,4 +914,26 @@ fn fragment_main(i: FragmentIn) -> Painted {
 		return { r };
 	}
 	return { t * i.color };
+}
+
+struct SceneIn {
+	...Maps,
+	...Varyings,
+}
+
+// The same for batches of scene sprites alone (ek_render_scene_sprite): a small program, so the full-screen draw of a
+// scene's image doesn't run at fragment_main's dispatch width (SIMD8 on Intel: 3.7 ms at 2560x1440, ~0.5 ms alone).
+[[stage(.Fragment)]]
+fn scene_main(i: SceneIn) -> Painted {
+	let sl = Slots { i.tex0, i.smp0, i.tex1, i.smp1, i.tex2, i.smp2, i.tex3, i.smp3,
+	                 i.tex4, i.smp4, i.tex5, i.smp5, i.tex6, i.smp6, i.tex7, i.smp7 };
+	return { scene_color(sl, i.slot, i.uv, i.data, i.extra, i.color) };
+}
+
+// Batches of textures only (KIND_TEXTURE): the last line of fragment_main, for the same reason.
+[[stage(.Fragment)]]
+fn texture_main(i: SceneIn) -> Painted {
+	let sl = Slots { i.tex0, i.smp0, i.tex1, i.smp1, i.tex2, i.smp2, i.tex3, i.smp3,
+	                 i.tex4, i.smp4, i.tex5, i.smp5, i.tex6, i.smp6, i.tex7, i.smp7 };
+	return { sample_slot(sl, i.slot, i.uv, std::uint_bits_to_float(i.extra)) * i.color };
 }

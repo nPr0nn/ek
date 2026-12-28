@@ -7,6 +7,7 @@
 #include "gpu/ek_gpu.h"
 #include "render/ek_mesh.h"
 #include "render/ek_environment.h"
+#include "render/ek_surfel.h"
 
 // The 2D renderer: draw calls record, they don't draw. Each lane writes its
 // sprites straight into the frame's GPU memory (no locks, no copies later);
@@ -23,8 +24,8 @@
 // Batching. Neighbours in that order that share camera, blend and clip
 // rectangle become one instanced draw (up to 65536 sprites), across up to 8
 // textures (each takes slot handle-index mod 8; a clash starts a new draw).
-// A frame holds about 900k sprites (frame memory, EK_GPU_TRANSIENT_BYTES);
-// past that, later draws are dropped (with a warning) and the rest drawn.
+// A frame holds 2M sprites that repeat a few sizes and texture parts, about 1.2M that
+// are all different (frame memory, EK_GPU_TRANSIENT_BYTES); past that, later draws are dropped (with a warning) and the rest drawn.
 //
 // Colour. The API's colours are sRGB with straight alpha (the shader makes
 // them linear and premultiplied); textures are premultiplied (in linear
@@ -63,11 +64,20 @@ typedef struct {
   ek_color_t clear_color;
 } ek_render_view_desc_t;
 
+// Passes an engine extension records into the frame before the renderer's own (ek_extend.h): lane 0, once a frame that
+// has a GPU frame slot. visible: the window takes this frame (else only uploads make sense).
+#define EK_RENDER_MAX_PASSES 8u
+typedef void ek_render_passes_fn_t(ek_gpu_cmd_t *cmd, bool visible, void *user);
+
 // Loads the sprite shader for the GPU's backend (data/shaders/sprite.spv or
 // .wgsl) and makes its pipelines. Call on lane 0 with the lane group running.
 // NULL (and a log) on failure.
 ek_render_t *ek_render_init(ek_arena_t *arena, ek_platform_t *platform, ek_gpu_t *gpu);
 void         ek_render_shutdown(ek_render_t *r);
+bool         ek_render_passes_add(ek_render_t *r, ek_render_passes_fn_t *fn, void *user); // false: EK_RENDER_MAX_PASSES are set
+void         ek_render_passes_remove(ek_render_t *r, ek_render_passes_fn_t *fn, void *user);
+// The frame being recorded, between ek_render_begin and ek_render_frame; NULL: none (no frame slot came free).
+ek_gpu_cmd_t *ek_render_cmd(ek_render_t *r);
 
 // Textures. Lane 0, outside ek_render_frame. texels: rows of sRGB RGBA bytes
 // with straight alpha (NULL: transparent black); they are premultiplied on
@@ -144,6 +154,11 @@ void ek_render_view_size(ek_render_t *r, u32 window_width, u32 window_height, u3
 // v1 for corners 0 (u0 v0), 1 (u1 v0), 2 (u1 v1), 3 (u0 v1).
 void ek_render_sprite(ek_render_t *r, ek_gpu_texture_h texture, const ek_vec2_t corners[4], const f32 uv[4],
                       ek_color_t color);
+// src (texels; a negative size flips it) of a texture, stretched over dst: the fast one, for crowds.
+void ek_render_texture_rect(ek_render_t *r, ek_gpu_texture_h texture, ek_rect_t src, ek_rect_t dst, ek_color_t color);
+// The same turned by angle (radians) about origin, a point of dst's size that lands on dst's x, y.
+void ek_render_texture_spun(ek_render_t *r, ek_gpu_texture_h texture, ek_rect_t src, ek_rect_t dst, ek_vec2_t origin, f32 angle,
+                            ek_color_t color);
 // How a sprite's texture is read (sprite.slang): premultiplied colour, or
 // coverage in the red channel (glyph atlases) that the colour fills.
 // Slug: uv are the corners' ems in the glyph (y up), data the glyph's word
@@ -158,6 +173,8 @@ typedef enum {
   EK_RENDER_KIND_STROKE = 6, // a run of a polyline (ek_render_stroke)
   EK_RENDER_KIND_BLUR = 7,   // the renderer's own (ek_render_blur): data 0/1 a Gaussian pass along x/y, 2 the result in a rounded rect
   EK_RENDER_KIND_SCENE = 8,  // the renderer's own: a 3D scene's HDR image (premultiplied), tonemapped; data: exposure's bits
+  EK_RENDER_KIND_CUSTOM = 9, // a texture drawn through a game's program (ek_render_use_program): data the params' first
+                             // u32 in frame memory, extra the texture's width | height << 16
 } ek_render_kind_t;
 // Fields' effects, packed into a sprite's extra word (sprite.slang reads
 // them), with data the outline's colour (ek_color_t bytes). Distances are
@@ -179,6 +196,38 @@ void ek_render_blur(ek_render_t *r, ek_rect_t rect, f32 radius, const f32 radii[
 static inline ek_render_kind_t ek_render_kind_text(ek_render_kind_t kind, u32 contrast) {
   return (ek_render_kind_t)((u32)kind | contrast << 16);
 }
+// Programs: a game's fragment program (ek/shaders/ek_sprite_shared.bento) that texture draws go through, after
+// the engine's vertex program, under the current blend. While one is in use (any lane, like the other state) each
+// texture sprite gets EK_RENDER_KIND_CUSTOM with the params; other draws go through it too, with their own kinds.
+// Its batches hold one texture (slot 0) where textures are bound eight at a time.
+typedef struct { u32 v; } ek_render_program_h;
+
+#define EK_RENDER_MAX_PROGRAMS 32u
+#define EK_RENDER_PARAMS_MAX 4096u // bytes of params a draw
+
+// Lane 0, outside ek_render_frame. code: the program's SPIR-V or WGSL (its bindless build where the renderer is
+// bindless: ek_render_bindless); entry: its fragment entry point. 0 (and a log) when it doesn't build.
+ek_render_program_h ek_render_program_create(ek_render_t *r, sp_mem_slice_t code, sp_str_t entry);
+void                ek_render_program_destroy(ek_render_t *r, ek_render_program_h program);
+bool                ek_render_bindless(ek_render_t *r);
+
+typedef struct {
+  ek_render_program_h program; // 0: the engine's
+  u32 params;                  // the params' first u32 in frame memory (ek_render_params)
+} ek_render_program_use_t;
+
+// Returns the one in use before.
+ek_render_program_use_t ek_render_use_program(ek_render_t *r, ek_render_program_use_t use);
+// The game buffers (ek_render_buffer_create) the program reads at storage(4) to (7) in its draws, from the next
+// ek_render_frame on; NULL: none. Lane 0.
+#define EK_RENDER_PROGRAM_BUFFERS 4u
+typedef struct { u32 v; } ek_render_buffer_h;
+void ek_render_program_buffers(ek_render_t *r, ek_render_program_h program,
+                               const ek_render_buffer_h buffers[EK_RENDER_PROGRAM_BUFFERS]);
+// size bytes (at most EK_RENDER_PARAMS_MAX) copied into this frame's memory: their first u32's index there, or
+// UINT32_MAX when the frame has no room (or none began). Any lane.
+u32 ek_render_params(ek_render_t *r, const void *data, u32 size);
+
 // ek_render_sprite with everything: the kind and its data and extra words.
 void ek_render_sprite_pro(ek_render_t *r, ek_gpu_texture_h texture, const ek_vec2_t corners[4], const f32 uv[4],
                           ek_color_t color, ek_render_kind_t kind, u32 data, u32 extra);
@@ -333,7 +382,8 @@ ek_render_mesh_h ek_render_mesh_create(ek_render_t *r, const ek_mesh_data_t *dat
 // Vertices packed already (cooked models); indices from the first vertex, in range (checked by the caller).
 ek_render_mesh_h ek_render_mesh_create_packed(ek_render_t *r, const ek_mesh_vertex_t *vertices, u32 vertex_count,
                                               const u32 *indices, u32 index_count);
-// Replaces a mesh's vertices in-place (same vertex_count; for live morphing). Lane 0, outside passes.
+// Replaces a mesh's vertices in-place (same vertex_count; for live morphing). Lane 0, outside passes. Inside a frame
+// (game code) it uploads through the frame and never waits; outside one it writes and may wait for the GPU.
 bool             ek_render_mesh_update(ek_render_t *r, ek_render_mesh_h mesh, const ek_mesh_data_t *data);
 void             ek_render_mesh_destroy(ek_render_t *r, ek_render_mesh_h mesh);
 ek_aabb_t        ek_render_mesh_bounds(ek_render_t *r, ek_render_mesh_h mesh);
@@ -404,6 +454,7 @@ typedef struct {
   f32 shadow_distance;      // how far from the camera the sun's shadows reach (world units); 0 counts as 40
   u32 shadow_size;          // a sun cascade's side in texels (spot and point light faces: half); 0 counts as 1024
   u32 shadow_cascades;      // the sun's: 1 to 4; 0 counts as 4
+  f32 shadow_softness;      // the sun's shadow edges blurred over about this many world units; 0: hard
   u32 samples;              // 1 or 4 (MSAA); 0 counts as 4
   f32 scale;                // the image's size against the viewport's, 0.25 to 1; 0 counts as 1
   ek_rect_t viewport;       // target pixels (whole ones) the scene fills; its image is this size. Required
@@ -411,6 +462,24 @@ typedef struct {
   f32 environment_intensity;           // 0 counts as 1
   bool sky;                            // draw the environment behind everything (the image is then opaque)
   f32 sky_blur;                        // 0 sharp .. 1 its roughest level
+  f32 bloom;                           // glow added before tonemapping (ek_render_mesh.c's chain); 0: none
+  f32 bloom_threshold;                 // after exposure; 0 counts as 1
+  f32 vignette;                        // 0 .. 1, at the composite
+  ek_color_t grade;                    // sRGB, multiplied after tonemapping; all zero: white
+  f32 outline;                         // ink lines round silhouettes and along creases, this many pixels wide; 0: none
+  ek_color_t outline_color;            // sRGB, alpha its opacity; all zero: a warm near-black
+  f32 contact_shadows;                 // 0 .. 1: short shadows marched on the image towards the sun; 0: none
+  f32 contact_length;                  // how far they reach (world units); 0 counts as 0.5
+  f32 occlusion;                       // ambient occlusion on the image: 0 none, 1 what the geometry says, up to 4 darker
+  f32 occlusion_radius;                // how far what is near shades (world units); 0 counts as 0.5
+  bool depth;                          // keep the normals and view depth for ek_render_scene_depth
+  // Exponential height fog (ek_scene_shared.bento's fog): density fog at height fog_base, falling by e every fog_height up.
+  f32 fog;                             // per world unit; 0: none
+  f32 fog_height;                      // 0 counts as 30
+  f32 fog_base;
+  ek_color_t fog_color;                // sRGB; all zero: the environment's sky near the horizon (or the ambient pair)
+  f32 fog_sun;                         // the glow towards the sun (the first directional light): 0 none .. 1
+  f32 fog_max;                         // the most it hides, 0..1; 0 counts as 1
 } ek_render_scene_desc_t;
 
 // Environments: a baked ek_env_t (render/ek_environment.h) uploaded as an
@@ -425,6 +494,9 @@ void                    ek_render_environment_destroy(ek_render_t *r, ek_render_
 // EK_RENDER_MAX_SCENES a frame.
 void ek_render_scene_begin(ek_render_t *r, const ek_render_scene_desc_t *desc);
 void ek_render_scene_end(ek_render_t *r);
+// The last scene's opaque meshes: normals (world, xyz) and view depth (w; negative: casts no shadow, 0: nothing there),
+// the scene image's size, for draws after ek_render_scene_end in the same frame; 0 unless its desc asked (.depth).
+ek_gpu_texture_h ek_render_scene_depth(ek_render_t *r);
 // Inside a scene, lane 0. EK_RENDER_MAX_LIGHTS a scene (more are dropped, with a warning).
 void ek_render_light(ek_render_t *r, const ek_render_light_t *light);
 
@@ -445,6 +517,117 @@ void ek_render_mesh_draw_pro(ek_render_t *r, ek_render_mesh_h mesh, ek_render_ma
 // scene instead of hidden by it. Inside a scene, any lane.
 void ek_render_line3d(ek_render_t *r, ek_vec3_t a, ek_vec3_t b, ek_color_t color, f32 width, bool on_top);
 
+// ---------------------------------------------------------------------------
+// Splats (ek_render_splat.c): clouds of small discs (surfels: render/ek_surfel.h) drawn in a 3D scene's HDR pass,
+// after its opaque meshes and its sky and before its see-through ones, depth tested against them (not written),
+// back to front among themselves and blended. Each disc is a flat Gaussian projected to the screen (EWA splatting,
+// with its pixel's worth of blur), cut to a crisp disc or faded softly, lit by the scene's ambient pair and its first
+// EK_RENDER_SPLAT_LIGHTS lights (no shadows, no environment). On the GPU a compute pass projects and keys every splat
+// and a bitonic sort orders the keys; with EK_SPLAT_SORT=cpu, or where the compute programs don't load, the lanes
+// make the keys and sort them (ek_sort_u64_wide) and the vertex program projects. Both draw the same order.
+
+typedef struct { u32 v; } ek_render_splats_h;
+
+#define EK_RENDER_MAX_SPLAT_CLOUDS 256u
+#define EK_RENDER_SPLAT_CAPACITY (1u << 21)  // splats in every cloud together (32 bytes each on the GPU)
+#define EK_RENDER_SPLAT_DRAWS 32u            // cloud draws a scene
+#define EK_RENDER_SPLAT_SCENE_MAX (1u << 22) // splats a scene's draws add up to
+#define EK_RENDER_SPLAT_LIGHTS 16u           // a scene's lights the splats see
+
+typedef struct {
+  f32 scale;     // the discs' radius times this; 0 counts as 1
+  f32 opacity;   // 0 counts as 1
+  f32 thickness; // a disc's depth against its radius; 0 counts as 0.45
+  u32 bands;     // the light in this many steps (a toon look); 0: smooth
+  bool soft;     // a Gaussian's falloff, not a crisp edge
+  bool unlit;    // the colours as they are
+} ek_render_splat_style_t;
+
+// Lane 0, outside ek_render_frame; uploads at once (waiting for the GPU: for
+// loading). 0 (and a log) when the splat memory or the pool is full.
+ek_render_splats_h ek_render_splats_create(ek_render_t *r, const ek_surfel_t *surfels, u32 count);
+void               ek_render_splats_destroy(ek_render_t *r, ek_render_splats_h splats);
+u32                ek_render_splats_count(ek_render_t *r, ek_render_splats_h splats);
+// Inside a scene, lane 0. style NULL: crisp, lit discs. EK_RENDER_SPLAT_DRAWS
+// a scene (more are dropped, with a warning).
+void ek_render_splats_draw(ek_render_t *r, ek_render_splats_h splats, const ek_mat4_t *transform,
+                           const ek_render_splat_style_t *style);
+
+// ---------------------------------------------------------------------------
+// Scene programs and game buffers (ek_render_program3d.c): a game's own vertex and fragment program in a 3D scene
+// (entries scene_vs and scene_fs, and shadow_vs to cast shadows), lit through ek/shaders/ek_scene_shared.bento, drawn in the
+// scene's HDR pass after its opaque meshes and into the shadow views its bounds touch. Each draw is a record in frame
+// memory (a header, then the game's params) bound as its storage, with game buffers at storage(4..7) and textures in
+// slots 0..3 (or their bindless words in the header).
+
+typedef struct { u32 v; } ek_render_program3d_h;
+
+#define EK_RENDER_MAX_PROGRAMS3D 32u
+#define EK_RENDER_MAX_BUFFERS 64u
+#define EK_RENDER_PROGRAM3D_DRAWS 64u          // a scene's
+#define EK_RENDER_PROGRAM3D_PARAMS 65536u       // a draw's params, bytes
+#define EK_RENDER_PROGRAM3D_BUFFERS 4u
+#define EK_RENDER_PROGRAM3D_TEXTURES 4u
+
+enum {
+  EK_RENDER_PROGRAM3D_CULL_BACK = 1u << 1, // with EK_RENDER_MESH_NO_SHADOW: back faces (clockwise) are not drawn
+};
+
+typedef struct {
+  u32 vertices, instances;  // instances 0 counts as 1; with indices, vertices counts indices
+  ek_render_buffer_h indices; // u32 indices from the buffer's start (the same for every instance); 0: none
+  const void *params;       // copied into frame memory after the draw's header
+  u32 params_size;          // at most EK_RENDER_PROGRAM3D_PARAMS
+  ek_render_buffer_h buffers[EK_RENDER_PROGRAM3D_BUFFERS];
+  ek_gpu_texture_h textures[EK_RENDER_PROGRAM3D_TEXTURES]; // 0: white
+  ek_aabb_t bounds;         // world: culled against the camera and the shadow views when bounded
+  bool bounded;
+  u32 flags;                // EK_RENDER_MESH_NO_SHADOW, EK_RENDER_PROGRAM3D_CULL_BACK
+  f32 shadow_distance;      // casts only into the sun's cascades that start nearer the camera than this; 0: all
+} ek_render_program3d_draw_t;
+
+// Lane 0, outside frames. 0 (and a log) when the module has no scene_vs and scene_fs, or the pool is full.
+ek_render_program3d_h ek_render_program3d_create(ek_render_t *r, sp_mem_slice_t code);
+void                  ek_render_program3d_destroy(ek_render_t *r, ek_render_program3d_h program);
+// Inside a scene, lane 0 (EK_RENDER_PROGRAM3D_DRAWS a scene).
+void ek_render_program3d_draw(ek_render_t *r, ek_render_program3d_h program, const ek_render_program3d_draw_t *draw);
+// Lane 0. data NULL: zeros. Updates inside a frame go through frame memory, before that frame's draws.
+ek_render_buffer_h ek_render_buffer_create(ek_render_t *r, const void *data, u64 size);
+bool               ek_render_buffer_update(ek_render_t *r, ek_render_buffer_h buffer, u64 offset, const void *data, u64 size);
+void               ek_render_buffer_destroy(ek_render_t *r, ek_render_buffer_h buffer);
+// size bytes from offset (both multiples of 4) as the frame's commands leave them: a ticket for ek_render_read_poll,
+// _take and _free (0: none free, or out of range). Lane 0.
+u32                ek_render_buffer_read(ek_render_t *r, ek_render_buffer_h buffer, u64 offset, u64 size);
+
+// Compute programs (ek_render_program3d.c): a game's compute entry point. Its dispatches go into the frame's commands
+// as they are made (lane 0, between ek_render_begin and ek_render_frame), so they run before the frame's draws, in
+// order, each seeing what the ones before it wrote. A dispatch sees its params as constant(0) (a uniform, at most
+// EK_RENDER_COMPUTE_PARAMS bytes) and up to 4 game buffers at storage(4) to (7), read and written.
+typedef struct { u32 v; } ek_render_compute_h;
+
+#define EK_RENDER_MAX_COMPUTES 64u
+#define EK_RENDER_COMPUTE_PARAMS 4096u
+
+typedef struct {
+  u32 groups[3];            // workgroups along x, y and z; 0 counts as 1
+  const void *params;
+  u32 params_size;
+  ek_render_buffer_h buffers[EK_RENDER_PROGRAM3D_BUFFERS];
+  u32 zone;                 // what it is timed as (ek_gpu_zone); 0: none
+  ek_render_buffer_h indirect; // not 0: groups is read from it on the GPU, from word indirect_at
+  u32 indirect_at;
+} ek_render_compute_dispatch_t;
+
+// Lane 0, outside frames. 0 (and a log) when the entry doesn't build or the pool is full.
+ek_render_compute_h ek_render_compute_create(ek_render_t *r, sp_mem_slice_t code, sp_str_t entry);
+void                ek_render_compute_destroy(ek_render_t *r, ek_render_compute_h program);
+// Lane 0, in a frame (false when there is none: the GPU skipped the frame, or the program or a buffer is gone).
+bool ek_render_compute_dispatch(ek_render_t *r, ek_render_compute_h program, const ek_render_compute_dispatch_t *dispatch);
+// The engine's GPU sort (sort.bento, the splats' own) over a game buffer: count u32 pairs (key, value) from its
+// start, ascending by key then value. count is a power of two from 512 (pad with 0xFFFFFFFF pairs). Lane 0, in a
+// frame, like a dispatch; false when it can't (no compute programs, a count it doesn't take, a buffer too small).
+bool ek_render_sort_pairs(ek_render_t *r, ek_render_buffer_h pairs, u32 count);
+
 // Lane 0's time in each part of the last ek_render_frame, for EK_PERF.
 typedef struct {
   u64 acquire_ns; // waiting for a frame slot (at ek_render_begin) and the window's image
@@ -460,6 +643,8 @@ typedef struct {
   u64 meshes;       // mesh draws recorded, and drawn (after culling)
   u64 meshes_drawn;
   u32 draws3d;      // 3D draw calls, shadow passes included
+  u64 splats;       // splats drawn (every cloud draw's)
+  bool splats_cpu;  // sorted on the lanes, not the GPU
 } ek_render_stats_t;
 
 ek_render_stats_t ek_render_stats(ek_render_t *r);

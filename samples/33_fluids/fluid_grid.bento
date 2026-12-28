@@ -1,0 +1,1061 @@
+// Sample 33's Eulerian solver: water on a MAC grid (velocities on the faces between cells, fill and pressure in the
+// cells), one cell per art pixel. Once a frame main.c dispatches fluid_bodies.bento's cells_live (the cells' kinds:
+// the static map and the bodies), body_swap and grid_displace (the water bodies push), then, every 8 moves of the water:
+//   grid_blocks, grid_lists  which 16 x 16 tiles have water in or near them. Every pass below is dispatched over a list
+//                  of those (indirectly: grid_lists counts them): the rest of the cave costs nothing
+//   grid_rest      makes the other tiles still, and walls to their neighbours
+// and for each substep:
+//   grid_classify  what each cell is to the pressure: water, thin water inside water (a pocket), air, or solid
+//   grid_advect    velocities carried along themselves (semi-Lagrangian, RK2 back-trace), then gravity, the mouse's
+//                  push and the pipe; faces with no water near spread their neighbours' (an extrapolation for the next
+//                  back-traces); faces at solids still (over a vent or burner: it blows), a body's too (a body moves
+//                  water only by grid_displace, as it covers cells: a moving wall pushed the same water away a second
+//                  time). Its first workgroups take the hydrostatic pressure instead, 16 columns each (water only)
+//   grid_rhs, grid_scale  the faces' divergence, once, and how much of last substep's pressure to start from
+//   grid_pressure  three passes: red-black SOR for what is left of the pressure once the hydrostatic part is off the
+//                  faces: a tile a workgroup, 16 half-sweeps in workgroup memory against its border as it was, tiles of
+//                  one chessboard colour a dispatch; the second pass shifts the tiles half a tile
+//   grid_restrict, grid_coarse  after the first pass, a coarse grid, a cell a tile, for errors as wide as the pool; the
+//                  second pass adds its values as it loads its tiles
+//   grid_project   both pressures' gradients off the faces next to water
+//   grid_move      twice, half the time each (moving needs shorter steps than the solve, and is a tenth of its cost): the
+//                  fill moved by upwind fluxes across faces (no cell gives more than it has, none into or out of
+//                  solids: the volume is kept exactly), then settling (where water rests on something, thin water above
+//                  sinks into the room below it and overfull water gives its extra up: pockets rise and close; each
+//                  exchange is between two cells, the same amount seen from both), then new water from the mouse and
+//                  the pipe
+// and grid_view once a frame, the view field fluid_view.bento draws (then fluid_bodies.bento's body_forces). The gas
+// scenes run on the same faces and solve (fluid_gas.bento), over every tile and without the hydrostatic columns.
+import std;
+import fluid_shared;
+
+struct Grid {
+	[[constant(0)]] p:     fluid_shared::Params,
+	[[storage(4)]]  g:     [array; _]f32,   // the sections (params.sec, sec2, sec3, sec4, gsec, gsec2)
+	[[storage(5)]]  cells: [array; _]u32,   // kinds (n), the SPH bins, the static kinds (sec3.z)
+	[[storage(6)]]  field: [array; _]f32x4, // two a cell (fill, velocity, pressure; particle, density, hydrostatic), the shapes, their forces
+}
+
+fn gas(p: &constant fluid_shared::Params) -> b32 {
+	return p.body.w == 2;
+}
+
+// The velocity the mouse and the pipe give a face at pos, blended into v.
+fn steer(d: &constant fluid_shared::Params, pos: f32x2, v: f32, axis: u32) -> f32 {
+	let out = v;
+	let tool = d.mouse.w;
+	let m = axis == 0 ? d.mouse_v.x : d.mouse_v.y;
+	if tool > 1.5 {
+		out = std::mix(out, m, fluid_shared::brush(pos, d.mouse.xy, d.mouse.z) * d.mouse_v.z);
+	} else if tool > 0.5 {
+		out = std::mix(out, m, fluid_shared::brush(pos, d.mouse.xy, d.mouse.z));
+	}
+	if d.mouse_v.w > 0.5 && fluid_shared::in_spawn(pos, d.spawn_r, 0.0) {
+		out = axis == 0 ? d.spawn_v.x : d.spawn_v.y;
+	}
+	return out;
+}
+
+// What the mouse and the pipe pour into an open cell (fill a second, before the pour rate).
+fn pour(d: &constant fluid_shared::Params, pos: f32x2) -> f32 {
+	let add = 0.0;
+	if d.mouse.w > 0.5 && d.mouse.w < 1.5 {
+		add = fluid_shared::brush(pos, d.mouse.xy, d.mouse.z) * 2.0;
+	}
+	if d.mouse_v.w > 0.5 && fluid_shared::in_spawn(pos, d.spawn_r, 0.0) {
+		add = std::max(add, 1.0);
+	}
+	return add;
+}
+
+// A cell's left face (is_u) or top one: its column, row, and the two cells it lies between (a before it, c after). The
+// grid's right and bottom edges are nobody's: those faces are walls, 0 from the start.
+struct Face {
+	is_u: b32,
+	s:    u32, // index among its kind's faces
+	i:    i32,
+	j:    i32,
+	ai:   i32,
+	aj:   i32,
+}
+
+fn face_of(is_u: b32, x: u32, y: u32, w: u32) -> Face {
+	let i = x as i32;
+	let j = y as i32;
+	return Face { is_u, is_u ? y * (w + 1) + x : y * w + x, i, j, is_u ? i - 1 : i, is_u ? j : j - 1 };
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Where there is water: the programs below run on the 16 x 16 tiles that have some, or could have before the lists are
+// made again. grid_move's fluxes take water at most one cell a substep, so a tile with no water within 8 cells of it has
+// none for 8 substeps, and main.c makes the lists at least that often: nothing is guessed. The other tiles are at rest:
+// walls (class -1) that nothing flows into and whose last drops (under A_DROP) stay where they are, so the volume is
+// still kept exactly.
+
+const A_DROP: f32 = 0.001;
+
+// A thread an 8 x 8 block: does it hold water, or does the mouse or the pipe pour into it? (Gas is everywhere.)
+[[stage(.Compute), workgroup_size(256, 1, 1)]]
+fn grid_blocks(d: Grid) with (dispatch: std::Dispatch) {
+	let b = dispatch.thread.id.x;
+	let w = d.p.size.x;
+	let h = d.p.size.y;
+	let bw = (w + 7) / 8;
+	thread if b >= bw * ((h + 7) / 8) {
+		return;
+	}
+	let x0 = (b % bw) * 8;
+	let y0 = (b / bw) * 8;
+	let wet = gas(&d.p);
+	let k: u32 = 0;
+	for ; k < 64 && !wet; k += 1 {
+		let x = x0 + (k & 7);
+		let y = y0 + (k >> 3);
+		if x < w && y < h {
+			let pos = f32x2 { x as f32 + 0.5, y as f32 + 0.5 };
+			wet = d.g[d.p.sec.z + y * w + x] > A_DROP || pour(&d.p, pos) > 0.0;
+		}
+	}
+	d.cells[d.p.sec4.z + fluid_shared::TILE_BLOCKS + b] = wet ? 1 : 0;
+}
+
+// Does a tile from cell (x, y) have water in it or within a block of it?
+fn tile_busy(d: &constant fluid_shared::Params, cells: &storage [array; _]u32, x: i32, y: i32) -> b32 {
+	let bw = ((d.size.x + 7) / 8) as i32;
+	let bh = ((d.size.y + 7) / 8) as i32;
+	let k: i32 = 0;
+	for ; k < 16; k += 1 {
+		let bx = (x >> 3) - 1 + (k & 3);
+		let by = (y >> 3) - 1 + (k >> 2);
+		if bx >= 0 && by >= 0 && bx < bw && by < bh && cells[d.sec4.z + fluid_shared::TILE_BLOCKS + ((by * bw + bx) as u32)] != 0 {
+			return true;
+		}
+	}
+	return false;
+}
+
+struct Lists {
+	[[constant(0)]] p:     fluid_shared::Params,
+	[[storage(4)]]  g:     [array; _]f32,
+	[[storage(5)]]  cells: [array; _]u32,
+	[[storage(7)]]  args:  [array; _]u32, // four words a list: workgroups x, y, z for the dispatches over it, 0; the sixth: list 0's and the columns'
+}
+
+// The lists, one a workgroup: a running count of the busy tiles before each (no atomics). The first also flags the
+// tiles and empties their coarse sums (grid_restrict writes the busy ones').
+[[stage(.Compute), workgroup_size(256, 1, 1)]]
+fn grid_lists(d: Lists) with (wg: std::WorkGroup) {
+	let counts: workgroup [array; 256]u32;
+	let w = d.p.size.x;
+	let h = d.p.size.y;
+	let list = wg.id.x;
+	let t = wg.thread.index;
+	let shift: u32 = list >= 3 ? 8 : 0;
+	let tw = tiles_x(w) + (shift > 0 ? 1 : 0);
+	let th = (h + 15) / 16 + (shift > 0 ? 1 : 0);
+	// Every tile in turn, or every second one of a row, the rows starting on alternate ones.
+	let cols = list == 0 ? tw : (tw + 1) / 2;
+	let ty = t / cols;
+	let tx = list == 0 ? t % cols : (t % cols) * 2 + ((ty + ((list - 1) & 1)) & 1);
+	let busy = tx < tw && ty < th && tile_busy(&d.p, &d.cells, (tx * 16) as i32 - shift as i32, (ty * 16) as i32 - shift as i32);
+	let mine: u32 = busy ? 1 : 0;
+	let sum = mine;
+	counts[t] = sum;
+	let step: u32 = 1;
+	workgroup for ; step < 256; step = step << 1 {
+		std::barrier(.Workgroup, .Workgroup, 0x108);
+		let before = counts[t >= step ? t - step : 0];
+		std::barrier(.Workgroup, .Workgroup, 0x108);
+		sum = t >= step ? sum + before : sum;
+		counts[t] = sum;
+	}
+	if busy {
+		d.cells[d.p.sec4.z + fluid_shared::TILE_LISTS + list * 256 + sum - 1] = tx | (ty << 16);
+	}
+	if list == 0 {
+		d.cells[d.p.sec4.z + t] = mine;
+		let k: u32 = 0;
+		for ; k < 5; k += 1 {
+			d.g[d.p.sec4.y + k * 256 + t] = 0.0;
+		}
+	}
+	thread if t == 255 {
+		d.args[list * 4] = sum;
+		d.args[list * 4 + 1] = 1;
+		d.args[list * 4 + 2] = 1;
+		if list == 0 {
+			d.args[20] = sum + (gas(&d.p) ? 0 : tiles_x(w));
+			d.args[21] = 1;
+			d.args[22] = 1;
+		}
+	}
+}
+
+// The tiles at rest: still, walls, and their drops in both of the fill's sections (the passes swap them).
+[[stage(.Compute), workgroup_size(256, 1, 1)]]
+fn grid_rest(d: Grid) with (dispatch: std::Dispatch) {
+	let c = dispatch.thread.id.x;
+	let w = d.p.size.x;
+	thread if c >= d.p.size.z {
+		return;
+	}
+	let x = c % w;
+	let y = c / w;
+	thread if d.cells[d.p.sec4.z + (y / 16) * tiles_x(w) + x / 16] != 0 {
+		return;
+	}
+	let su = y * (w + 1) + x;
+	d.g[d.p.sec.x + su] = 0.0;
+	d.g[d.p.sec2.x + su] = 0.0;
+	d.g[d.p.sec.y + c] = 0.0;
+	d.g[d.p.sec2.y + c] = 0.0;
+	d.g[d.p.sec.w + c] = 0.0;
+	d.g[d.p.sec3.x + c] = 0.0;
+	d.g[d.p.sec3.y + c] = 0.0;
+	d.g[d.p.sec3.x + d.p.size.z + c] = -1.0;
+	d.g[d.p.sec3.y + d.p.size.z + c] = -1.0;
+	d.g[d.p.sec4.x + c] = -1.0;
+	d.g[d.p.sec2.z + c] = d.g[d.p.sec.z + c];
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// What each cell is
+
+// Rock (and the grid's edge) closes water in; a body doesn't: the thin water in a body's wake is air coming in behind
+// it, and the water under a body pushes on it (counting it as water inside water dragged floating bodies under).
+fn rock(kind: u32) -> b32 {
+	return fluid_shared::solid(kind) && kind < fluid_shared::BODY;
+}
+
+// Along row j from column i, one way (step -1 or 1): whether water (or rock) comes before air or a body, through thin
+// water, within 12 cells.
+fn reaches_water(g: &storage [array; _]f32, cells: &storage [array; _]u32, fb: u32, wet: f32, w: u32, h: u32, i: i32, j: i32, step: i32) -> b32 {
+	let k: i32 = 1;
+	for ; k <= 12; k += 1 {
+		let x = i + step * k;
+		let kind = fluid_shared::kind(cells, w, h, x, j);
+		if rock(kind) {
+			return true;
+		}
+		if fluid_shared::solid(kind) {
+			return false;
+		}
+		let f = g[fb + (j as u32) * w + (x as u32)];
+		if f >= wet {
+			return true;
+		}
+		if f < fluid_shared::AIR_FILL {
+			return false;
+		}
+	}
+	return false;
+}
+
+// What each cell is to the pressure, into sec4.x: 1 water (holding wet or more); 2 thin water inside water (water or
+// rock along its row both ways before any air, and no air above it: a falling jet's wake under the surface; or an empty
+// cell shut in by water: a bubble); 0 air, thin water in the open (spray, a jet), the open sky, solids. Thin water
+// inside water was air to the pressure: a hole at 0 that the water round it fell into, while its own faces fell
+// freely. A jet drilled such holes to the floor.
+[[stage(.Compute), workgroup_size(16, 16, 1)]]
+fn grid_classify(d: Grid) with (wg: std::WorkGroup) {
+	let w = d.p.size.x;
+	let h = d.p.size.y;
+	let at = fluid_shared::tile_at(&d.cells, &d.p, 0, wg.id.x) * 16 + wg.thread.id.xy;
+	let i = at.x as i32;
+	let j = at.y as i32;
+	let c = at.y * w + at.x;
+	thread if at.x >= w || at.y >= h {
+		return;
+	}
+	let fb = d.p.sec.z;
+	let wet = d.p.grid.w;
+	let f = d.g[fb + c];
+	let k = d.cells[c];
+	let class = fluid_shared::solid(k) ? -1.0 : 0.0;
+	if !fluid_shared::solid(k) && k != fluid_shared::SKY {
+		if f >= wet {
+			class = 1.0;
+		} else if f >= fluid_shared::AIR_FILL {
+			let up = fluid_shared::kind(&d.cells, w, h, i, j - 1);
+			let covered = j > 0 && (rock(up) || (!fluid_shared::solid(up) && d.g[fb + c - w] >= fluid_shared::AIR_FILL));
+			if covered && reaches_water(&d.g, &d.cells, fb, wet, w, h, i, j, -1) && reaches_water(&d.g, &d.cells, fb, wet, w, h, i, j, 1) {
+				class = 2.0;
+			}
+		} else {
+			// An empty cell with water (or rock) on all four sides: a bubble. It rises (grid_move's settling) rather
+			// than implodes (air at 0 pulling the water round it in).
+			let shut = 0;
+			let q: i32 = 0;
+			for ; q < 4; q += 1 {
+				let ni = i + (q == 0 ? -1 : (q == 1 ? 1 : 0));
+				let nj = j + (q == 2 ? -1 : (q == 3 ? 1 : 0));
+				let nk = fluid_shared::kind(&d.cells, w, h, ni, nj);
+				shut = shut + (rock(nk) || (!fluid_shared::solid(nk) && fluid_shared::fill(&d.g, fb, w, h, ni, nj) >= wet) ? 1 : 0);
+			}
+			class = shut == 4 ? 2.0 : 0.0;
+		}
+	}
+	d.g[d.p.sec4.x + c] = class;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Velocities, and the hydrostatic pressure
+
+fn advect(p: &constant fluid_shared::Params, g: &storage [array; _]f32, cells: &storage [array; _]u32, is_u: b32, x: u32, y: u32) {
+	let w = p.size.x;
+	let h = p.size.y;
+	let f = face_of(is_u, x, y, w);
+	let dt = p.step.x;
+	let top = p.step.w;
+	let fb = p.sec.z;
+	let bu = p.sec.x;
+	let bv = p.sec.y;
+	let ka = fluid_shared::kind(cells, w, h, f.ai, f.aj);
+	let kc = fluid_shared::kind(cells, w, h, f.i, f.j);
+	let edge = (f.is_u && (f.i == 0 || f.i == w as i32)) || (!f.is_u && (f.j == 0 || f.j == h as i32));
+	let wall = fluid_shared::class(g, p, w, h, f.ai, f.aj) < 0.0 || fluid_shared::class(g, p, w, h, f.i, f.j) < 0.0 || edge;
+	let wet = std::max(fluid_shared::fill(g, fb, w, h, f.ai, f.aj), fluid_shared::fill(g, fb, w, h, f.i, f.j)) > 0.001;
+	let base = f.is_u ? bu : bv;
+	let stride = f.is_u ? w + 1 : w;
+	let pos = f.is_u ? f32x2 { f.i as f32, f.j as f32 + 0.5 } : f32x2 { f.i as f32 + 0.5, f.j as f32 };
+	let out = 0.0;
+	if wall {
+		out = f.is_u || edge ? 0.0 : fluid_shared::vent_v(ka, kc, p.gas3.w);
+	} else {
+		if wet {
+			let mid = pos - 0.5 * dt * fluid_shared::velocity(g, bu, bv, w, h, pos);
+			let back = pos - dt * fluid_shared::velocity(g, bu, bv, w, h, mid);
+			out = f.is_u ? fluid_shared::sample_u(g, bu, w, h, back) : fluid_shared::sample_v(g, bv, w, h, back);
+			// Thin water (a jet, spray) running into water: the face carries both sides' water, so it moves at their
+			// momentum's speed, not the thin side's (the water's own: the face beyond it). The pressure took the jet's
+			// full speed as a whole cell of water arriving and drove the pool down like a piston: a jet dug a funnel
+			// to the floor.
+			let la = fluid_shared::liquid(g, p, w, h, f.ai, f.aj);
+			let lc = fluid_shared::liquid(g, p, w, h, f.i, f.j);
+			if la != lc && (la ? out < 0.0 : out > 0.0) {
+				let ft = std::min(fluid_shared::fill(g, fb, w, h, la ? f.i : f.ai, la ? f.j : f.aj), 1.0);
+				let fl = std::min(fluid_shared::fill(g, fb, w, h, la ? f.ai : f.i, la ? f.aj : f.j), 1.0);
+				let k = lc ? 1 : -1; // the face beyond the water, one further along
+				let inner = f.is_u ? g[bu + (f.j as u32) * (w + 1) + ((f.i + k) as u32)] : g[bv + ((f.j + k) as u32) * w + (f.i as u32)];
+				out = (ft * out + fl * inner) / std::max(ft + fl, 1e-4);
+			}
+			if !f.is_u {
+				out = out + p.step.y * dt;
+			}
+		} else {
+			// Air: the mean of the neighbouring faces, fading (water entering it brings a velocity that fits). Beside
+			// water, of those that touch it: grid_move runs more than once on these velocities, and the water's front
+			// must leave the cell it has just entered as fast as it came.
+			let sum = 0.0;
+			let wet_sum = 0.0;
+			let wets = 0.0;
+			let q: u32 = 0;
+			for ; q < 4; q += 1 {
+				let ni = std::clamp(f.i + (q == 0 ? -1 : (q == 1 ? 1 : 0)), 0, (stride - 1) as i32);
+				let nj = std::clamp(f.j + (q == 2 ? -1 : (q == 3 ? 1 : 0)), 0, (f.is_u ? h - 1 : h) as i32);
+				let v = g[base + (nj as u32) * stride + (ni as u32)];
+				sum = sum + v;
+				if std::max(fluid_shared::fill(g, fb, w, h, f.is_u ? ni - 1 : ni, f.is_u ? nj : nj - 1), fluid_shared::fill(g, fb, w, h, ni, nj)) > 0.001 {
+					wet_sum = wet_sum + v;
+					wets = wets + 1.0;
+				}
+			}
+			out = wets > 0.0 ? wet_sum / wets : sum * 0.25 * 0.995;
+		}
+		out = std::clamp(steer(p, pos, out, f.is_u ? 0 : 1), -top, top);
+	}
+	g[(f.is_u ? p.sec2.x : p.sec2.y) + f.s] = out;
+}
+
+// Along row j from column x (both ways, nearest first, through water and bodies): how much water lay above row j last
+// substep in the first column open to the air; -1 if none within reach. Water under a body is as deep as the water
+// beside it. (Each such cell climbed every column it passed, to look for itself: half of what the water cost on Intel.)
+fn surface_depth(g: &storage [array; _]f32, cells: &storage [array; _]u32, w: i32, cb: u32, depths: u32, x: u32, j: u32) -> f32 {
+	let go_left = true;
+	let go_right = true;
+	let k: i32 = 1;
+	for ; k < 96 && (go_left || go_right); k += 1 {
+		let side: i32 = 0;
+		for ; side < 2; side += 1 {
+			if side == 0 ? go_left : go_right {
+				let xi = x as i32 + (side == 0 ? -k : k);
+				let inside = xi >= 0 && xi < w;
+				let o = inside ? j * (w as u32) + (xi as u32) : 0;
+				let water = inside && g[cb + o] > 0.5;
+				if water && g[depths + o] >= 0.0 {
+					return g[depths + o];
+				}
+				if !water && !(inside && cells[o] >= fluid_shared::BODY) { // water seeps round a body
+					if side == 0 {
+						go_left = false;
+					} else {
+						go_right = false;
+					}
+				}
+			}
+		}
+	}
+	return -1.0;
+}
+
+// What a cell adds to the hydrostatic pressure below it, and what it starts there.
+struct Weight {
+	own:   f32, // its own share, in cells of water
+	start: f32, // what lies above it that its column doesn't show (it is right under a solid)
+	head:  u32, // 1 air, 2 a solid: what is below starts again; 0 water
+	water: b32,
+}
+
+fn weigh(g: &storage [array; _]f32, cells: &storage [array; _]u32, p: &constant fluid_shared::Params, x: u32, j: u32) -> Weight {
+	let w = p.size.x;
+	let cb = p.sec4.x;
+	let c = j * w + x;
+	let class = g[cb + c];
+	let f = g[p.sec.z + c];
+	if class < 0.0 {
+		return Weight { 0.0, 0.0, 2, false };
+	}
+	if class < 0.5 {
+		// Thin water weighs what it holds, water (and the pockets in it) 1. Gravity adds g dt to every face in water
+		// whatever the cells hold, so this is what cancels it exactly: water weighing its fill (0.98, say) left g dt / 50
+		// a substep for the solve, which tiles of a few passes don't converge on (light_game: columns of air on the tiles'
+		// seams).
+		let air = f < fluid_shared::AIR_FILL;
+		return Weight { air ? 0.0 : f, 0.0, air ? 1 : 0, false };
+	}
+	if j > 0 && g[cb + c - w] >= 0.0 {
+		return Weight { 1.0, 0.0, 0, true };
+	}
+	// Water right under a solid (a body floating, an overhang; the grid's top counts) has no surface above it: still
+	// water connected to it has the same pressure at the same height, so it is as deep as the nearest column along
+	// this row that is open to the surface. Failing that, as deep as the water beside it was last substep.
+	let start = surface_depth(g, cells, w as i32, cb, p.sec3.y + p.size.z, x, j);
+	let scale = p.step.y * p.step.x;
+	if start < 0.0 && scale > 0.0 {
+		let sum = 0.0;
+		let n = 0.0;
+		let k: i32 = -1;
+		for ; k <= 1; k += 2 {
+			let xi = x as i32 + k;
+			if xi >= 0 && xi < w as i32 {
+				let o = j * w + (xi as u32);
+				if g[cb + o] > 0.5 {
+					sum = sum + g[p.sec3.y + o] / scale - 0.5;
+					n = n + 1.0;
+				}
+			}
+		}
+		start = n > 0.0 ? sum / n : 0.0;
+	}
+	return Weight { 1.0, std::max(start, 0.0), 0, true };
+}
+
+// The first workgroups take the hydrostatic pressure (water only), 16 columns each; the rest a tile's faces each. Both
+// read the fill and the faces and write sections the other doesn't read.
+// A column is cut into 16 runs of rows, a thread each: it sums its run, the sums are handed down the column (4 steps),
+// and it goes through its run again from what lies above. (A workgroup a column, a thread a row, was 16 times the
+// workgroups with twice the barriers.)
+[[stage(.Compute), workgroup_size(16, 16, 1)]]
+fn grid_advect(d: Grid) with (wg: std::WorkGroup) {
+	let sums: workgroup [array; 256]f32;
+	let heads: workgroup [array; 256]u32;
+	let w = d.p.size.x;
+	let h = d.p.size.y;
+	let columns = gas(&d.p) ? 0 : tiles_x(w);
+	workgroup if wg.id.x >= columns {
+		let at = fluid_shared::tile_at(&d.cells, &d.p, 0, wg.id.x - columns) * 16 + wg.thread.id.xy;
+		if at.x < w && at.y < h {
+			advect(&d.p, &d.g, &d.cells, true, at.x, at.y);
+			advect(&d.p, &d.g, &d.cells, false, at.x, at.y);
+		}
+		return;
+	}
+	let x = wg.id.x * 16 + wg.thread.id.x;
+	let run = (h + 15) / 16; // at most 16: the cave is at most 256 tall
+	let j0 = wg.thread.id.y * run;
+	let rows = x < w && j0 < h ? std::min(run, h - j0) : 0;
+	let t = wg.thread.index;
+	// What lies in the run since its last head, and that head (0: none).
+	let sum = 0.0;
+	let head: u32 = 0;
+	let i: u32 = 0;
+	for ; i < rows; i += 1 {
+		let m = weigh(&d.g, &d.cells, &d.p, x, j0 + i);
+		sum = m.head != 0 ? 0.0 : sum + m.own + m.start;
+		head = m.head != 0 ? m.head : head;
+	}
+	sums[t] = sum;
+	heads[t] = head;
+	let step: u32 = 16;
+	workgroup for ; step < 256; step = step << 1 {
+		std::barrier(.Workgroup, .Workgroup, 0x108);
+		let has = t >= step;
+		let sp = sums[has ? t - step : 0];
+		let hp = heads[has ? t - step : 0];
+		std::barrier(.Workgroup, .Workgroup, 0x108);
+		let take = has && head == 0;
+		sum = take ? sum + sp : sum;
+		head = take ? hp : head;
+		sums[t] = sum;
+		heads[t] = head;
+	}
+	std::barrier(.Workgroup, .Workgroup, 0x108);
+	sum = t >= 16 ? sums[std::max(t, 16) - 16] : 0.0;
+	head = t >= 16 ? heads[std::max(t, 16) - 16] : 0;
+	let scale = d.p.step.y * d.p.step.x; // the pressure holds dt, as the solve's does
+	i = 0;
+	for ; i < rows; i += 1 {
+		let m = weigh(&d.g, &d.cells, &d.p, x, j0 + i);
+		let c = (j0 + i) * w + x;
+		head = m.head != 0 ? m.head : head; // what its water is under: 1 air, else something solid
+		let above = sum + m.start;
+		d.g[d.p.sec3.x + c] = m.water ? (above + 0.5) * scale : 0.0;
+		d.g[d.p.sec3.x + d.p.size.z + c] = m.water && head == 1 ? above : -1.0; // for surface_depth, next substep
+		sum = m.head != 0 ? 0.0 : above + m.own;
+	}
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Divergence, pressure, projection
+
+// The hydrostatic pressure in a cell: 0 unless it is water (grid_advect writes it so), none in gas.
+fn hydro(g: &storage [array; _]f32, p: &constant fluid_shared::Params, w: u32, h: u32, i: i32, j: i32) -> f32 {
+	return fluid_shared::fill(g, p.sec3.x, w, h, i, j);
+}
+
+// A face's velocity with the hydrostatic push off it (where it has solids on neither side).
+fn pushed(g: &storage [array; _]f32, p: &constant fluid_shared::Params, w: u32, h: u32, is_u: b32, i: i32, j: i32) -> f32 {
+	let ai = is_u ? i - 1 : i;
+	let aj = is_u ? j : j - 1;
+	let v = g[is_u ? p.sec.x + (j as u32) * (w + 1) + (i as u32) : p.sec.y + (j as u32) * w + (i as u32)];
+	if fluid_shared::class(g, p, w, h, ai, aj) < 0.0 || fluid_shared::class(g, p, w, h, i, j) < 0.0 {
+		return v;
+	}
+	// Not clamped: grid_project takes the same differences off, and a clamp here alone left the two disagreeing (what the
+	// solve then thought was free of divergence squeezed cells to ten times full).
+	return v - (hydro(g, p, w, h, i, j) - hydro(g, p, w, h, ai, aj));
+}
+
+// A little of every cell's pressure leaks: the equations are (A + LEAK) p = b, as if water gave by a thousandth. Water shut
+// in by rock and bodies has no air to hold its pressure, so without it they had no solution: the pressure drifted until
+// floats had no digits left for the differences the faces take (the harbour reached 1e15). With it they
+// always have one, and whatever the solve stops at is bounded by b (Ek/Fluid.lean, pressure_bounded).
+const LEAK: f32 = 0.001;
+
+// How much a water cell's faces let out once the hydrostatic push is off them, less a push for a cell holding more
+// than 1: the solve's right-hand side. The push is at most MOST_OUT of a cell a substep: a body dropping in can leave
+// dozens of cells' water in one, and all of it at once was an explosion.
+const MOST_OUT: f32 = 0.25;
+
+fn divergence(g: &storage [array; _]f32, p: &constant fluid_shared::Params, w: u32, h: u32, i: i32, j: i32) -> f32 {
+	let f = g[p.sec.z + (j as u32) * w + (i as u32)];
+	let ul = pushed(g, p, w, h, true, i, j);
+	let ur = pushed(g, p, w, h, true, i + 1, j);
+	let vt = pushed(g, p, w, h, false, i, j);
+	let vb = pushed(g, p, w, h, false, i, j + 1);
+	return (ur - ul) + (vb - vt) - std::min(p.grid.y * std::max(f - 1.0, 0.0), MOST_OUT) / p.step.x;
+}
+
+// Red-black SOR in a 16 x 16 tile (the workgroup), its one-cell border read once and held: 8 sweeps of both colours.
+// The tiles are coloured too, like a chessboard, and a dispatch does one colour (a list of those with water): no tile's border changes while
+// it works, so the whole pass is a sequence of single-cell relaxations, each of which lowers the energy below whatever
+// omega is in (0, 2) (Ek/Fluid.lean, relax_lowers). Every tile at once read borders its neighbours were writing: other
+// pixels on every run, and with a large omega the passes fed each other until the cave blew up.
+// The tiles start tiles.y cells before the grid's corner (0, or 8 for the shifted passes), so the borders move.
+// What comes before a pass is done as it loads (tiles.z), not in dispatches of its own: the warm start's scale before
+// the first, the coarse grid's corrections before the second. A tile's border belongs to tiles of the other colour: for
+// the first colour it is still as it was, for the second it is done.
+const PRE_SCALE: u32 = 1;
+const PRE_COARSE: u32 = 2;
+const PRE_BORDER: u32 = 4; // the border too: the first colour
+
+fn before_pass(g: &storage [array; _]f32, p: &constant fluid_shared::Params, v: f32, x: i32, y: i32) -> f32 {
+	let out = (p.tiles.z & PRE_SCALE) != 0 ? v * g[p.sec4.y + COARSE_K] : v;
+	if (p.tiles.z & PRE_COARSE) != 0 {
+		out = out + g[p.sec4.y + COARSE_E + ((y >> 4) as u32) * tiles_x(p.size.x) + ((x >> 4) as u32)];
+	}
+	return out;
+}
+
+[[stage(.Compute), workgroup_size(16, 16, 1)]]
+fn grid_pressure(d: Grid) with (wg: std::WorkGroup) {
+	let ps: workgroup [array; 324]f32;   // 18 x 18: the tile and its border
+	let wets: workgroup [array; 324]u32; // 1: water (an unknown); 2: open (counts towards the neighbours, at 0); 0: solid
+	let w = d.p.size.x;
+	let h = d.p.size.y;
+	let tile = fluid_shared::tile_at(&d.cells, &d.p, d.p.tiles.x, wg.id.x);
+	let ox = (tile.x * 16) as i32 - d.p.tiles.y as i32;
+	let oy = (tile.y * 16) as i32 - d.p.tiles.y as i32;
+	let t = wg.thread.index;
+	// Load the 324 cells, two rounds of 256 threads.
+	let r: u32 = 0;
+	workgroup for ; r < 2; r += 1 {
+		let k = t + r * 256;
+		let kk = std::min(k, 323);
+		let x = ox - 1 + (kk % 18) as i32;
+		let y = oy - 1 + (kk / 18) as i32;
+		let in_grid = x >= 0 && y >= 0 && x < w as i32 && y < h as i32;
+		let c = in_grid ? (y as u32) * w + (x as u32) : 0;
+		let class = in_grid ? d.g[d.p.sec4.x + c] : -1.0;
+		let water = class > 0.5;
+		let border = x < ox || y < oy || x >= ox + 16 || y >= oy + 16;
+		let v = water ? d.g[d.p.sec.w + c] : 0.0;
+		if water && (!border || (d.p.tiles.z & PRE_BORDER) != 0) {
+			v = before_pass(&d.g, &d.p, v, x, y);
+		}
+		thread if k < 324 {
+			ps[kk] = v;
+			wets[kk] = water ? 1 : (class < 0.0 ? 0 : 2);
+		}
+	}
+	std::barrier(.Workgroup, .Workgroup, 0x108);
+	let lx = wg.thread.id.x;
+	let ly = wg.thread.id.y;
+	let me = (ly + 1) * 18 + lx + 1;
+	let gx = ox + lx as i32;
+	let gy = oy + ly as i32;
+	let in_grid = gx >= 0 && gy >= 0 && gx < w as i32 && gy < h as i32;
+	let mine = wets[me] == 1 && in_grid;
+	let gc = in_grid ? (gy as u32) * w + (gx as u32) : 0;
+	let rhs = mine ? d.g[d.p.sec2.w + gc] : 0.0; // grid_rhs's
+	// Open neighbours (water or air: air's pressure is 0).
+	let open = 0.0;
+	let q: u32 = 0;
+	for ; q < 4; q += 1 {
+		let n = q == 0 ? me - 1 : (q == 1 ? me + 1 : (q == 2 ? me - 18 : me + 18));
+		open = open + (wets[n] != 0 ? 1.0 : 0.0);
+	}
+	let omega = d.p.grid.x;
+	let colour = ((gx + gy) & 1) as u32;
+	let sweep: u32 = 0;
+	workgroup for ; sweep < 16; sweep += 1 {
+		let now = mine && open > 0.0 && colour == (sweep & 1);
+		let sum = ps[me - 1] + ps[me + 1] + ps[me - 18] + ps[me + 18];
+		let old = ps[me];
+		let target = (sum - rhs) / (std::max(open, 1.0) + LEAK);
+		let next = now ? old + omega * (target - old) : old;
+		std::barrier(.Workgroup, .Workgroup, 0x108);
+		ps[me] = next;
+		std::barrier(.Workgroup, .Workgroup, 0x108);
+	}
+	// 0 where there is no water: what gets wet next starts from nothing.
+	thread if in_grid {
+		d.g[d.p.sec.w + gc] = ps[me];
+	}
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The coarse correction: the tiles' SOR doesn't carry anything far (16 half-sweeps reach 16 cells), so errors as wide as
+// the pool stayed: they squeezed the water, the push back from overfull cells (volume_fix) answered a substep late, and
+// the two fed each other until the harbour blew up (with or without bodies; the old 20 global SOR sweeps too, only
+// later). Each 16 x 16 tile is one cell of a coarse grid. The coarse equations are the fine ones summed over each tile
+// (Galerkin: A_c = P^T A P, P a tile's cells all moved by one value): a tile's diagonal is the faces from its water to
+// air or to other tiles' water, its links the water-water faces between tiles, its right-hand side the residual summed.
+// One workgroup solves it and the next pass of grid_pressure adds each tile's value to its water. It starts from nothing and relaxes the
+// same way, so it only lowers the fine grid's energy as well (Ek/Fluid.lean, coarse_lowers).
+//
+// Why energy: half the faces' speeds squared after the projection is what it was before plus J(p) = p.Ap / 2 - b.p
+// (Ek/Fluid.lean, projection_energy) and what pushes overfull cells apart. Every step here lowers J, so if the solve
+// starts with J <= 0 the pressure adds no motion but that push, converged or not (projection_adds_nothing). From p = 0
+// that holds; last substep's pressure, a far better guess, may have J > 0 when the water has changed since (a splash, a
+// body): grid_rhs and grid_scale find how much of it to keep (warm_start).
+
+const COARSE_R: u32 = 0;
+const COARSE_D: u32 = 256;
+const COARSE_WR: u32 = 512;
+const COARSE_WD: u32 = 768;
+const COARSE_E: u32 = 1024; // a value a tile, added to its water
+const COARSE_K: u32 = 1280; // what the pressure is multiplied by first
+
+fn tiles_x(w: u32) -> u32 {
+	return (w + 15) / 16;
+}
+
+// Per tile: the residual summed over its water, its diagonal, and its links right and down.
+[[stage(.Compute), workgroup_size(16, 16, 1)]]
+fn grid_restrict(d: Grid) with (wg: std::WorkGroup) {
+	let sums: workgroup [array; 256]f32x4;
+	let w = d.p.size.x;
+	let h = d.p.size.y;
+	let at = fluid_shared::tile_at(&d.cells, &d.p, 0, wg.id.x);
+	let x = (at.x * 16 + wg.thread.id.x) as i32;
+	let y = (at.y * 16 + wg.thread.id.y) as i32;
+	let t = wg.thread.index;
+	let acc = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	if fluid_shared::liquid(&d.g, &d.p, w, h, x, y) {
+		let pb = d.p.sec.w;
+		let me = d.g[pb + (y as u32) * w + (x as u32)];
+		let ap = LEAK * me; // (A p) here: open neighbours times p, less the water neighbours' p, and the leak
+		acc.y = LEAK;
+		let q: u32 = 0;
+		for ; q < 4; q += 1 {
+			let nx = x + (q == 0 ? -1 : (q == 1 ? 1 : 0));
+			let ny = y + (q == 2 ? -1 : (q == 3 ? 1 : 0));
+			let class = fluid_shared::class(&d.g, &d.p, w, h, nx, ny);
+			if class >= 0.0 {
+				ap = ap + me;
+				let outside = (nx >> 4) != (x >> 4) || (ny >> 4) != (y >> 4);
+				if class > 0.5 {
+					ap = ap - d.g[pb + (ny as u32) * w + (nx as u32)];
+					if outside {
+						acc.y = acc.y + 1.0;
+						acc.z = acc.z + (q == 1 ? 1.0 : 0.0);
+						acc.w = acc.w + (q == 3 ? 1.0 : 0.0);
+					}
+				} else {
+					acc.y = acc.y + 1.0; // air: held at 0
+				}
+			}
+		}
+		acc.x = -d.g[d.p.sec2.w + (y as u32) * w + (x as u32)] - ap;
+	}
+	sums[t] = acc;
+	let step: u32 = 128;
+	workgroup for ; step > 0; step = step >> 1 {
+		std::barrier(.Workgroup, .Workgroup, 0x108);
+		let mine = sums[t];
+		let other = sums[std::min(t + step, 255)];
+		std::barrier(.Workgroup, .Workgroup, 0x108);
+		if t < step {
+			sums[t] = mine + other;
+		}
+	}
+	std::barrier(.Workgroup, .Workgroup, 0x108);
+	thread if t == 0 {
+		let total = sums[0];
+		let tile = at.y * tiles_x(w) + at.x;
+		let base = d.p.sec4.y;
+		d.g[base + COARSE_R + tile] = total.x;
+		d.g[base + COARSE_D + tile] = total.y;
+		d.g[base + COARSE_WR + tile] = total.z;
+		d.g[base + COARSE_WD + tile] = total.w;
+	}
+}
+
+// The coarse grid (at most 256 tiles) in one workgroup: red-black SOR from zero, COARSE_SWEEPS half-sweeps (what is left
+// after 24 sweeps of both colours on 20 x 12 is far below what the fine passes leave).
+const COARSE_SWEEPS: u32 = 48;
+[[stage(.Compute), workgroup_size(256, 1, 1)]]
+fn grid_coarse(d: Grid) with (wg: std::WorkGroup) {
+	let es: workgroup [array; 256]f32;
+	let w = d.p.size.x;
+	let h = d.p.size.y;
+	let tx = tiles_x(w);
+	let ty = (h + 15) / 16;
+	let t = wg.thread.index;
+	let inside = t < tx * ty;
+	let base = d.p.sec4.y;
+	let cx = t % tx;
+	let cy = t / tx;
+	let r = inside ? d.g[base + COARSE_R + t] : 0.0;
+	let dg = inside ? std::max(d.g[base + COARSE_D + t], LEAK) : 1.0;
+	let wl = inside && cx > 0 ? d.g[base + COARSE_WR + t - 1] : 0.0;
+	let wr = inside && cx + 1 < tx ? d.g[base + COARSE_WR + t] : 0.0;
+	let wu = inside && cy > 0 ? d.g[base + COARSE_WD + t - tx] : 0.0;
+	let wd = inside && cy + 1 < ty ? d.g[base + COARSE_WD + t] : 0.0;
+	let il = t > 0 ? t - 1 : 0;
+	let ir = std::min(t + 1, 255);
+	let iu = t >= tx ? t - tx : 0;
+	let id = std::min(t + tx, 255);
+	let colour = (cx + cy) & 1;
+	es[t] = 0.0;
+	let sweep: u32 = 0;
+	workgroup for ; sweep < COARSE_SWEEPS; sweep += 1 {
+		std::barrier(.Workgroup, .Workgroup, 0x108);
+		let old = es[t];
+		let sum = wl * es[il] + wr * es[ir] + wu * es[iu] + wd * es[id];
+		let next = inside && colour == (sweep & 1) ? old + 1.6 * ((r + sum) / dg - old) : old;
+		std::barrier(.Workgroup, .Workgroup, 0x108);
+		es[t] = next;
+	}
+	std::barrier(.Workgroup, .Workgroup, 0x108);
+	thread if inside {
+		d.g[base + COARSE_E + t] = es[t];
+	}
+}
+
+// The right-hand side (the divergence, once for every pass), and the warm start, 1: per tile, b.p and p.Ap of last
+// substep's pressure (b: minus the divergence).
+[[stage(.Compute), workgroup_size(16, 16, 1)]]
+fn grid_rhs(d: Grid) with (wg: std::WorkGroup) {
+	let sums: workgroup [array; 256]f32x2;
+	let w = d.p.size.x;
+	let h = d.p.size.y;
+	let at = fluid_shared::tile_at(&d.cells, &d.p, 0, wg.id.x);
+	let x = (at.x * 16 + wg.thread.id.x) as i32;
+	let y = (at.y * 16 + wg.thread.id.y) as i32;
+	let t = wg.thread.index;
+	let acc = f32x2 { 0.0, 0.0 };
+	if fluid_shared::liquid(&d.g, &d.p, w, h, x, y) {
+		let pb = d.p.sec.w;
+		let me = d.g[pb + (y as u32) * w + (x as u32)];
+		let ap = LEAK * me;
+		let q: u32 = 0;
+		for ; q < 4; q += 1 {
+			let nx = x + (q == 0 ? -1 : (q == 1 ? 1 : 0));
+			let ny = y + (q == 2 ? -1 : (q == 3 ? 1 : 0));
+			let class = fluid_shared::class(&d.g, &d.p, w, h, nx, ny);
+			if class >= 0.0 {
+				ap = ap + me;
+				if class > 0.5 {
+					ap = ap - d.g[pb + (ny as u32) * w + (nx as u32)];
+				}
+			}
+		}
+		let rhs = divergence(&d.g, &d.p, w, h, x, y);
+		d.g[d.p.sec2.w + (y as u32) * w + (x as u32)] = rhs;
+		acc = f32x2 { -rhs * me, ap * me };
+	}
+	sums[t] = acc;
+	let step: u32 = 128;
+	workgroup for ; step > 0; step = step >> 1 {
+		std::barrier(.Workgroup, .Workgroup, 0x108);
+		let mine = sums[t];
+		let other = sums[std::min(t + step, 255)];
+		std::barrier(.Workgroup, .Workgroup, 0x108);
+		if t < step {
+			sums[t] = mine + other;
+		}
+	}
+	std::barrier(.Workgroup, .Workgroup, 0x108);
+	thread if t == 0 {
+		let total = sums[0];
+		let tile = at.y * tiles_x(w) + at.x;
+		d.g[d.p.sec4.y + COARSE_R + tile] = total.x;
+		d.g[d.p.sec4.y + COARSE_D + tile] = total.y;
+	}
+}
+
+// The warm start, 2: along k p the energy is k²(p.Ap) / 2 - k(b.p), least at k = b.p / p.Ap. At most all of it: anywhere
+// between nothing and the least the energy is at most 0.
+[[stage(.Compute), workgroup_size(256, 1, 1)]]
+fn grid_scale(d: Grid) with (wg: std::WorkGroup) {
+	let sums: workgroup [array; 256]f32x2;
+	let base = d.p.sec4.y;
+	let t = wg.thread.index;
+	sums[t] = f32x2 { d.g[base + COARSE_R + t], d.g[base + COARSE_D + t] }; // tiles at rest: 0 (grid_lists)
+	let step: u32 = 128;
+	workgroup for ; step > 0; step = step >> 1 {
+		std::barrier(.Workgroup, .Workgroup, 0x108);
+		let mine = sums[t];
+		let other = sums[std::min(t + step, 255)];
+		std::barrier(.Workgroup, .Workgroup, 0x108);
+		if t < step {
+			sums[t] = mine + other;
+		}
+	}
+	std::barrier(.Workgroup, .Workgroup, 0x108);
+	thread if t == 0 {
+		let bp = sums[0].x;
+		let pap = sums[0].y;
+		d.g[base + COARSE_K] = pap > 1e-9 && bp > 0.0 ? std::min(bp / pap, 1.0) : 0.0;
+	}
+}
+
+fn project(p: &constant fluid_shared::Params, g: &storage [array; _]f32, cells: &storage [array; _]u32, is_u: b32, x: u32, y: u32) {
+	let w = p.size.x;
+	let h = p.size.y;
+	let f = face_of(is_u, x, y, w);
+	let at = (is_u ? p.sec.x : p.sec.y) + f.s;
+	let ca = fluid_shared::class(g, p, w, h, f.ai, f.aj);
+	let cc = fluid_shared::class(g, p, w, h, f.i, f.j);
+	if ca < 0.0 || cc < 0.0 {
+		g[at] = is_u ? 0.0 : fluid_shared::vent_v(fluid_shared::kind(cells, w, h, f.ai, f.aj), fluid_shared::kind(cells, w, h, f.i, f.j), p.gas3.w);
+	} else if ca > 0.5 || cc > 0.5 {
+		// Both pressures are 0 in air.
+		let pa = ca > 0.5 ? g[p.sec.w + (f.aj as u32) * w + (f.ai as u32)] + hydro(g, p, w, h, f.ai, f.aj) : 0.0;
+		let pc = cc > 0.5 ? g[p.sec.w + (f.j as u32) * w + (f.i as u32)] + hydro(g, p, w, h, f.i, f.j) : 0.0;
+		g[at] = std::clamp(g[at] - (pc - pa), -p.step.w, p.step.w);
+	}
+}
+
+[[stage(.Compute), workgroup_size(16, 16, 1)]]
+fn grid_project(d: Grid) with (wg: std::WorkGroup) {
+	let at = fluid_shared::tile_at(&d.cells, &d.p, 0, wg.id.x) * 16 + wg.thread.id.xy;
+	thread if at.x < d.p.size.x && at.y < d.p.size.y {
+		project(&d.p, &d.g, &d.cells, true, at.x, at.y);
+		project(&d.p, &d.g, &d.cells, false, at.x, at.y);
+	}
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Moving the water
+
+// How fast a cell's water leaves through its faces (volume a second, per unit of fill). A face at a solid, a body or a
+// tile at rest is still (grid_project), so none goes into them: water goes round a body.
+fn out_rate(g: &storage [array; _]f32, p: &constant fluid_shared::Params, w: u32, h: u32, i: u32, j: u32) -> f32 {
+	let su = p.sec.x + j * (w + 1) + i;
+	let sv = p.sec.y + j * w + i;
+	let c = p.sec.z + j * w + i;
+	// Inside the grid's edge, whose faces are 0: any cell will do there.
+	let right = g[c + (i + 1 < w ? 1 : 0)];
+	let left = g[c - (i > 0 ? 1 : 0)];
+	let below = g[c + (j + 1 < h ? w : 0)];
+	let above = g[c - (j > 0 ? w : 0)];
+	return std::max(g[su + 1], 0.0) * room_for(right) + std::max(-g[su], 0.0) * room_for(left) +
+	       std::max(g[sv + w], 0.0) * room_for(below) + std::max(-g[sv], 0.0) * room_for(above);
+}
+
+// How much of a flow a cell takes: all of it until it is a quarter overfull, none when it holds two cells' water. Both
+// sides of a face work it out from the same fill, so the volume is still kept. (The velocities are free of divergence
+// only as far as the solve got, and grid_move runs on them more than once: water shaken hard piled 93 cells' in one.)
+fn room_for(f: f32) -> f32 {
+	return std::saturate((2.0 - f) / 0.75);
+}
+
+// What flows from the cell above (a) down into the one below it (c), both open: thin water sinking into room below it
+// where c rests on something, less an overfull c's extra going up into room in a. (Proved never to leave a cell below
+// empty, and to keep the volume, in tools/verify/Ek/Fluid.lean.)
+fn settle(fa: f32, fc: f32, c_rests: b32, rate: f32) -> f32 {
+	let down = c_rests ? std::min(fa, std::max(1.0 - fc, 0.0)) : 0.0;
+	let up = std::min(std::max(fc - 1.0, 0.0), std::max(1.0 - fa, 0.0));
+	return rate * (down - up);
+}
+
+// Moving the water: a 16 x 16 tile a workgroup, in workgroup memory.
+//   1. how fast each cell's water leaves through its faces (into open cells), x dt: on the tile and 2 cells round it
+//      (no cell gives more than it has: given = fill x min(rate dt, 1), and what it gives is split by that limit)
+//   2. the fill moved by upwind fluxes across faces (none into or out of solids), so the volume is kept exactly: on the
+//      tile, the row above it and two below
+//   3. settling: thin water sinks into room below it where it rests on something (a solid below, a cell below that is
+//      full, or it is a pocket in water: air rises); overfull water gives its extra up
+//   4. new water from the mouse and the pipe
+[[stage(.Compute), workgroup_size(16, 16, 1)]]
+fn grid_move(d: Grid) with (wg: std::WorkGroup) {
+	let rates: workgroup [array; 378]f32; // 18 x 21: x from -1, y from -2
+	let walls: workgroup [array; 378]u32;
+	let fills: workgroup [array; 304]f32; // 16 x 19: y from -1
+	let w = d.p.size.x;
+	let h = d.p.size.y;
+	let dt = d.p.step.x;
+	let fb = d.p.sec.z;
+	let tile = fluid_shared::tile_at(&d.cells, &d.p, 0, wg.id.x);
+	let ox = (tile.x * 16) as i32;
+	let oy = (tile.y * 16) as i32;
+	let t = wg.thread.index;
+	let r: u32 = 0;
+	workgroup for ; r < 2; r += 1 {
+		let k = t + r * 256;
+		let kk = std::min(k, 377);
+		let x = ox - 1 + (kk % 18) as i32;
+		let y = oy - 2 + (kk / 18) as i32;
+		let in_grid = x >= 0 && y >= 0 && x < w as i32 && y < h as i32;
+		let xc = std::clamp(x, 0, w as i32 - 1) as u32;
+		let yc = std::clamp(y, 0, h as i32 - 1) as u32;
+		let wall = fluid_shared::class(&d.g, &d.p, w, h, x, y) < 0.0;
+		let rate = in_grid && !wall ? out_rate(&d.g, &d.p, w, h, xc, yc) * dt : 0.0;
+		thread if k < 378 {
+			rates[kk] = rate;
+			walls[kk] = wall ? 1 : 0;
+		}
+	}
+	std::barrier(.Workgroup, .Workgroup, 0x108);
+	r = 0;
+	workgroup for ; r < 2; r += 1 {
+		let k = t + r * 256;
+		let kk = std::min(k, 303);
+		let lx = (kk % 16) as i32;
+		let ly = (kk / 16) as i32 - 1;
+		let x = ox + lx;
+		let y = oy + ly;
+		let li = ((ly + 2) * 18 + lx + 1) as u32;
+		let in_grid = x >= 0 && y >= 0 && x < w as i32 && y < h as i32;
+		let xc = std::clamp(x, 0, w as i32 - 1) as u32;
+		let yc = std::clamp(y, 0, h as i32 - 1) as u32;
+		let c = yc * w + xc;
+		let f = d.g[fb + c];
+		let su = d.p.sec.x + yc * (w + 1) + xc;
+		let sv = d.p.sec.y + yc * w + xc;
+		// What it gives, then what it gets from each side whose flow comes in (split by that side's limit).
+		let next = f - f * std::min(rates[li], 1.0);
+		let room = dt * room_for(f);
+		let ul = d.g[su];
+		let ur = d.g[su + 1];
+		let vt = d.g[sv];
+		let vb = d.g[sv + w];
+		if ul > 0.0 && walls[li - 1] == 0 {
+			next = next + d.g[fb + c - 1] * room * ul / std::max(rates[li - 1], 1.0);
+		}
+		if ur < 0.0 && walls[li + 1] == 0 {
+			next = next - d.g[fb + c + 1] * room * ur / std::max(rates[li + 1], 1.0);
+		}
+		if vt > 0.0 && walls[li - 18] == 0 {
+			next = next + d.g[fb + c - w] * room * vt / std::max(rates[li - 18], 1.0);
+		}
+		if vb < 0.0 && walls[li + 18] == 0 {
+			next = next - d.g[fb + c + w] * room * vb / std::max(rates[li + 18], 1.0);
+		}
+		// Solids keep theirs (grid_displace hands it on); outside the grid is dry.
+		next = !in_grid ? 0.0 : (walls[li] == 1 ? f : std::max(next, 0.0));
+		thread if k < 304 {
+			fills[kk] = next;
+		}
+	}
+	std::barrier(.Workgroup, .Workgroup, 0x108);
+	let lx = wg.thread.id.x as i32;
+	let ly = wg.thread.id.y as i32;
+	let x = ox + lx;
+	let y = oy + ly;
+	thread if x >= w as i32 || y >= h as i32 {
+		return;
+	}
+	let c = (y as u32) * w + (x as u32);
+	let at = (ly + 1) * 16 + lx;
+	let col = (ly + 2) * 18 + lx + 1;
+	let f = fills[at];
+	let fa = fills[at - 16];
+	let fc = fills[at + 16];
+	let fcc = fills[at + 32];
+	// Where c rests: rock or a body below, a full cell below; or it is inside water (a pocket, or water with water
+	// above it), where air rises: water above sinks into whatever room c has, so the air carried under by a jet works
+	// its way up to the surface. (Only a full cell below counted at first: air under a jet stayed in the pool for
+	// good, cells of 0.8 over cells of 0.8.) Both cells of a pair read the same classes (this substep's, from
+	// grid_classify) and fills, so what one gives the other gets.
+	let cb = d.p.sec4.x;
+	let class_above = y > 0 ? d.g[cb + c - w] : 0.0;
+	let class_me = d.g[cb + c];
+	let class_below = y + 1 < h as i32 ? d.g[cb + c + w] : 0.0;
+	let c_rests = class_me > 1.5 || (class_me > 0.5 && class_above > 0.5) || walls[col + 18] == 1 || fc >= 0.95;
+	let below_rests = class_below > 1.5 || (class_below > 0.5 && class_me > 0.5) || walls[col + 36] == 1 || fcc >= 0.95;
+	let rate = 0.45;
+	let out = f;
+	if walls[col] == 0 {
+		if walls[col - 18] == 0 {
+			out = out + settle(fa, f, c_rests, rate);
+		}
+		if walls[col + 18] == 0 {
+			out = out - settle(f, fc, below_rests, rate);
+		}
+		out = std::max(out, 0.0);
+		let add = pour(&d.p, f32x2 { x as f32 + 0.5, y as f32 + 0.5 });
+		if add > 0.0 && out < 1.0 {
+			out = std::min(out + add * d.p.spawn_v.z * dt, 1.0);
+		}
+	}
+	d.g[d.p.sec2.z + c] = out;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The view field
+
+[[stage(.Compute), workgroup_size(256, 1, 1)]]
+fn grid_view(d: Grid) with (dispatch: std::Dispatch) {
+	let c = dispatch.thread.id.x;
+	let w = d.p.size.x;
+	thread if c >= d.p.size.z {
+		return;
+	}
+	let i = c % w;
+	let j = c / w;
+	let su = d.p.sec.x + j * (w + 1) + i;
+	let sv = d.p.sec.y + j * w + i;
+	let f = d.g[d.p.sec.z + c];
+	let u = 0.5 * (d.g[su] + d.g[su + 1]);
+	let v = 0.5 * (d.g[sv] + d.g[sv + w]);
+	// The pressure as the substep used it (it holds dt): per second.
+	let water = d.g[d.p.sec4.x + c] > 0.5;
+	let p = water ? (d.g[d.p.sec.w + c] + d.g[d.p.sec3.x + c]) / d.p.step.x : 0.0;
+	d.field[c * 2] = f32x4 { f, u, v, p };
+	let hydro = water ? d.g[d.p.sec3.x + c] / d.p.step.x : 0.0;
+	d.field[c * 2 + 1] = f32x4 { 1000.0, f, hydro, d.g[d.p.sec4.x + c] };
+}

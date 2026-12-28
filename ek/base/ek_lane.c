@@ -265,6 +265,7 @@ void ek_lane_assist(ek_lane_task_fn_t *fn, void *ctx, u64 count) {
   ek_lane_ctx_t *self = ek_lane_current();
   ek_lane_group_t *g = self->group;
   if (count == 0) return;
+  EK_ASSERT(count <= 0xFFFFFFFFu && "an assist's index is ek_lane_order's low 32 bits");
   g->round++; // odd: the assist's items
   if (g->count == 1) {
     for (u64 i = 0; i < count; i++) {

@@ -403,25 +403,32 @@ void ek_game_frame(ek_t *e, void *state) {
   }
 
   if (!s->hide_ui) {
-    // Top navigation bar
-    EK_UI_BOX(ui, "bar", .padding = EK_UI_PAD_XY(12, 8), .gap = 8, .direction = EK_UI_ROW,
-              .align_y = EK_UI_ALIGN_CENTER, .background = EK_COLOR(0x18, 0x1c, 0x28, 235), .radius = 8,
+    // Top navigation bar: one row, or on a narrow window (UI units) short tab names with the controls below them.
+    f32 ui_w = sw / ek_ui_scale(ui);
+    bool narrow = ui_w < 960.0f;
+    EK_UI_BOX(ui, "bar", .padding = EK_UI_PAD_XY(12, 8), .gap = 8, .direction = narrow ? EK_UI_COLUMN : EK_UI_ROW,
+              .align_x = EK_UI_ALIGN_CENTER, .align_y = EK_UI_ALIGN_CENTER, .background = EK_COLOR(0x18, 0x1c, 0x28, 235), .radius = 8,
               .floating = { .kind = EK_UI_FLOAT_SCREEN, .self = EK_UI_CENTER_TOP, .to = EK_UI_CENTER_TOP, .offset = { 0, 14 } }) {
       const char *names[4] = { "1. Formula Morphs", "2. Shape <-> Text", "3. 3D Mesh <-> 2D", "4. LaTeX Studio" };
-      for (u32 i = 0; i < 4u; i++) {
-        ek_ui_signal_t sig = s->tab == i ? ek_ui_button_accent(ui, sp_cstr_as_str(names[i]))
-                                         : ek_ui_button(ui, sp_cstr_as_str(names[i]));
-        if (sig.clicked) s->tab = i;
+      const char *short_names[4] = { "1 Morphs", "2 Shape/Text", "3 Mesh/2D", "4 Studio" };
+      EK_UI_BOX(ui, "tabs", .direction = EK_UI_ROW, .gap = 8, .align_y = EK_UI_ALIGN_CENTER) {
+        for (u32 i = 0; i < 4u; i++) {
+          sp_str_t name = sp_cstr_as_str(narrow ? short_names[i] : names[i]);
+          ek_ui_signal_t sig = s->tab == i ? ek_ui_button_accent(ui, name) : ek_ui_button(ui, name);
+          if (sig.clicked) s->tab = i;
+        }
       }
-      if (ek_ui_button(ui, s->paused ? sp_str_lit("Play") : sp_str_lit("Pause")).clicked) s->paused = !s->paused;
-      // Recording: H hides this bar while it records (the video is the window); F9 stops.
-      ek_capture_stats_t cs = ek_capture_stats(e);
-      char rec[48];
-      sp_str_r rl = cs.active ? sp_fmt_buf(rec, sizeof(rec) - 1u, "Stop ({} s)", sp_fmt_uint((u64)cs.seconds))
-                              : sp_fmt_buf(rec, sizeof(rec) - 1u, "Record (F9)");
-      sp_str_t label = rl.err ? sp_str_lit("Record") : rl.value;
-      if ((cs.active ? ek_ui_button_accent(ui, label) : ek_ui_button(ui, label)).clicked) toggle_recording(e, s);
-      if (!cs.active && s->last_path[0]) ek_ui_text_weak(ui, sp_cstr_as_str(s->last_path));
+      EK_UI_BOX(ui, "controls", .direction = EK_UI_ROW, .gap = 8, .align_y = EK_UI_ALIGN_CENTER) {
+        if (ek_ui_button(ui, s->paused ? sp_str_lit("Play") : sp_str_lit("Pause")).clicked) s->paused = !s->paused;
+        // Recording: H hides this bar while it records (the video is the window); F9 stops.
+        ek_capture_stats_t cs = ek_capture_stats(e);
+        char rec[48];
+        sp_str_r rl = cs.active ? sp_fmt_buf(rec, sizeof(rec) - 1u, "Stop ({} s)", sp_fmt_uint((u64)cs.seconds))
+                                : sp_fmt_buf(rec, sizeof(rec) - 1u, "Record (F9)");
+        sp_str_t label = rl.err ? sp_str_lit("Record") : rl.value;
+        if ((cs.active ? ek_ui_button_accent(ui, label) : ek_ui_button(ui, label)).clicked) toggle_recording(e, s);
+        if (!cs.active && s->last_path[0]) ek_ui_text_weak(ui, sp_cstr_as_str(s->last_path));
+      }
     }
 
     if (s->tab == 2) {
@@ -436,7 +443,7 @@ void ek_game_frame(ek_t *e, void *state) {
     }
 
     if (s->tab == 3) {
-      EK_UI_BOX(ui, "studio", .width = EK_UI_FIXED(760), .padding = EK_UI_PAD_XY(14, 12), .gap = 8,
+      EK_UI_BOX(ui, "studio", .width = EK_UI_FIXED(EK_MIN(760.0f, ui_w - 24.0f)), .padding = EK_UI_PAD_XY(14, 12), .gap = 8,
                 .direction = EK_UI_COLUMN, .background = EK_COLOR(0x18, 0x1c, 0x28, 240), .radius = 10,
                 .floating = { .kind = EK_UI_FLOAT_SCREEN, .self = EK_UI_CENTER_BOTTOM, .to = EK_UI_CENTER_BOTTOM, .offset = { 0, -16 } }) {
         ek_ui_text_weak(ui, sp_str_lit("Edit LaTeX below (renders live via Latin Modern Math + Slug; syntax errors show in red):"));

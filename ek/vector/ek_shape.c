@@ -314,6 +314,10 @@ bool ek_shape_contains(const ek_shape_t *s, ek_vec2_t p, bool even_odd) {
 typedef struct {
   const c8 *at, *end;
 } ek_svg_lex_t;
+static ek_svg_lex_t ek_svg_lex(sp_str_t s) {
+  if (!s.len) s.data = ""; // the empty string may have no pointer, and C11 doesn't add even 0 to a null one
+  return (ek_svg_lex_t){ s.data, s.data + s.len };
+}
 
 static void ek_svg_lex_space(ek_svg_lex_t *l) {
   while (l->at < l->end && (*l->at == ' ' || *l->at == '\t' || *l->at == '\n' || *l->at == '\r' || *l->at == ',')) l->at++;
@@ -349,7 +353,7 @@ static bool ek_svg_lex_number(ek_svg_lex_t *l, f32 *out) {
     p++;
     s32 es = 1, e = 0;
     if (*p == '-' || *p == '+') es = *p++ == '-' ? -1 : 1;
-    while (p < l->end && *p >= '0' && *p <= '9') e = EK_MIN(e * 10 + (*p++ - '0'), 400);
+    for (; p < l->end && *p >= '0' && *p <= '9'; p++) e = EK_MIN(e * 10 + (*p - '0'), 400);
     for (s32 i = 0; i < e; i++) v = es > 0 ? v * 10.0 : v / 10.0;
   }
   l->at = p;
@@ -374,7 +378,7 @@ static bool ek_svg_lex_numbers(ek_svg_lex_t *l, f32 *out, u32 n) {
 }
 
 bool ek_shape_svg_path(ek_shape_t *s, sp_str_t d) {
-  ek_svg_lex_t l = { d.data, d.data + d.len };
+  ek_svg_lex_t l = ek_svg_lex(d);
   c8 cmd = 0;
   ek_vec2_t ctrl = s->pen; // the last curve's control point, for S and T
   c8 last = 0;

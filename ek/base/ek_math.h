@@ -147,6 +147,16 @@ static inline f32 ek_cosf(f32 x) {
   return ((q + 1) & 2) ? -v : v;
 }
 
+// Both, from one reduction: the same values as ek_sinf and ek_cosf.
+static inline void ek_sincosf(f32 x, f32 *sine, f32 *cosine) {
+  s32 q;
+  f32 r = ek_trig_reduce(x, &q);
+  f32 s = ek_sin_poly(r), c = ek_cos_poly(r);
+  f32 sv = (q & 1) ? c : s, cv = (q & 1) ? s : c;
+  *sine = (q & 2) ? -sv : sv;
+  *cosine = ((q + 1) & 2) ? -cv : cv;
+}
+
 // tan from one reduction: odd quadrants are -cot(r).
 static inline f32 ek_tanf(f32 x) {
   s32 q;
@@ -216,12 +226,32 @@ static inline ek_vec2_t ek_camera2d_to_screen(const ek_camera2d_t *cam, ek_vec2_
   return (ek_vec2_t){ m[0] * world.x + m[1] * world.y + m[2], m[3] * world.x + m[4] * world.y + m[5] };
 }
 
+// A camera that shows the world from (0, 0) to size whole on a screen of screen pixels: as large as fits, centred.
+// Scenes laid out for one window size fit any other (and any content scale) with it.
+static inline ek_camera2d_t ek_camera2d_fit(ek_vec2_t size, ek_vec2_t screen) {
+  f32 zoom = size.x > 0.0f && size.y > 0.0f ? EK_MIN(screen.x / size.x, screen.y / size.y) : 1.0f;
+  return (ek_camera2d_t){ .offset = { screen.x * 0.5f, screen.y * 0.5f }, .target = { size.x * 0.5f, size.y * 0.5f },
+                          .zoom = zoom > 0.0f ? zoom : 1.0f };
+}
+
 static inline ek_vec2_t ek_camera2d_to_world(const ek_camera2d_t *cam, ek_vec2_t screen) {
   f32 zoom = cam->zoom != 0.0f ? cam->zoom : 1.0f;
   f32 a = cam->rotation * (EK_PI / 180.0f);
   f32 c = ek_cosf(a), s = ek_sinf(a);
   f32 x = (screen.x - cam->offset.x) / zoom, y = (screen.y - cam->offset.y) / zoom;
   return (ek_vec2_t){ c * x + s * y + cam->target.x, -s * x + c * y + cam->target.y };
+}
+
+// The world a camera shows on a screen of screen pixels: the box round it when the camera is turned. For drawing only
+// what is seen (ek_draw_tilemap).
+static inline ek_rect_t ek_camera2d_bounds(const ek_camera2d_t *cam, ek_vec2_t screen) {
+  ek_vec2_t lo = { 0, 0 }, hi = { 0, 0 };
+  for (u32 i = 0; i < 4; i++) {
+    ek_vec2_t p = ek_camera2d_to_world(cam, (ek_vec2_t){ i & 1u ? screen.x : 0.0f, i & 2u ? screen.y : 0.0f });
+    lo = i ? (ek_vec2_t){ EK_MIN(lo.x, p.x), EK_MIN(lo.y, p.y) } : p;
+    hi = i ? (ek_vec2_t){ EK_MAX(hi.x, p.x), EK_MAX(hi.y, p.y) } : p;
+  }
+  return (ek_rect_t){ lo.x, lo.y, hi.x - lo.x, hi.y - lo.y };
 }
 
 // Splines: a segment's point at t in 0..1.

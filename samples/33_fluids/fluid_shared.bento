@@ -1,0 +1,244 @@
+// What sample 33's compute programs share (include-only): the params main.c writes (fluid_params_t, every dispatch's
+// constant(0)), the cell kinds, reading the MAC grid, the bodies' shapes, kernels and hashes.
+//
+// Units: lengths in cells (one cell is one art pixel, x right, y down), time in seconds.
+module fluid_shared;
+
+import std;
+
+// Must match main.c's fluid_params_t (rows of 16 bytes).
+[[layout(.Std140)]]
+export struct Params {
+	size:    u32x4, // w, h, n (cells), frame
+	step:    f32x4, // dt (the substep's), gravity (cells/s²), time, max speed (cells/s)
+	mouse:   f32x4, // x, y (cells), radius (cells), tool (0 none, 1 pour, 2 push)
+	mouse_v: f32x4, // vx, vy (cells/s), push strength (0..1), the pipe pours (0, 1)
+	sec:     u32x4, // grid: u, v, fill, pressure (first f32 of each section)
+	sec2:    u32x4, // grid: u_out, v_out, fill_out, scratch (divergence, flux scale)
+	grid:    f32x4, // SOR omega, volume correction, parity (red-black), wet (fill that counts as water)
+	parts:   u32x4, // alive, sort count (a power of two), bins_w, bins_h
+	sph:     f32x4, // h (cells), rest density, sound speed (cells/s), near sound speed
+	sph2:    f32x4, // viscosity, prediction dt, wall bounce, the view's kernel sum at rest
+	psec:    u32x4, // particles: a, b, aux (first f32x4 of each), first bin word in cells
+	spawn:   u32x4, // first particle, count, seed, bins (capacity: bin ends follow the starts)
+	spawn_r: f32x4, // where new water comes from: centre x, y, half width, half height (cells)
+	spawn_v: f32x4, // its velocity (cells/s); z: pour rate (fill a second, grid); w: a disc (1) or a rect (0)
+	sec3:    u32x4, // grid: hydrostatic pressure (new, last substep's; n on from each, how much water lies above each cell, -1 where that is not open to the air); in cells: the static kinds' first word, last frame's kinds'
+	gas:     f32x4, // heat buoyancy (cells/s² per degree), smoke weight, vorticity confinement, cooling (1/s)
+	gas2:    f32x4, // burn rate (fuel/s), heat per fuel burnt, ignition temperature, soot per fuel burnt
+	gas3:    f32x4, // smoke thinning (1/s), emitters' rate (a second), the mouse pours fuel (1) or smoke (0), vents' speed
+	gsec:    u32x4, // gas: smoke, temperature, fuel, curl (first f32 of each section)
+	gsec2:   u32x4, // gas: smoke_out, temperature_out, fuel_out, 0
+	body:    u32x4, // shapes, their first f32x4 in the field buffer, forces' first f32x4 there, 2 for gas (0 water)
+	body2:   f32x4, // drag (per wet face, 1/s), the particles' near density at rest, 0, 0
+	sec4:    u32x4, // grid: the cells' classes (grid_classify: 0 air or thin, 1 water, 2 thin water inside water), the coarse grid's section (fluid_grid.bento), the tiles' first word in cells, 0
+	tiles:   u32x4, // grid_pressure: which list of tiles, how far they are shifted (0, 8), what to do to last pass's pressure (PRE_*), 0
+}
+
+// The tiles with water: main.c's grid programs run on those only (grid_blocks and grid_lists find them once a frame).
+// In cells from sec4.z: a flag a 16 x 16 tile, lists of tiles (x | y << 16), a flag an 8 x 8 block.
+export const TILE_LISTS: u32 = 256;    // 5 lists of 256: every tile; then the tiles of each chessboard colour, shifted by 0 and by 8
+export const TILE_BLOCKS: u32 = 1536;
+
+export fn tile_at(cells: &storage [array; _]u32, p: &constant Params, list: u32, k: u32) -> u32x2 {
+	let t = cells[p.sec4.z + TILE_LISTS + list * 256 + k];
+	return u32x2 { t & 0xFFFF, t >> 16 };
+}
+
+// Cell kinds in the cells buffer's first n words (main.c's). cells_live writes them each frame from the static kinds
+// (main.c's map, at sec3.z) and the bodies: a cell a body's shape covers is BODY + the shape's index.
+export const AIR: u32 = 0;
+export const ROCK: u32 = 1;
+export const BRICK: u32 = 2;  // rock the player built
+export const PIPE: u32 = 3;
+export const VENT: u32 = 4;   // breathes smoke into the cell above it
+export const BURNER: u32 = 5; // breathes fuel (and a pilot flame) into the cell above it
+export const SKY: u32 = 6;    // open: gas leaves (or the wind comes in) through it, the pressure there is 0
+export const BODY: u32 = 16;
+
+export const EMPTY: u32 = 0xFFFFFFFF;
+
+// Below this fill a cell is air (the grid's hydrostatic columns start again under it; a body's face beside it feels
+// nothing); thin water above it still weighs on the water below.
+export const AIR_FILL: f32 = 0.1;
+
+// What a cell is to the water, from grid_classify: -1 a solid, or in a tile at rest (a wall to everything); 0 air or thin
+// water; 1 water, 2 thin water inside water. Outside the grid: solid.
+export fn class(g: &storage [array; _]f32, p: &constant Params, w: u32, h: u32, i: i32, j: i32) -> f32 {
+	if i < 0 || j < 0 || i >= w as i32 || j >= h as i32 {
+		return -1.0;
+	}
+	return g[p.sec4.x + (j as u32) * w + (i as u32)];
+}
+
+// The pressure's unknowns: what grid_classify found (1 water, 2 thin water inside water; 0 for anything else, solids too).
+export fn liquid(g: &storage [array; _]f32, p: &constant Params, w: u32, h: u32, i: i32, j: i32) -> b32 {
+	if i < 0 || j < 0 || i >= w as i32 || j >= h as i32 {
+		return false;
+	}
+	return g[p.sec4.x + (j as u32) * w + (i as u32)] > 0.5;
+}
+
+export fn solid(kind: u32) -> b32 {
+	return kind != AIR && kind != SKY;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Reading the MAC grid: velocities on the faces between cells, scalars in the cells
+
+export fn kind(cells: &storage [array; _]u32, w: u32, h: u32, i: i32, j: i32) -> u32 {
+	if i < 0 || j < 0 || i >= w as i32 || j >= h as i32 {
+		return ROCK;
+	}
+	return cells[(j as u32) * w + (i as u32)];
+}
+
+export fn fill(g: &storage [array; _]f32, base: u32, w: u32, h: u32, i: i32, j: i32) -> f32 {
+	if i < 0 || j < 0 || i >= w as i32 || j >= h as i32 {
+		return 0.0;
+	}
+	return g[base + (j as u32) * w + (i as u32)];
+}
+
+// u at a point: its faces sit at (i, j + 0.5), (w + 1) x h of them.
+export fn sample_u(g: &storage [array; _]f32, base: u32, w: u32, h: u32, p: f32x2) -> f32 {
+	let x = std::clamp(p.x, 0.0, w as f32);
+	let y = std::clamp(p.y - 0.5, 0.0, (h - 1) as f32);
+	let i0 = std::min(x as u32, w - 1);
+	let j0 = std::min(y as u32, std::max(h, 2) - 2);
+	let fx = x - i0 as f32;
+	let fy = y - j0 as f32;
+	let s = w + 1;
+	let a = g[base + j0 * s + i0];
+	let b = g[base + j0 * s + i0 + 1];
+	let c = g[base + (j0 + 1) * s + i0];
+	let d = g[base + (j0 + 1) * s + i0 + 1];
+	return std::mix(std::mix(a, b, fx), std::mix(c, d, fx), fy);
+}
+
+// v at a point: its faces sit at (i + 0.5, j), w x (h + 1) of them.
+export fn sample_v(g: &storage [array; _]f32, base: u32, w: u32, h: u32, p: f32x2) -> f32 {
+	let x = std::clamp(p.x - 0.5, 0.0, (w - 1) as f32);
+	let y = std::clamp(p.y, 0.0, h as f32);
+	let i0 = std::min(x as u32, std::max(w, 2) - 2);
+	let j0 = std::min(y as u32, h - 1);
+	let fx = x - i0 as f32;
+	let fy = y - j0 as f32;
+	let a = g[base + j0 * w + i0];
+	let b = g[base + j0 * w + i0 + 1];
+	let c = g[base + (j0 + 1) * w + i0];
+	let d = g[base + (j0 + 1) * w + i0 + 1];
+	return std::mix(std::mix(a, b, fx), std::mix(c, d, fx), fy);
+}
+
+// A cell-centred scalar at a point (cells at (i + 0.5, j + 0.5)).
+export fn sample_c(g: &storage [array; _]f32, base: u32, w: u32, h: u32, p: f32x2) -> f32 {
+	let x = std::clamp(p.x - 0.5, 0.0, (w - 1) as f32);
+	let y = std::clamp(p.y - 0.5, 0.0, (h - 1) as f32);
+	let i0 = std::min(x as u32, std::max(w, 2) - 2);
+	let j0 = std::min(y as u32, std::max(h, 2) - 2);
+	let fx = x - i0 as f32;
+	let fy = y - j0 as f32;
+	let a = g[base + j0 * w + i0];
+	let b = g[base + j0 * w + i0 + 1];
+	let c = g[base + (j0 + 1) * w + i0];
+	let d = g[base + (j0 + 1) * w + i0 + 1];
+	return std::mix(std::mix(a, b, fx), std::mix(c, d, fx), fy);
+}
+
+// A v face (ka above it, kc below) over a vent or burner blows up at speed; other faces at solids are still.
+export fn vent_v(ka: u32, kc: u32, speed: f32) -> f32 {
+	return (kc == VENT || kc == BURNER) && !solid(ka) ? -speed : 0.0;
+}
+
+export fn velocity(g: &storage [array; _]f32, bu: u32, bv: u32, w: u32, h: u32, p: f32x2) -> f32x2 {
+	return f32x2 { sample_u(g, bu, w, h, p), sample_v(g, bv, w, h, p) };
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Bodies: four f32x4 a shape, from body.y in the field buffer (main.c's shape_gpu_t):
+//   centre x, y (cells), cos, sin (the shape's rotation, y down)
+//   half width, half height, radius (> 0: a circle), material
+//   the body's centre of mass x, y, its velocity x, y (cells/s)
+//   its spin (rad/s, y down: positive turns x towards y), the body's index, 0, 0
+
+export fn shape_inside(field: &storage [array; _]f32x4, first: u32, s: u32, p: f32x2) -> b32 {
+	let a = field[first + s * 4];
+	let b = field[first + s * 4 + 1];
+	let d = p - a.xy;
+	let l = f32x2 { d.x * a.z + d.y * a.w, -d.x * a.w + d.y * a.z };
+	if b.z > 0.0 {
+		return std::dot(l, l) <= b.z * b.z;
+	}
+	return std::abs(l.x) <= b.x && std::abs(l.y) <= b.y;
+}
+
+// The velocity of the body a shape belongs to, at a point.
+export fn shape_velocity(field: &storage [array; _]f32x4, first: u32, s: u32, p: f32x2) -> f32x2 {
+	let m = field[first + s * 4 + 2];
+	let spin = field[first + s * 4 + 3].x;
+	let r = p - m.xy;
+	return m.zw + spin * f32x2 { -r.y, r.x };
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Hashes
+
+export fn pcg(v: u32) -> u32 {
+	let state = v * 747796405 + 2891336453;
+	let word = ((state >> ((state >> 28) + 4)) ^ state) * 277803737;
+	return (word >> 22) ^ word;
+}
+
+// [0, 1) from a hash.
+export fn rand(h: u32) -> f32 {
+	return (h >> 8) as f32 * (1.0 / 16777216.0);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Brushes
+
+// How much a point is inside a soft disc: 1 at the centre, 0 at the radius.
+export fn brush(p: f32x2, centre: f32x2, radius: f32) -> f32 {
+	let d = std::length(p - centre);
+	return std::saturate(1.0 - d / std::max(radius, 0.001));
+}
+
+// Inside the spawn region (a disc of radius spawn_r.z, or a rect of half size spawn_r.zw).
+export fn in_spawn(p: f32x2, r: f32x4, disc: f32) -> b32 {
+	let d = p - r.xy;
+	return disc > 0.5 ? std::dot(d, d) <= r.z * r.z : (std::abs(d.x) <= r.z && std::abs(d.y) <= r.w);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// SPH kernels (2D, normalised over a disc of radius h)
+
+const PI: f32 = 3.14159265;
+
+// Density: (h - r)² spiky.
+export fn k_density(r: f32, h: f32) -> f32 {
+	let x = std::max(h - r, 0.0);
+	return x * x * (6.0 / (PI * h * h * h * h));
+}
+
+export fn k_density_slope(r: f32, h: f32) -> f32 {
+	let x = std::max(h - r, 0.0);
+	return -x * (12.0 / (PI * h * h * h * h));
+}
+
+// Near density: (h - r)³, steeper (short-range repulsion: no clumping, a surface-tension look).
+export fn k_near(r: f32, h: f32) -> f32 {
+	let x = std::max(h - r, 0.0);
+	return x * x * x * (10.0 / (PI * h * h * h * h * h));
+}
+
+export fn k_near_slope(r: f32, h: f32) -> f32 {
+	let x = std::max(h - r, 0.0);
+	return -x * x * (30.0 / (PI * h * h * h * h * h));
+}
+
+// Viscosity and the view's smoothing: (h² - r²)³.
+export fn k_smooth(r: f32, h: f32) -> f32 {
+	let x = std::max(h * h - r * r, 0.0);
+	return x * x * x * (4.0 / (PI * h * h * h * h * h * h * h * h));
+}

@@ -29,6 +29,7 @@ typedef struct ek_3d_api ek_3d_api_t;       // ek_3d_api.c
 typedef struct ek_model_api ek_model_api_t; // ek_model_api.c
 typedef struct ek_capture_state ek_capture_state_t; // ek_capture_api.c
 typedef struct ek_video_api ek_video_api_t;         // ek_video_api.c
+typedef struct ek_net_api ek_net_api_t;             // ek_net_api.c
 typedef struct ek_reload_assets ek_reload_assets_t; // ek_reload_assets.c
 typedef struct ek_live_loop ek_live_loop_t;         // ek_reload_assets.c
 
@@ -68,6 +69,7 @@ struct ek {
   ek_model_api_t *models;      // NULL until the first model loads (ek_model_api.c)
   ek_capture_state_t *capture; // a movie being recorded (ek_capture_api.c); NULL: none
   ek_video_api_t *video;       // video playback clips (ek_video_api.c); NULL until first load
+  ek_net_api_t *net;           // connections (ek_net_api.c); NULL until the first host or join
   bool audio_tap_wanted;       // live capture wants audio tap once audio opens
   ek_ui_t *ui;                 // NULL until the first ek_ui call (ui/ek_ui_engine.c)
   u64 ui_frame;                // frame_index + 1 of the frame the UI began in
@@ -79,9 +81,17 @@ struct ek {
   ek_gpu_texture_h pixel_font; // EK_FONT_PIXEL's glyphs: 16 x 6 cells, R8
   void *game;
   u64 frame_start_ns;
+  u64 frame_time_ns;    // the same by the display's clock (ek_platform_frame_time_ns)
+  bool frame_smoothing; // ek_frame_set_smoothing
+  f32 frame_owed;       // seconds smoothing has yet to give back (ek_frame_time)
   // From a frame's input to the screen (EK_PERF): when each present's frame read its input, by present (8 kept).
   u64 present_input_ns[8], present_input_id[8];
   u64 presented_seen, shown_seen;
+  f32 pace_late, pace_light; // ek_engine_pace_learn: the share of late frames, seconds of light ones
+  u32 perf_late;              // EK_PERF: frames that took over one and a half refreshes, and the longest
+  f32 perf_longest;
+  f32 pace_since;             // seconds since pace_more last changed
+  u32 pace_more;              // frames that may wait for the display, past one
   u64 perf_latency_ns, perf_latency_n, perf_pace_ns;
   f32 frame_dt;
   u64 frame_index;
@@ -107,8 +117,11 @@ struct ek {
   // EK_PERF=1: lane 0 sums its time per phase and logs averages every 2 s.
   bool perf;
   u64 perf_start_ns;
+  u64 ran_ns; // lane 0's time on a core when the frame began (ek_stats_t.ran_ms)
   u64 perf_frames;
   u64 perf_game_ns;
+  f64 perf_gpu_ms;     // the GPU's frame times summed (0 where it can't time them)
+  f64 perf_copy_ms; // frame memory to the GPU (ek_gpu_copy_time)
   u64 perf_sync_ns; // when lane 0 reached the sync that ends Begin
   // How late each lane left it: lanes asleep since the last frame wake there.
   struct { u64 sum, max; } perf_wake[EK_LANE_MAX];
@@ -126,6 +139,8 @@ struct ek {
   u32 hot_reload_count;
   bool restarting; // soft restart in progress: ek_window_open_pro reuses the open window
   ek_reload_assets_t *reload_assets; // dev shader/asset hot reload (ek_reload_assets.c)
+  ek_arena_t *replay_clip_arena;     // a replay's own clipboard: repeatable, and the user's stays as it was
+  sp_str_t replay_clip;
   ek_live_loop_t *live_loop;         // F9 arena snapshot + replay loop in -hot builds
   u64 reload_last_poll_ns;
 };
@@ -142,6 +157,7 @@ static void ek_reload_unwatch_sound(ek_t *e, u32 h);
 static void ek_reload_assets_tick(ek_t *e);
 static void ek_live_loop_begin(ek_t *e);
 static void ek_live_loop_shutdown(ek_t *e);
+static void ek_live_loop_stop(ek_t *e);
 
 // Audio (ek_audio_api.c, after this file).
 static void ek_audio_begin(ek_t *e);
@@ -155,6 +171,8 @@ static void ek_capture_frame_begin(ek_t *e);
 static void ek_capture_frame_end(ek_t *e);
 // Video playback (ek_video_api.c, after this file).
 static void ek_video_api_tick(ek_t *e);
+static void ek_net_update(ek_t *e);
+static void ek_net_api_shutdown(ek_t *e);
 static void ek_video_api_upload(ek_t *e);
 static void ek_video_api_shutdown(ek_t *e);
 // Text glue (ek_text_api.c, after this file).
@@ -188,9 +206,10 @@ static void ek_engine_pad_rumble_tick(ek_t *e) {
 // display that is nearly on time from skipping.
 static bool ek_engine_pace(ek_t *e) {
   if (!e->target_ns || !e->frame_index) return true;
+  // By the display's clock, which is even: the moment the browser calls is up to milliseconds off.
+  if (ek_platform_frame_driven()) return ek_platform_frame_time_ns(e->platform) + 2000000ull >= e->frame_time_ns + e->target_ns;
   u64 deadline = e->frame_start_ns + e->target_ns;
   u64 now = ek_platform_time_ns();
-  if (ek_platform_frame_driven()) return now + 2000000ull >= deadline;
   // Sleep to a millisecond short, then spin: sleeps overshoot by up to that.
   if (now + 1000000ull < deadline) ek_platform_sleep_ns(deadline - now - 1000000ull);
   while (ek_platform_time_ns() < deadline) {}
@@ -236,21 +255,23 @@ static void ek_engine_perf(ek_t *e) {
   ek_render_stats_t *r = &e->perf_render;
   // Straight to ek_log_write: EK_PERF is asked for at runtime, so release builds log it too.
   ek_log_write(EK_LOG_INFO, "perf",
-         "{} fps | game {} ms | render: acquire {} place {} order {} record {} submit {} ms | {} quads {} batches | {} lanes",
+         "{} fps | game {} ms | gpu {} ms, copy {} | render: acquire {} place {} order {} record {} submit {} ms | {} quads {} batches | {} lanes | {} late frames, longest {} ms",
          sp_fmt_float((f64)n / ((f64)elapsed * 1e-9)), sp_fmt_float(ek_engine_perf_ms(e->perf_game_ns, n)),
+         sp_fmt_float(e->perf_gpu_ms / (f64)n), sp_fmt_float(e->perf_copy_ms / (f64)n),
          sp_fmt_float(ek_engine_perf_ms(r->acquire_ns, n)), sp_fmt_float(ek_engine_perf_ms(r->place_ns, n)),
          sp_fmt_float(ek_engine_perf_ms(r->copy_ns, n)), sp_fmt_float(ek_engine_perf_ms(r->record_ns, n)),
          sp_fmt_float(ek_engine_perf_ms(r->submit_ns, n)), sp_fmt_uint(r->quads / n), sp_fmt_uint(r->batches / n),
-         sp_fmt_uint(ek_lane_count()));
+         sp_fmt_uint(ek_lane_count()), sp_fmt_uint(e->perf_late), sp_fmt_float((f64)e->perf_longest * 1e3));
+  e->perf_late = 0, e->perf_longest = 0.0f;
   if (e->perf_latency_n) {
     ek_log_write(EK_LOG_INFO, "perf", "input to screen {} ms (waiting for the display before input {} ms)",
                  sp_fmt_float(ek_engine_perf_ms(e->perf_latency_ns, e->perf_latency_n)), sp_fmt_float(ek_engine_perf_ms(e->perf_pace_ns, n)));
   }
   e->perf_latency_ns = e->perf_latency_n = e->perf_pace_ns = 0;
   if (r->meshes) {
-    ek_log_write(EK_LOG_INFO, "perf", "3D: prepare {} ms | {} meshes, {} drawn | {} draw calls",
+    ek_log_write(EK_LOG_INFO, "perf", "3D: prepare {} ms | {} meshes, {} drawn | {} draw calls | scale {}",
                  sp_fmt_float(ek_engine_perf_ms(r->prepare3d_ns, n)), sp_fmt_uint(r->meshes / n),
-                 sp_fmt_uint(r->meshes_drawn / n), sp_fmt_uint(r->draws3d / n));
+                 sp_fmt_uint(r->meshes_drawn / n), sp_fmt_uint(r->draws3d / n), sp_fmt_float((f64)e->stats_next.scale3d));
   }
   if (ek_lane_count() > 1) {
     u64 sum = 0, worst = 0, max = 0;
@@ -266,6 +287,7 @@ static void ek_engine_perf(ek_t *e) {
   e->perf_start_ns = now;
   e->perf_frames = 0;
   e->perf_game_ns = 0;
+  e->perf_gpu_ms = e->perf_copy_ms = 0;
   *r = (ek_render_stats_t){0};
 }
 
@@ -318,7 +340,40 @@ ek_t *ek_engine_init(ek_platform_t *platform) {
   e->game = ek_game_init(e);
   ek_audio_end(e); // sounds started in init go out with the first frame's
   e->frame_start_ns = ek_platform_time_ns(); // init time does not count as the first frame
+  e->frame_time_ns = ek_platform_frame_time_ns(platform);
   return e;
+}
+
+// How many frames may wait for the display (ek_gpu_frame_pace). One, for the least delay, while frames are ready in
+// time. When they come late and their own work is why (over half a refresh: the compositor and its notice of what is on
+// screen take the rest), two: a frame then has two refreshes for its work, and 60 fps stay 60. Still late with that, as
+// many as the driver takes. Back to one after two seconds of light frames.
+static void ek_engine_pace_learn(ek_t *e, f32 live_dt) {
+  f32 hz = 0.0f;
+  for (u32 i = 0; i < e->monitor_count; i++) hz = EK_MAX(hz, e->monitors[i].refresh);
+  f32 refresh = 1.0f / (hz > 1.0f ? hz : 60.0f);
+  f32 work = (e->stats.game_ms + e->stats.render_ms + e->stats.gpu_ms) * 1e-3f;
+  e->pace_late += ((live_dt > refresh * 1.5f ? 1.0f : 0.0f) - e->pace_late) / 32.0f; // the share of late frames
+  e->pace_light = work < refresh * 0.4f ? e->pace_light + live_dt : 0.0f;
+  e->pace_since += live_dt;
+  e->perf_late += live_dt > refresh * 1.5f ? 1u : 0u;
+  e->perf_longest = EK_MAX(e->perf_longest, live_dt);
+  u32 more = e->pace_more;
+  if (work > refresh * 0.5f && e->pace_late > 0.05f && e->pace_since > 1.0f) more = EK_MIN(more + 1u, 2u);
+  if (e->pace_light > 2.0f) more = 0;
+  if (more != e->pace_more) e->pace_more = more, e->pace_since = 0.0f;
+}
+
+// Seconds between two frames by the display's clock, evened out by the refresh period that fits best (ek_frame_time.h).
+static f32 ek_engine_smooth_dt(ek_t *e, u64 last, u64 now) {
+  f32 seconds = now > last ? EK_MIN((f32)((f64)(now - last) * 1e-9), EK_FRAME_DT_MAX) : 0.0f, period = 0.0f, best = 1.0f;
+  for (u32 i = 0; i < e->monitor_count; i++) {
+    f32 hz = e->monitors[i].refresh, periods = seconds * hz, off = ek_absf(periods - (f32)(u32)(periods + 0.5f));
+    if (hz <= 0.0f || off >= best) continue;
+    best = off;
+    period = 1.0f / hz;
+  }
+  return ek_frame_time(seconds, period, &e->frame_owed);
 }
 
 bool ek_engine_frame(ek_t *e) {
@@ -338,7 +393,7 @@ bool ek_engine_frame(ek_t *e) {
     // Input as late as the display allows: the frame before the last one on screen first (ek_gpu_frame_pace).
     if (e->gpu) {
       u64 pace_start = ek_platform_time_ns();
-      u64 shown = ek_gpu_frame_pace(e->gpu);
+      u64 shown = ek_gpu_frame_pace(e->gpu, 1u + e->pace_more);
       u64 seen = ek_platform_time_ns();
       e->perf_pace_ns += seen - pace_start;
       if (shown > e->shown_seen && e->present_input_id[shown % 8u] == shown) { // an upper bound: known when we look
@@ -350,6 +405,11 @@ bool ek_engine_frame(ek_t *e) {
     u64 now = ek_platform_time_ns();
     f32 live_dt = EK_MIN((f32)((f64)(now - e->frame_start_ns) * 1e-9), EK_FRAME_DT_MAX);
     e->frame_start_ns = now;
+    ek_engine_pace_learn(e, live_dt);
+    u64 display_ns = ek_platform_frame_time_ns(e->platform);
+    if (e->frame_smoothing) live_dt = ek_engine_smooth_dt(e, e->frame_time_ns, display_ns);
+    e->frame_time_ns = display_ns;
+    e->ran_ns = ek_platform_thread_ran_ns();
 
     ek_platform_poll_events(e->platform);
     ek_automation_begin(&e->automation, e->platform, e->gpu, &e->input, e->frame_index, live_dt, &e->events,
@@ -396,6 +456,7 @@ bool ek_engine_frame(ek_t *e) {
     e->drew = false;
     u64 game_start = ek_platform_time_ns();
     ek_video_api_tick(e);
+    ek_net_update(e);
     ek_game_frame(e, e->game);
     ek_audio_end(e);
     e->perf_game_ns += ek_platform_time_ns() - game_start;
@@ -426,8 +487,10 @@ bool ek_engine_frame(ek_t *e) {
       st->batches = r.batches;
       st->meshes = r.meshes;
       st->meshes_drawn = r.meshes_drawn;
+      st->splats = r.splats;
       st->draws3d = r.draws3d;
       st->render_ms = (f32)((f64)(r.place_ns + r.copy_ns + r.record_ns + r.submit_ns) * 1e-6);
+      st->acquire_ms = (f32)((f64)r.acquire_ns * 1e-6);
       st->prepare3d_ms = (f32)((f64)r.prepare3d_ns * 1e-6);
     }
     if (ek_lane_idx() == 0 && e->perf) {
@@ -457,7 +520,11 @@ bool ek_engine_frame(ek_t *e) {
       if (presented < e->presented_seen) e->shown_seen = 0; // a new swapchain counts again
       e->presented_seen = presented;
     }
+    e->stats_next.gpu_ms = e->gpu ? ek_gpu_frame_time(e->gpu) : 0.0f;
+    e->perf_gpu_ms += (f64)e->stats_next.gpu_ms;
+    if (e->perf && e->gpu) e->perf_copy_ms += (f64)ek_gpu_copy_time(e->gpu);
     if (e->perf) ek_engine_perf(e);
+    e->stats_next.ran_ms = (f32)((f64)(ek_platform_thread_ran_ns() - e->ran_ns) * 1e-6);
     e->stats = e->stats_next;
     e->stats.lanes = ek_lane_count();
     e->stats_next = (ek_stats_t){0};
@@ -475,6 +542,7 @@ int ek_engine_shutdown(ek_t *e) {
   ek_platform_io_finish(e->platform); // the game's last saves land before the process ends
   ek_automation_shutdown(&e->automation);
   ek_svg_api_shutdown(e);
+  ek_net_api_shutdown(e);
   ek_text_api_shutdown(e); // still lane 0: page textures go through the renderer
   ek_lane_sync(); // releases lanes 1..N-1 from their shutdown barrier
   ek_lane_group_join(e->lanes);
@@ -483,6 +551,7 @@ int ek_engine_shutdown(ek_t *e) {
   if (e->gpu) ek_gpu_shutdown(e->gpu);
   ek_gpu_loader_close(e->gpu_loader);
   ek_lane_group_destroy(e->lanes);
+  if (e->replay_clip_arena) ek_arena_destroy(e->replay_clip_arena);
   ek_live_loop_shutdown(e);
   if (e->game_arena) ek_arena_destroy(e->game_arena);
   ek_arena_destroy(e->arena); // e lives in here: touch nothing after
@@ -572,6 +641,8 @@ bool ek_window_open_pro(ek_t *e, const ek_window_config_t *config) {
     e->input.window_scale = opened.scale;
     e->input.focused = opened.focused;
     e->monitor_count = ek_platform_monitors(e->platform, e->monitors);
+    u32 gpu_most = 0;
+    sp_parse_u32_ex(ek_platform_env(e->platform, "EK_GPU_MOST"), &gpu_most);
     ek_gpu_desc_t gpu = {
       .loader = e->gpu_loader,
       .window = ek_platform_native_window(e->platform),
@@ -582,6 +653,7 @@ bool ek_window_open_pro(ek_t *e, const ek_window_config_t *config) {
       .present = present,
       .no_pacing = sp_str_equal_cstr(ek_platform_env(e->platform, "EK_PRESENT_WAIT"), "0"),
       .no_bindless = sp_str_equal_cstr(ek_platform_env(e->platform, "EK_BINDLESS"), "0"),
+      .most = EK_MB((u64)gpu_most),
       .shader_stats = sp_str_equal_cstr(ek_platform_env(e->platform, "EK_SHADER_STATS"), "1"),
 #if defined(EK_DEV)
       .validation = true,
@@ -655,6 +727,7 @@ ek_arena_t    *ek_hot_host_arena(ek_t *e)    { return e->arena; }
 bool           ek_hot_host_is_headless(ek_t *e)  { return e->automation.headless; }
 bool           ek_hot_host_is_replaying(ek_t *e) { return e->automation.replaying; }
 void           ek_hot_host_fail(ek_t *e)         { e->quit = true; e->failed = true; }
+void           ek_hot_host_stop_loop(ek_t *e)    { ek_live_loop_stop(e); }
 
 f32 ek_frame_dt(ek_t *e) {
   return e->frame_dt;
@@ -675,6 +748,11 @@ f32 ek_fps(ek_t *e) {
 void ek_frame_set_target(ek_t *e, f32 hz) {
   e->target_ns = hz > 0.0f ? (u64)(1e9 / (f64)hz) : 0u;
   e->target_hz = e->target_ns ? hz : 0.0f;
+}
+
+void ek_frame_set_smoothing(ek_t *e, bool on) {
+  e->frame_smoothing = on;
+  e->frame_owed = 0.0f;
 }
 
 f32 ek_frame_target(ek_t *e) {
@@ -747,6 +825,30 @@ u32 ek_mods(ek_t *e) {
 
 sp_str_t ek_text_input(ek_t *e) {
   return (sp_str_t){ .data = e->input.text, .len = e->input.text_len };
+}
+
+sp_str_t ek_clipboard_get(ek_t *e, ek_arena_t *arena) {
+  EK_ASSERT(ek_lane_idx() == 0);
+  if (e->automation.replaying) {
+    c8 *copy = ek_arena_push(arena, e->replay_clip.len + 1u, 1);
+    if (e->replay_clip.len) EK_MEM_COPY(copy, e->replay_clip.data, e->replay_clip.len);
+    return (sp_str_t){ .data = copy, .len = e->replay_clip.len };
+  }
+  return e->platform ? ek_platform_clipboard_get(e->platform, arena) : (sp_str_t){0};
+}
+
+void ek_clipboard_set(ek_t *e, sp_str_t text) {
+  EK_ASSERT(ek_lane_idx() == 0);
+  if (e->automation.replaying) {
+    ek_arena_t *old = e->replay_clip_arena; // text may be what the last call kept
+    e->replay_clip_arena = ek_arena_create(EK_MAX(EK_KB(64), (u64)text.len + EK_KB(64)));
+    c8 *copy = ek_arena_push(e->replay_clip_arena, text.len + 1u, 1);
+    if (text.len) EK_MEM_COPY(copy, text.data, text.len);
+    e->replay_clip = (sp_str_t){ .data = copy, .len = text.len };
+    if (old) ek_arena_destroy(old);
+    return;
+  }
+  if (e->platform) ek_platform_clipboard_set(e->platform, text);
 }
 
 static bool ek_mouse_valid(ek_mouse_button_t button) {
@@ -1074,6 +1176,19 @@ bool ek_open_url(ek_t *e, const char *url) {
   return ek_platform_open_url(e->platform, sp_cstr_as_str(url));
 }
 
+u32 ek_arg_count(ek_t *e) {
+  return ek_platform_arg_count(e->platform);
+}
+
+sp_str_t ek_arg(ek_t *e, u32 index) {
+  return ek_platform_arg(e->platform, index);
+}
+
+sp_str_t ek_env(ek_t *e, const char *name) {
+  EK_ASSERT(ek_lane_idx() == 0); // the web copies the value into the permanent arena
+  return ek_platform_env(e->platform, name);
+}
+
 void ek_text_input_start(ek_t *e, ek_rect_t field) {
   EK_ASSERT(ek_lane_idx() == 0);
   e->text_input_off = false;
@@ -1121,6 +1236,10 @@ sp_str_t ek_dropped_path(ek_t *e, u32 index) {
 
 ek_vec2_t ek_dropped_pos(ek_t *e, u32 index) {
   return index < e->input.drop_count ? ek_window_to_draw(e, e->input.drops[index].pos) : (ek_vec2_t){0};
+}
+
+u64 ek_dropped_size(ek_t *e, u32 index) {
+  return index < e->input.drop_count ? ek_platform_drop_size(e->platform, ek_dropped_path(e, index)) : 0u;
 }
 
 bool ek_dropped_read(ek_t *e, u32 index, ek_arena_t *arena, sp_mem_slice_t *out) {
@@ -1363,25 +1482,9 @@ void ek_texture_unload(ek_t *e, ek_texture_t texture) {
 // ---------------------------------------------------------------------------
 // Textured draws
 
-static void ek_draw_corners(ek_t *e, ek_texture_t texture, ek_rect_t src, const ek_vec2_t corners[4], ek_color_t tint) {
-  EK_ASSERT(e->drawing);
-  if (!e->render) return;
-  u32 w = 0, h = 0;
-  if (texture.v) ek_render_texture_size(e->render, ek_tex(texture), &w, &h);
-  if (!w || !h) return; // a dead or zero handle draws nothing
-  // A negative size flips the same rectangle: src.x, src.y
-  // stay its top left.
-  f32 sw = ek_absf(src.width), sh = ek_absf(src.height);
-  f32 u0 = src.x / (f32)w, v0 = src.y / (f32)h, u1 = (src.x + sw) / (f32)w, v1 = (src.y + sh) / (f32)h;
-  f32 uv[4] = { src.width < 0.0f ? u1 : u0, src.height < 0.0f ? v1 : v0, src.width < 0.0f ? u0 : u1,
-                src.height < 0.0f ? v0 : v1 };
-  ek_render_sprite(e->render, ek_tex(texture), corners, uv, tint);
-}
-
 void ek_draw_texture_rect(ek_t *e, ek_texture_t texture, ek_rect_t src, ek_rect_t dst, ek_color_t tint) {
-  f32 x1 = dst.x + dst.width, y1 = dst.y + dst.height;
-  ek_vec2_t corners[4] = { { dst.x, dst.y }, { x1, dst.y }, { x1, y1 }, { dst.x, y1 } };
-  ek_draw_corners(e, texture, src, corners, tint);
+  EK_ASSERT(e->drawing);
+  if (e->render) ek_render_texture_rect(e->render, ek_tex(texture), src, dst, tint);
 }
 
 void ek_draw_texture(ek_t *e, ek_texture_t texture, ek_vec2_t position, ek_color_t tint) {
@@ -1391,16 +1494,8 @@ void ek_draw_texture(ek_t *e, ek_texture_t texture, ek_vec2_t position, ek_color
 
 void ek_draw_texture_pro(ek_t *e, ek_texture_t texture, ek_rect_t src, ek_rect_t dst, ek_vec2_t origin, f32 rotation,
                          ek_color_t tint) {
-  // The rectangle's corners relative to origin, turned, then placed at dst.
-  f32 a = rotation * (EK_PI / 180.0f);
-  f32 c = ek_cosf(a), s = ek_sinf(a);
-  const f32 local[4][2] = { { 0, 0 }, { dst.width, 0 }, { dst.width, dst.height }, { 0, dst.height } };
-  ek_vec2_t corners[4];
-  for (u32 i = 0; i < 4; i++) {
-    f32 x = local[i][0] - origin.x, y = local[i][1] - origin.y;
-    corners[i] = (ek_vec2_t){ dst.x + c * x - s * y, dst.y + s * x + c * y };
-  }
-  ek_draw_corners(e, texture, src, corners, tint);
+  EK_ASSERT(e->drawing);
+  if (e->render) ek_render_texture_spun(e->render, ek_tex(texture), src, dst, origin, rotation * (EK_PI / 180.0f), tint);
 }
 
 // ---------------------------------------------------------------------------

@@ -181,11 +181,10 @@ static bool phys2d_tree_count_cb(s32 proxy_id, u64 user_data, void *ctx) {
 static void phys2d_dynamic_tree(u32 *failures) {
   ek_arena_t *a = ek_arena_create(EK_MB(8));
   ek_phys2d_tree_t *tree = ek_phys2d_tree_create(a, 1024u);
-  s32 proxies[500];
   for (u32 i = 0u; i < 500u; i++) {
     f32 x = (f32)(i % 25u) * 2.0f;
     f32 y = (f32)(i / 25u) * 2.0f;
-    proxies[i] = ek_phys2d_tree_create_proxy(tree, (ek_phys2d_aabb_t){ { x - 0.5f, y - 0.5f }, { x + 0.5f, y + 0.5f } }, 1ull, i);
+    ek_phys2d_tree_create_proxy(tree, (ek_phys2d_aabb_t){ { x - 0.5f, y - 0.5f }, { x + 0.5f, y + 0.5f } }, 1ull, i);
   }
   CHECK(ek_phys2d_tree_rebuild(tree, true) == 500u);
   u32 hits = 0u;

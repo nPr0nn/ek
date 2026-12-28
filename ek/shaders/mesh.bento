@@ -9,28 +9,7 @@
 // 8 texture slots, and Ek.Bindless (handles into the bindless arrays, batching draws across materials).
 import std;
 import ek_shared;
-
-// Must match ek_render_scene_uniform_t.
-[[layout(.Std140)]]
-struct Scene {
-	view_proj: f32x4x4, // the camera's (a shadow view's in the shadow pass)
-	camera:    f32x4,   // xyz: position; w: exposure
-	forward:   f32x4,   // xyz: the camera's forward; w: the view depth where the sun's shadows start fading out
-	sky:       f32x4,   // rgb: ambient from above (linear); w: bindless env texture|sampler word (bits)
-	ground:    f32x4,   // rgb: ambient from below; w: bindless shadow texture|sampler word (bits)
-	viewport:  f32x4,   // width, height, 1 / width, 1 / height
-	splits:    f32x4,   // the cascades' far ends (view depth)
-	atlas:     f32x4,   // xy: shadow atlas texel in uv; z: where sun shadows end; w: bindless backdrop word (bits)
-	info:      u32x4,   // x: lights, y: overflow lights' first f32x4 (frame memory, >= 64), z: materials' first, w: flags
-	info2:     u32x4,   // x: lines' first f32x4 (frame memory); y: shadow views' first f32x4 (data); z: the sun's
-	                    // cascades; w: the environment record's first f32x4 (data) + 1 (0: none)
-	// What every lit pixel reads (ek_render_mesh.c's EK_R3D_DATA_*): the environment's record, the shadow views, the
-	// first 64 lights. Only the main pass's uniform has it: the shadow, copy and line passes' are the header alone.
-	data: [array; 440]f32x4,
-}
-const SCENE_SHADOWS: u32 = 1;
-const DATA_LIGHTS: u32 = 184;   // EK_R3D_DATA_LIGHTS (16 + 28 * 6)
-const UNIFORM_LIGHTS: u32 = 64; // EK_R3D_UNIFORM_LIGHTS
+import ek_scene_shared; // the scene's uniform and its light (game scene programs share them)
 
 // Must match ek_render_instance_t.
 [[layout(.Std430)]]
@@ -39,7 +18,7 @@ struct Instance {
 	uv_rect:     f32x4, // uv * zw + xy
 	material:    u32,   // index into the frame's material table
 	tint:        u32,   // sRGB RGBA bytes, straight alpha
-	flags:       u32,   // bindless: 0x80000000 | (tex | smp << 16) when overriding base texture; else 0
+	flags:       u32,   // bindless: 0x80000000 | (tex | smp << 16) when overriding base texture; 0x40000000: casts no shadow
 	vertex_base: u32,   // the mesh's first vertex in the mesh buffer
 }
 
@@ -51,14 +30,9 @@ const MATERIAL_UNLIT: u32 = 8;
 const MATERIAL_NORMAL_MAP: u32 = 32;
 const MATERIAL_TRANSMISSIVE: u32 = 64;
 
-// Light records: 4 f32x4s (ek_render_light_record_t).
-const LIGHT_DIRECTIONAL: u32 = 0;
-const LIGHT_POINT: u32 = 1;
-const LIGHT_SPOT: u32 = 2;
-
 // Set 0 (ek_shared.bento).
 struct Data {
-	[[constant(0)]] scene:     Scene,
+	[[constant(0)]] scene:     ek_scene_shared::Scene,
 	[[storage(0)]]  instances: [array; _]Instance,
 	[[storage(1)]]  frame:     [array; _]f32x4,
 	[[storage(3)]]  vertices:  [array; _]u32x4, // two per vertex
@@ -86,30 +60,6 @@ struct Maps {
 	[[sampler(8)]] shadow_cmp: sampler,
 }
 
-const PI: f32 = 3.14159265358979;
-
-fn srgb_to_linear(c: f32x3) -> f32x3 {
-	return std::select(c <= f32x3 { 0.04045, 0.04045, 0.04045 }, c / 12.92,
-		std::pow((c + 0.055) / 1.055, f32x3 { 2.4, 2.4, 2.4 }));
-}
-
-// sRGB bytes, straight alpha -> linear, straight alpha.
-fn unpack_color(c: u32) -> f32x4 {
-	let v = std::unpack_unorm4x8(c);
-	return f32x4 { srgb_to_linear(v.xyz), v.w };
-}
-
-// ek_mesh_oct_decode.
-fn oct_decode(packed: u32) -> f32x3 {
-	let e = std::unpack_snorm2x16(packed);
-	let n = f32x3 { e, 1.0 - std::abs(e.x) - std::abs(e.y) };
-	if n.z < 0.0 {
-		let s = std::select(n.xy >= f32x2 { 0.0, 0.0 }, f32x2 { 1.0, 1.0 }, f32x2 { -1.0, -1.0 });
-		n = f32x3 { (1.0 - std::abs(n.yx)) * s, n.z };
-	}
-	return std::normalize(n);
-}
-
 struct MeshVertex {
 	position: f32x3,
 	normal:   f32x3,
@@ -123,8 +73,8 @@ fn load_vertex(vertices: &storage [array; _]u32x4, id: u32) -> MeshVertex {
 	let b = vertices[id * 2 + 1];
 	return MeshVertex {
 		std::uint_bits_to_float(a.xyz),
-		oct_decode(a.w),
-		f32x4 { oct_decode(b.w & ~(1 as u32)), (b.w & 1) != 0 ? -1.0 : 1.0 },
+		ek_scene_shared::oct_decode(a.w),
+		f32x4 { ek_scene_shared::oct_decode(b.w & ~(1 as u32)), (b.w & 1) != 0 ? -1.0 : 1.0 },
 		std::uint_bits_to_float(b.xy),
 		b.z,
 	};
@@ -182,7 +132,7 @@ fn mesh_vs(b: Data) -> MeshOut with (vert: std::Vertex) {
 		world,
 		normal_to_world(inst, v.normal),
 		v.uv * inst.uv_rect.zw + inst.uv_rect.xy,
-		unpack_color(v.color) * unpack_color(inst.tint),
+		ek_scene_shared::unpack_color(v.color) * ek_scene_shared::unpack_color(inst.tint),
 		inst.material,
 		tangent,
 		inst.flags,
@@ -201,110 +151,12 @@ fn shadow_vs(b: Data) -> ShadowOut with (vert: std::Vertex) {
 	return { b.scene.view_proj * f32x4 { to_world(inst, p), 1.0 } };
 }
 
-// Shadow views: 6 f32x4s each (ek_render_mesh.c): the matrix's rows (world to the tile's clip space), the tile in
-// atlas uv (offset, size), then x: a texel's world size (at distance 1 for perspective views), y: perspective.
-const VIEW_FLOAT4S: u32 = 6;
-
-// 1 lit, 0 in shadow, from one view: 3x3 taps of the hardware's 2x2 comparison filter, kept inside the view's tile.
-// The lookup moves along the normal by about a texel's world size there (normal offset).
-fn shadow_view(scene: &constant Scene, shadows: [sampled; 2]f32, view: u32, world: f32x3, n: f32x3) -> f32 {
-	let b = scene.info2.y + view * VIEW_FLOAT4S;
-	let r0 = scene.data[b];
-	let r1 = scene.data[b + 1];
-	let r2 = scene.data[b + 2];
-	let r3 = scene.data[b + 3];
-	let rect = scene.data[b + 4];
-	let info = scene.data[b + 5];
-	let w = std::dot(r3, f32x4 { world, 1.0 });
-	let offset = info.x * (info.y > 0.0 ? std::max(w, 0.0) : 1.0) * 1.5;
-	let h = f32x4 { world + n * offset, 1.0 };
-	let c = f32x4 { std::dot(r0, h), std::dot(r1, h), std::dot(r2, h), std::dot(r3, h) };
-	// One exit (no early returns): inlined inside the light loop, Shokado would wrap returns in a loop of their own.
-	let lit = 1.0;
-	if c.w > 0.0 {
-		let p = c.xyz / c.w;
-		let uv = f32x2 { p.x * 0.5 + 0.5, 0.5 - p.y * 0.5 };
-		if uv.x >= 0.0 && uv.y >= 0.0 && uv.x <= 1.0 && uv.y <= 1.0 && p.z >= 0.0 && p.z <= 1.0 { // else outside: lit
-			let texel = scene.atlas.xy;
-			let lo = rect.xy + texel * 1.5;
-			let hi = rect.xy + rect.zw - texel * 1.5;
-			let at = std::clamp(rect.xy + uv * rect.zw, lo, hi);
-			let sum = 0.0;
-			const for y in -1..=1 { // unrolled: nine taps, no loop
-				const for x in -1..=1 {
-					sum += shadows.compare(at + f32x2 { x as f32, y as f32 } * texel, p.z, std::Level { 0.0 });
-				}
-			}
-			lit = sum / 9.0;
-		}
-	}
-	return lit;
-}
-
-// GGX distribution, height-correlated Smith visibility, Schlick Fresnel.
-fn brdf(n: f32x3, v: f32x3, l: f32x3, albedo: f32x3, metallic: f32, roughness: f32, f0: f32x3,
-        diffuse_scale: f32) -> f32x3 {
-	let h = std::normalize(v + l);
-	let nl = std::saturate(std::dot(n, l));
-	let nv = std::max(std::dot(n, v), 1e-4);
-	let nh = std::saturate(std::dot(n, h));
-	let vh = std::saturate(std::dot(v, h));
-	let a = roughness * roughness;
-	let a2 = a * a;
-	let d = nh * nh * (a2 - 1.0) + 1.0;
-	let dist = a2 / (PI * d * d);
-	let vis = 0.5 / (nl * std::sqrt(nv * nv * (1.0 - a2) + a2) + nv * std::sqrt(nl * nl * (1.0 - a2) + a2) + 1e-5);
-	let f = f0 + (1.0 - f0) * std::pow(1.0 - vh, 5.0);
-	let diffuse = (1.0 - f) * (1.0 - metallic) * diffuse_scale * albedo / PI;
-	return (diffuse + f * (dist * vis)) * nl;
-}
-
-// Karis's analytic fit of the split-sum environment BRDF (mobile).
-fn env_brdf(f0: f32x3, roughness: f32, nv: f32) -> f32x3 {
-	let c0 = f32x4 { -1.0, -0.0275, -0.572, 0.022 };
-	let c1 = f32x4 { 1.0, 0.0425, 1.04, -0.04 };
-	let r = c0 * roughness + c1;
-	let a004 = std::min(r.x * r.x, std::exp2(-9.28 * nv)) * r.x + r.y;
-	let ab = f32x2 { -1.04, 1.04 } * a004 + r.zw;
-	return f0 * ab.x + ab.y;
-}
-
-fn hemisphere(scene: &constant Scene, dir: f32x3) -> f32x3 {
-	let t = dir.y * 0.5 + 0.5;
-	return std::mix(scene.ground.xyz, scene.sky.xyz, f32x3 { t, t, t });
-}
-
-// Environments (render/ek_environment.h): the same lat-long mapping as the C bake, -Z in the middle, up at the top.
-fn env_uv(d: f32x3) -> f32x2 {
-	return f32x2 { std::atan(d.x, -d.z) / (2.0 * PI) + 0.5, std::acos(std::clamp(d.y, -1.0, 1.0)) / PI };
-}
-
-// Irradiance / pi from the record's 9 harmonics (the basis of ek_env_sh_basis).
-fn env_irradiance(scene: &constant Scene, b: u32, n: f32x3) -> f32x3 {
-	let c = scene.data[b].xyz * 0.282095;
-	c += scene.data[b + 1].xyz * (0.488603 * n.y) + scene.data[b + 2].xyz * (0.488603 * n.z)
-	   + scene.data[b + 3].xyz * (0.488603 * n.x);
-	c += scene.data[b + 4].xyz * (1.092548 * n.x * n.y) + scene.data[b + 5].xyz * (1.092548 * n.y * n.z);
-	c += scene.data[b + 6].xyz * (0.315392 * (3.0 * n.z * n.z - 1.0)) + scene.data[b + 7].xyz * (1.092548 * n.x * n.z);
-	c += scene.data[b + 8].xyz * (0.546274 * (n.x * n.x - n.y * n.y));
-	return std::max(c, f32x3 { 0.0, 0.0, 0.0 });
-}
-
-// The sampler repeats (longitude wraps); latitude must not: v stays half a texel of the coarser level read from the
-// poles, or a lookup straight up would blend in the bottom row (the ground). inv_h: 1 / level 0's height.
-fn env_radiance(env: [sampled; 2]f32, d: f32x3, level: f32, inv_h: f32) -> f32x3 {
-	let uv = env_uv(d);
-	let half_texel = 0.5 * std::exp2(std::ceil(level)) * inv_h;
-	uv.y = std::clamp(uv.y, half_texel, 1.0 - half_texel);
-	return env.sample(uv, std::Level { level }).xyz;
-}
-
 fn sample_backdrop(backdrop: [sampled; 2]f32, uv: f32x2) -> f32x3 {
 	return backdrop.sample(std::clamp(uv, f32x2 { 0.001, 0.001 }, f32x2 { 0.999, 0.999 }), std::Level { 0.0 }).xyz;
 }
 
 // Frosted glass: clear glass reads one refracted sample, rough glass blurs over a small disk.
-fn sample_transmission(scene: &constant Scene, backdrop: [sampled; 2]f32, uv: f32x2, roughness: f32) -> f32x3 {
+fn sample_transmission(scene: &constant ek_scene_shared::Scene, backdrop: [sampled; 2]f32, uv: f32x2, roughness: f32) -> f32x3 {
 	let c = sample_backdrop(backdrop, uv);
 	if roughness > 0.04 { // (one exit, as in shadow_view)
 		let r = roughness * roughness * 0.018;
@@ -320,23 +172,6 @@ fn sample_transmission(scene: &constant Scene, backdrop: [sampled; 2]f32, uv: f3
 		c /= 9.0;
 	}
 	return c;
-}
-
-// A sky's sun: level 0 leaves it out (a few texels across, it would be a blob), so it is drawn here, a
-// limb-darkened disc like ek_env_sun_disc. x: the distance from its centre in radii (big without a sun or behind).
-fn env_sun_x(scene: &constant Scene, eb: u32, d: f32x3) -> f32 {
-	let s = scene.data[eb + 14];
-	let x = 4.0; // none, behind, or under the ground (one exit, as in shadow_view)
-	if s.w > 0.0 && std::dot(d, s.xyz) > 0.0 && d.y >= 0.0 {
-		x = std::asin(std::min(std::length(std::cross(d, s.xyz)), 1.0)) / s.w; // the sine: precise near the centre
-	}
-	return x;
-}
-
-fn env_sun(scene: &constant Scene, eb: u32, x: f32, edge: f32) -> f32x3 {
-	let cover = std::saturate((1.0 - x) / std::max(edge, 1e-4) + 0.5);
-	let mu = std::sqrt(std::saturate(1.0 - x * x));
-	return scene.data[eb + 15].xyz * (cover * (1.0 - 0.6 * (1.0 - mu)));
 }
 
 // What the fragment shaders see: set 0, the slots, the varyings.
@@ -362,7 +197,7 @@ fn mesh_fs(i: MeshIn) -> Painted with (frag: std::Fragment) {
 	// by the instance's.
 	let m4 = i.frame[mb + 4];
 	let m5 = i.frame[mb + 5];
-	let base_w = (i.tex_override & 0x80000000) != 0 ? (i.tex_override & 0x7FFFFFFF) : std::float_bits_to_uint(m4.x);
+	let base_w = (i.tex_override & 0x80000000) != 0 ? (i.tex_override & 0x3FFFFFFF) : std::float_bits_to_uint(m4.x);
 	let t = ek_shared::sampled(base_w, i.tex0, i.smp0).sample(i.uv); // premultiplied
 	let mr = ek_shared::sampled(std::float_bits_to_uint(m4.y), i.tex1, i.smp1).sample(i.uv);
 	let nt = ek_shared::sampled(std::float_bits_to_uint(m4.z), i.tex2, i.smp2).sample(i.uv).xyz;
@@ -406,98 +241,11 @@ fn mesh_fs(i: MeshIn) -> Painted with (frag: std::Fragment) {
 	let f0 = std::mix(f32x3 { f0_diel, f0_diel, f0_diel }, base.xyz, f32x3 { metallic, metallic, metallic });
 	let diffuse_scale = 1.0 - transmission;
 
-	let color = f32x3 { 0.0, 0.0, 0.0 };
-	let count = i.scene.info.x;
-	let l: u32 = 0;
-	for ; l < count; l += 1 {
-		let l0: f32x4;
-		let l1: f32x4;
-		let l2: f32x4;
-		let l3: f32x4;
-		if l < UNIFORM_LIGHTS {
-			let lb = DATA_LIGHTS + l * 4;
-			l0 = i.scene.data[lb];
-			l1 = i.scene.data[lb + 1];
-			l2 = i.scene.data[lb + 2];
-			l3 = i.scene.data[lb + 3];
-		} else {
-			let lb = i.scene.info.y + (l - UNIFORM_LIGHTS) * 4;
-			l0 = i.frame[lb];
-			l1 = i.frame[lb + 1];
-			l2 = i.frame[lb + 2];
-			l3 = i.frame[lb + 3];
-		}
-		let kind = std::float_bits_to_uint(l1.w);
-		let views = (i.scene.info.w & SCENE_SHADOWS) != 0 ? std::float_bits_to_uint(l3.z) : 0; // its first view + 1
-		let dir: f32x3;
-		let strength = 1.0;
-		// The shadow view to look up (+ 1; 0: none), found first so the lookup's nine taps are in the shader once
-		// (three copies spilled registers: on Intel the loop cost three times what it does now).
-		let view: u32 = 0;
-		let fade = 0.0; // the sun's shadows fading out over the last tenth of their distance
-		if kind == LIGHT_DIRECTIONAL {
-			dir = -l1.xyz;
-			let depth = std::dot(i.world - i.scene.camera.xyz, i.scene.forward.xyz);
-			if views != 0 && depth < i.scene.atlas.z { // the cascade the view depth falls in
-				let c: u32 = 0;
-				for c + 1 < i.scene.info2.z && depth > i.scene.splits[c] {
-					c += 1;
-				}
-				view = views + c;
-				fade = std::saturate((depth - i.scene.forward.w) / std::max(i.scene.atlas.z - i.scene.forward.w, 1e-4));
-			}
-		} else {
-			let to = l0.xyz - i.world;
-			let d2 = std::max(std::dot(to, to), 1e-4);
-			dir = to * std::inverse_sqrt(d2);
-			// Inverse square, windowed to reach 0 at the range (Karis 2013).
-			let w = std::saturate(1.0 - std::pow(d2 / (l0.w * l0.w), 2.0));
-			strength = w * w / (d2 + 1.0);
-			if kind == LIGHT_SPOT {
-				let cd = std::dot(-dir, l1.xyz);
-				let s = std::saturate((cd - l3.x) * l3.y);
-				strength *= s * s;
-			}
-			if views != 0 {
-				view = views;
-				if kind == LIGHT_POINT { // the cube face (+X -X +Y -Y +Z -Z) the light looks through to here
-					let a = std::abs(to);
-					view += a.x >= a.y && a.x >= a.z ? (to.x <= 0.0 ? 0 : 1)
-					      : a.y >= a.z ? (to.y <= 0.0 ? 2 : 3) : (to.z <= 0.0 ? 4 : 5);
-				}
-			}
-		}
-		// Facing away (brdf would give 0) or out of reach: no light, and no taps.
-		if strength <= 0.0 || std::dot(n, dir) <= 0.0 {
-			continue;
-		}
-		if view != 0 {
-			strength *= std::mix(shadow_view(&i.scene, shadows, view - 1, i.world, gn), 1.0, fade);
-		}
-		// Intensity 1 shows a white surface facing the light at full colour: pi cancels Lambert's 1 / pi.
-		color += brdf(n, v, dir, base.xyz, metallic, roughness, f0, diffuse_scale) * l2.xyz * (strength * PI);
-	}
+	let color = ek_scene_shared::shade(&i.scene, &i.frame, env, shadows, ek_scene_shared::Surface {
+		i.world, n, gn, base.xyz, metallic, roughness, occlusion, f0, diffuse_scale, 0.0,
+	});
 	let nv = std::max(std::dot(n, v), 1e-4);
-	let r = std::reflect(-v, n);
-	let diffuse_light: f32x3;
-	let specular_light: f32x3;
-	if i.scene.info2.w != 0 { // image-based: the harmonics, and the level made for this roughness
-		let eb = i.scene.info2.w - 1;
-		let p = i.scene.data[eb + 13];
-		diffuse_light = env_irradiance(&i.scene, eb, n) * p.x;
-		let level = roughness * p.y;
-		specular_light = env_radiance(env, r, level, p.w);
-		// The sun fades as level 0 does (between levels 0 and 1 the sampler blends them; level 1 on has it baked
-		// in). The rim: a tenth of the radius.
-		specular_light += env_sun(&i.scene, eb, env_sun_x(&i.scene, eb, r), 0.1) * std::saturate(1.0 - level);
-		specular_light *= p.x;
-	} else {
-		diffuse_light = hemisphere(&i.scene, n);
-		specular_light = hemisphere(&i.scene, r);
-	}
-	let spec_env = env_brdf(f0, roughness, nv);
-	color += diffuse_light * base.xyz * ((1.0 - metallic) * diffuse_scale * occlusion);
-	color += specular_light * spec_env * occlusion;
+	let spec_env = ek_scene_shared::env_brdf(f0, roughness, nv);
 	if transmission > 0.0 {
 		let screen_uv = frag.coord.xy * i.scene.viewport.zw;
 		let refr = std::refract(-v, n, 1.0 / ior);
@@ -521,6 +269,7 @@ fn mesh_fs(i: MeshIn) -> Painted with (frag: std::Fragment) {
 		alpha = std::mix(alpha, 1.0, transmission);
 	}
 	color += m1.xyz * et.xyz; // emissive (white: the texture's opaque, premultiplied)
+	color = ek_scene_shared::fog(&i.scene, env, color, i.world);
 	return { f32x4 { color * alpha, alpha } };
 }
 
@@ -558,11 +307,16 @@ fn sky_fs(i: SkyIn) -> Painted {
 	                std::dot(i.scene.data[eb + 11], h), std::dot(i.scene.data[eb + 12], h) };
 	let d = std::normalize(w.xyz / w.w - i.scene.camera.xyz);
 	let p = i.scene.data[eb + 13];
-	let x = env_sun_x(&i.scene, eb, d);
+	let x = ek_scene_shared::env_sun_x(&i.scene, eb, d);
 	let edge = std::min(std::fwidth(x), 1.0); // a pixel: an antialiased rim
 	let env = ek_shared::sampled(std::float_bits_to_uint(i.scene.sky.w), i.env_map, i.env_smp);
-	let c = env_radiance(env, d, p.z, p.w) + env_sun(&i.scene, eb, x, edge) * std::saturate(1.0 - p.z);
-	return { f32x4 { c * p.x, 1.0 } };
+	let c = (ek_scene_shared::env_radiance(env, d, p.z, p.w) + ek_scene_shared::env_sun(&i.scene, eb, x, edge) * std::saturate(1.0 - p.z)) * p.x;
+	// The fog down to the horizon (a ray that never ends).
+	let f = ek_scene_shared::fog_amount(&i.scene, d, -1.0);
+	if f > 0.0 {
+		c = std::mix(c, ek_scene_shared::fog_inscatter(&i.scene, env, d), f32x3 { f, f, f });
+	}
+	return { f32x4 { c, 1.0 } };
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -595,6 +349,78 @@ struct CopyIn {
 fn copy_fs(i: CopyIn) -> Painted {
 	let backdrop = ek_shared::sampled(std::float_bits_to_uint(i.scene.atlas.w), i.backdrop_map, i.backdrop_smp);
 	return { backdrop.sample(i.uv, std::Level { 0.0 }) };
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Bloom (ek_render_mesh.c's ek_render3d_bloom): full-screen passes over the copy's triangle, the source in the
+// backdrop's binding. The uniform's header: viewport = the source's size and texel; camera = threshold, strength,
+// 1 when the source is the scene's image (the bright part, each group weighed against flicker).
+
+fn bloom_luma(c: f32x3) -> f32 {
+	return std::dot(c, f32x3 { 0.2126, 0.7152, 0.0722 });
+}
+
+// Jimenez's 13 taps: a box of 4 in the middle (half the weight) and 4 overlapping boxes round it (an eighth each).
+[[stage(.Fragment)]]
+fn bloom_down_fs(i: CopyIn) -> Painted {
+	let src = ek_shared::sampled(std::float_bits_to_uint(i.scene.atlas.w), i.backdrop_map, i.backdrop_smp);
+	let t = i.scene.viewport.zw;
+	let l = std::Level { 0.0 };
+	let a = src.sample(i.uv + t * f32x2 { -2.0, -2.0 }, l).xyz;
+	let b = src.sample(i.uv + t * f32x2 { 0.0, -2.0 }, l).xyz;
+	let c = src.sample(i.uv + t * f32x2 { 2.0, -2.0 }, l).xyz;
+	let d = src.sample(i.uv + t * f32x2 { -1.0, -1.0 }, l).xyz;
+	let e = src.sample(i.uv + t * f32x2 { 1.0, -1.0 }, l).xyz;
+	let f = src.sample(i.uv + t * f32x2 { -2.0, 0.0 }, l).xyz;
+	let g = src.sample(i.uv, l).xyz;
+	let h = src.sample(i.uv + t * f32x2 { 2.0, 0.0 }, l).xyz;
+	let j = src.sample(i.uv + t * f32x2 { -1.0, 1.0 }, l).xyz;
+	let k = src.sample(i.uv + t * f32x2 { 1.0, 1.0 }, l).xyz;
+	let m = src.sample(i.uv + t * f32x2 { -2.0, 2.0 }, l).xyz;
+	let n = src.sample(i.uv + t * f32x2 { 0.0, 2.0 }, l).xyz;
+	let o = src.sample(i.uv + t * f32x2 { 2.0, 2.0 }, l).xyz;
+	let g0 = (d + e + j + k) * 0.25;
+	let g1 = (a + b + f + g) * 0.25;
+	let g2 = (b + c + g + h) * 0.25;
+	let g3 = (f + g + m + n) * 0.25;
+	let g4 = (g + h + n + o) * 0.25;
+	let w0 = 0.5;
+	let w1 = 0.125;
+	let w2 = 0.125;
+	let w3 = 0.125;
+	let w4 = 0.125;
+	if i.scene.camera.z > 0.5 {
+		w0 = w0 / (1.0 + bloom_luma(g0));
+		w1 = w1 / (1.0 + bloom_luma(g1));
+		w2 = w2 / (1.0 + bloom_luma(g2));
+		w3 = w3 / (1.0 + bloom_luma(g3));
+		w4 = w4 / (1.0 + bloom_luma(g4));
+	}
+	let sum = (g0 * w0 + g1 * w1 + g2 * w2 + g3 * w3 + g4 * w4) / (w0 + w1 + w2 + w3 + w4);
+	if i.scene.camera.z > 0.5 {
+		// Only what is over the threshold, with a soft knee half the threshold wide.
+		let peak = std::max(sum.x, std::max(sum.y, sum.z));
+		let knee = i.scene.camera.x * 0.5;
+		let soft = std::clamp(peak - i.scene.camera.x + knee, 0.0, 2.0 * knee);
+		soft = soft * soft / (4.0 * knee + 1e-5);
+		let over = std::max(soft, peak - i.scene.camera.x);
+		sum = sum * (over / std::max(peak, 1e-5));
+	}
+	return { f32x4 { sum, 1.0 } };
+}
+
+// A 3x3 tent over the smaller level, added (additive blend) into the bigger one, times the strength.
+[[stage(.Fragment)]]
+fn bloom_up_fs(i: CopyIn) -> Painted {
+	let src = ek_shared::sampled(std::float_bits_to_uint(i.scene.atlas.w), i.backdrop_map, i.backdrop_smp);
+	let t = i.scene.viewport.zw;
+	let l = std::Level { 0.0 };
+	let c = src.sample(i.uv, l).xyz * 4.0;
+	c += (src.sample(i.uv + f32x2 { t.x, 0.0 }, l).xyz + src.sample(i.uv - f32x2 { t.x, 0.0 }, l).xyz
+	    + src.sample(i.uv + f32x2 { 0.0, t.y }, l).xyz + src.sample(i.uv - f32x2 { 0.0, t.y }, l).xyz) * 2.0;
+	c += src.sample(i.uv + t, l).xyz + src.sample(i.uv - t, l).xyz
+	   + src.sample(i.uv + f32x2 { t.x, -t.y }, l).xyz + src.sample(i.uv + f32x2 { -t.x, t.y }, l).xyz;
+	return { f32x4 { c * (i.scene.camera.y / 16.0), 0.0 } };
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -648,11 +474,259 @@ fn line_vs(b: Data) -> LineOut with (vert: std::Vertex) {
 	let p = end_b ? pb : pa;
 	let offset = side * s + (end_b ? along : -along);
 	p = f32x4 { p.xy + offset * b.scene.viewport.zw * (2.0 * p.w), p.zw };
-	let c = unpack_color(std::float_bits_to_uint(r1.w));
+	let c = ek_scene_shared::unpack_color(std::float_bits_to_uint(r1.w));
 	return { p, f32x4 { c.xyz * c.w, c.w } };
 }
 
 [[stage(.Fragment)]]
 fn line_fs(i: ColorVaryings) -> Painted {
 	return { i.color };
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Ink (ek_render_mesh.c's ek_render3d_ink). normals_fs draws the opaque meshes once more, single-sampled: the surface's
+// normal facing the camera (world) and its view depth (0 where nothing is). ink_fs then reads that (the environment's
+// binding; negative depth: a mesh casting no shadow) and the image (the backdrop's) and writes the image with ink lines where depth or normal break, and with
+// short shadows marched towards the sun on the depth it sees. Its uniform's header: camera: position, line width
+// (pixels); forward: the camera's forward, contact strength; sky: right / projection x scale, the normals' word;
+// ground: up / projection y scale, 1 if orthographic; splits: ink colour (linear), contact length; atlas: towards the
+// sun, the image's word; info.x: the ink's opacity (0..255); fog: ambient occlusion's strength (0: none), its
+// texture's size (yz) and word (that texture is in the base colour's binding).
+
+[[stage(.Fragment)]]
+fn normals_fs(i: MeshIn) -> Painted with (frag: std::Fragment) {
+	let n = std::normalize(i.normal);
+	if !frag.front_facing {
+		n = -n;
+	}
+	// Meshes that cast no shadow keep their lines but not their contact shadows: their depth goes negative.
+	let depth = std::dot(i.world - i.scene.camera.xyz, i.scene.forward.xyz);
+	return { f32x4 { n, (i.tex_override & 0x40000000) != 0 ? -depth : depth } };
+}
+
+// The view depth's reciprocal: flat surfaces are linear in it across the screen; nothing is 0 (infinitely far).
+fn ink_inverse(d: f32) -> f32 {
+	return d > 0.0 ? 1.0 / d : 0.0;
+}
+
+// How much a neighbour pair breaks the middle: depth (the reciprocal's second difference, against the middle's) and
+// the normals' turn.
+fn ink_edge(c: f32x4, a: f32x4, b: f32x4) -> f32 {
+	if c.w < 0.0 && a.w < 0.0 && b.w < 0.0 { // inside a mesh casting no shadow (a shade): no lines across it
+		return 0.0;
+	}
+	let ic = ink_inverse(std::abs(c.w));
+	let lap = std::abs(ink_inverse(std::abs(a.w)) + ink_inverse(std::abs(b.w)) - 2.0 * ic) / std::max(ic, 1e-6);
+	let depth_edge = std::smoothstep(0.04, 0.12, lap);
+	let turn = 0.0;
+	if a.w != 0.0 && b.w != 0.0 {
+		turn = std::max(1.0 - std::dot(c.xyz, a.xyz), 1.0 - std::dot(c.xyz, b.xyz));
+	}
+	return std::max(depth_edge, std::smoothstep(0.25, 0.5, turn));
+}
+
+// Ambient occlusion (ground truth AO: Jimenez et al. 2016, two slices of 2 x 4 steps), at half the image's size, from
+// normals_fs's texture. Its uniform's header: camera: position, radius (world); forward, sky and ground as ink_fs's;
+// viewport: this pass's size and texel; atlas.xy: the normals' size. Writes how open the surface is (1: nothing near)
+// and its view depth. The slices turn from pixel to pixel in a 4x4 pattern, which ink_fs's 4x4 blur takes out.
+
+// From the camera to the point at uv and view depth d.
+fn ink_ray(scene: &constant ek_scene_shared::Scene, uv: f32x2, d: f32) -> f32x3 {
+	let ndc = f32x2 { uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0 };
+	let k = scene.ground.w > 0.5 ? 1.0 : d;
+	return scene.forward.xyz * d + scene.sky.xyz * (ndc.x * k) + scene.ground.xyz * (ndc.y * k);
+}
+
+[[stage(.Fragment)]]
+fn ao_fs(i: CopyIn) -> Painted {
+	let normals = ek_shared::sampled(std::float_bits_to_uint(i.scene.sky.w), i.env_map, i.env_smp);
+	let full = i.scene.atlas.xy;
+	let uv = (std::floor(i.uv * full) + f32x2 { 0.5, 0.5 }) / full; // one texel's normal and depth, never a blend
+	let c = normals.sample(uv, std::Level { 0.0 });
+	let depth = std::abs(c.w);
+	let ortho = i.scene.ground.w > 0.5;
+	let radius = i.scene.camera.w;
+	// The radius on the image, in uv. Under a pixel and a half there is nothing to see; close up it stops at a
+	// quarter of the height, which keeps the steps near each other.
+	let up = std::length(i.scene.ground.xyz) * (ortho ? 1.0 : std::max(depth, 1e-4));
+	let reach = std::min(radius / up * 0.5, 0.25);
+	let pixels = reach * full.y;
+	let open = 1.0;
+	if depth > 0.0 && pixels > 1.5 {
+		let p = ink_ray(&i.scene, uv, depth);
+		let v = ortho ? -i.scene.forward.xyz : -std::normalize(p);
+		p = p + v * (depth * 0.0015); // half floats: without it flat ground shadows itself
+		let right = std::normalize(i.scene.sky.xyz);
+		let above = std::normalize(i.scene.ground.xyz);
+		let cell = std::floor(i.uv * i.scene.viewport.xy);
+		let cx = cell.x - 4.0 * std::floor(cell.x * 0.25);
+		let cy = cell.y - 4.0 * std::floor(cell.y * 0.25);
+		let turn = std::fract((cx * 5.0 + cy * 4.0) / 16.0 + cy * 0.4375);
+		let shift = std::fract((cx * 7.0 + cy * 3.0) / 16.0 + 0.03125);
+		let sum = 0.0;
+		let k = 0.0;
+		for ; k < 2.0; k += 1.0 {
+			let phi = (k + turn) * 1.5707963;
+			let dir = f32x2 { std::cos(phi), std::sin(phi) };
+			let slice = right * dir.x + above * dir.y;
+			let along = slice - v * std::dot(slice, v);
+			let axis = std::normalize(std::cross(along, v));
+			let flat = c.xyz - axis * std::dot(c.xyz, axis);
+			let len = std::max(std::length(flat), 1e-4);
+			let lean = std::clamp(std::dot(flat, v) / len, -1.0, 1.0);
+			let n = std::dot(along, flat) < 0.0 ? -std::acos(lean) : std::acos(lean);
+			let low0 = std::cos(n - 1.5707963);
+			let low1 = std::cos(n + 1.5707963);
+			let h0 = low0;
+			let h1 = low1;
+			let step = f32x2 { dir.x * full.y / full.x, -dir.y } * reach;
+			let s = 0.0;
+			for ; s < 4.0; s += 1.0 {
+				let t = (s + shift) / 4.0;
+				let away = step * std::max(t * t, 1.0 / pixels); // closer together near the point
+				let side = 0.0;
+				for ; side < 2.0; side += 1.0 {
+					let q = side < 0.5 ? uv + away : uv - away;
+					if q.x > 0.0 && q.x < 1.0 && q.y > 0.0 && q.y < 1.0 {
+						q = (std::floor(q * full) + f32x2 { 0.5, 0.5 }) / full;
+						let seen = std::abs(normals.sample(q, std::Level { 0.0 }).w);
+						if seen > 0.0 {
+							let to = ink_ray(&i.scene, q, seen) - p;
+							let far = std::max(std::length(to), 1e-5);
+							let weight = std::saturate((1.0 - far / radius) * 2.0);
+							let cosine = std::dot(to, v) / far;
+							if side < 0.5 {
+								h1 = std::max(h1, std::mix(low1, cosine, weight));
+							} else {
+								h0 = std::max(h0, std::mix(low0, cosine, weight));
+							}
+						}
+					}
+				}
+			}
+			let a0 = -std::acos(std::clamp(h0, -1.0, 1.0));
+			let a1 = std::acos(std::clamp(h1, -1.0, 1.0));
+			a0 = n + std::max(a0 - n, -1.5707963);
+			a1 = n + std::min(a1 - n, 1.5707963);
+			let sn = std::sin(n);
+			sum += len * 0.25 * (2.0 * lean + 2.0 * (a0 + a1) * sn - std::cos(2.0 * a0 - n) - std::cos(2.0 * a1 - n));
+		}
+		open = std::mix(1.0, std::saturate(sum * 0.5), std::saturate((pixels - 1.5) * 0.5));
+	}
+	return { f32x4 { open, depth, 0.0, 1.0 } };
+}
+
+// How open the surface at uv is: the 4x4 AO texels round it, those on its own plane. A plane's 1 / depth is linear on
+// the image, so its depth at each texel is known exactly: ground seen edge on blurs as well as a wall does.
+fn ink_ao(scene: &constant ek_scene_shared::Scene, ao: [sampled; 2]f32, uv: f32x2, c: f32x4) -> f32 {
+	let size = scene.fog.yz;
+	let d = std::abs(c.w);
+	let ortho = scene.ground.w > 0.5;
+	let plane = std::dot(c.xyz, ink_ray(scene, uv, d));
+	let slope = std::dot(c.xyz, scene.forward.xyz);
+	let base = std::floor(uv * size - f32x2 { 1.5, 1.5 });
+	let sum = 0.0;
+	let total = 0.0;
+	let k = 0.0;
+	for ; k < 16.0; k += 1.0 {
+		let y = std::floor(k * 0.25);
+		let q = (base + f32x2 { k - y * 4.0 + 0.5, y + 0.5 }) / size;
+		let t = ao.sample(q, std::Level { 0.0 });
+		// The plane's depth over the texel's own: 1 on the same surface.
+		let ratio = 0.0;
+		if ortho {
+			let at = std::dot(c.xyz, ink_ray(scene, q, 0.0));
+			ratio = std::abs(slope) > 1e-3 ? (plane - at) / slope / std::max(t.y, 1e-4) : d / std::max(t.y, 1e-4);
+		} else {
+			ratio = std::abs(plane) > 1e-5 * d ? plane / (std::dot(c.xyz, ink_ray(scene, q, 1.0)) * std::max(t.y, 1e-4)) : d / std::max(t.y, 1e-4);
+		}
+		let weight = std::saturate(1.0 - std::abs(ratio - 1.0) * 40.0) + 1e-4;
+		if t.y > 0.0 {
+			sum += t.x * weight;
+			total += weight;
+		}
+	}
+	return total > 0.0 ? sum / total : 1.0;
+}
+
+[[stage(.Fragment)]]
+fn ink_fs(i: CopyIn) -> Painted {
+	let image = ek_shared::sampled(std::float_bits_to_uint(i.scene.atlas.w), i.backdrop_map, i.backdrop_smp);
+	let normals = ek_shared::sampled(std::float_bits_to_uint(i.scene.sky.w), i.env_map, i.env_smp);
+	let size = i.scene.viewport.xy;
+	let texel = i.scene.viewport.zw;
+	let uv = (std::floor(i.uv * size) + f32x2 { 0.5, 0.5 }) * texel; // texel centres: the normals are never blended
+	let color = image.sample(uv, std::Level { 0.0 });
+	let c = normals.sample(uv, std::Level { 0.0 });
+
+	// Contact shadows: march from the surface towards the sun; a step behind what the image saw there is in shadow.
+	let shade = 1.0;
+	let strength = i.scene.forward.w;
+	if strength > 0.0 && c.w > 0.0 {
+		let ndc = f32x2 { uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0 };
+		let k = i.scene.ground.w > 0.5 ? 1.0 : c.w;
+		let world = i.scene.camera.xyz + i.scene.forward.xyz * c.w + i.scene.sky.xyz * (ndc.x * k) + i.scene.ground.xyz * (ndc.y * k);
+		let sun = i.scene.atlas.xyz;
+		if std::dot(c.xyz, sun) > 0.0 {
+			let reach = i.scene.splits.w;
+			let start = world + c.xyz * (0.002 * c.w + 0.01);
+			// Clip coordinates and view depth are linear along the ray: project its ends, blend between them.
+			let c0 = i.scene.view_proj * f32x4 { start, 1.0 };
+			let c1 = i.scene.view_proj * f32x4 { start + sun * reach, 1.0 };
+			let d0 = std::dot(start - i.scene.camera.xyz, i.scene.forward.xyz);
+			let d1 = d0 + std::dot(sun, i.scene.forward.xyz) * reach;
+			// As many steps as the ray covers pixels / 4 (2 to 12): far away it is short on screen.
+			let p0 = c0.xy / std::max(c0.w, 1e-4);
+			let p1 = c1.xy / std::max(c1.w, 1e-4);
+			let pixels = std::length((p1 - p0) * size * 0.5);
+			let steps = std::clamp(std::ceil(pixels * 0.25), 2.0, 12.0);
+			let jitter = std::fract(std::sin(std::dot(uv * size, f32x2 { 12.9898, 78.233 })) * 43758.547);
+			let hit = 0.0;
+			let s = 0.0;
+			for ; s < steps; s += 1.0 {
+				let t = (s + jitter) / steps;
+				let clip = std::mix(c0, c1, f32x4 { t, t, t, t });
+				if clip.w > 0.0 {
+					let quv = f32x2 { clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5 };
+					if quv.x > 0.0 && quv.x < 1.0 && quv.y > 0.0 && quv.y < 1.0 {
+						let seen = normals.sample(quv, std::Level { 0.0 }).w;
+						let dq = d0 + (d1 - d0) * t;
+						let behind = dq - seen;
+						if seen > 0.0 && behind > 0.003 * dq && behind < reach * 2.0 { // half floats: 0.05% of the depth
+							hit = std::max(hit, 1.0 - t * t);
+						}
+					}
+				}
+			}
+			shade = 1.0 - strength * hit;
+		}
+	}
+
+	// Ink: the line's half width in whole texels, tested across both diagonals and both axes.
+	let ink = 0.0;
+	let width = i.scene.camera.w;
+	if width > 0.0 {
+		let r = std::max(std::round(width * 0.5), 1.0);
+		let dx = f32x2 { texel.x * r, 0.0 };
+		let dy = f32x2 { 0.0, texel.y * r };
+		let l = normals.sample(uv - dx, std::Level { 0.0 });
+		let rr = normals.sample(uv + dx, std::Level { 0.0 });
+		let u = normals.sample(uv - dy, std::Level { 0.0 });
+		let d = normals.sample(uv + dy, std::Level { 0.0 });
+		let ul = normals.sample(uv - dx - dy, std::Level { 0.0 });
+		let dr = normals.sample(uv + dx + dy, std::Level { 0.0 });
+		let ur = normals.sample(uv + dx - dy, std::Level { 0.0 });
+		let dl = normals.sample(uv - dx + dy, std::Level { 0.0 });
+		if c.w != 0.0 || l.w != 0.0 || rr.w != 0.0 || u.w != 0.0 || d.w != 0.0 {
+			let e = std::max(std::max(ink_edge(c, l, rr), ink_edge(c, u, d)), std::max(ink_edge(c, ul, dr), ink_edge(c, ur, dl)));
+			// Far lines thin out into the haze, so distant ground stays quiet.
+			let near = c.w != 0.0 ? std::abs(c.w) : std::max(std::max(std::abs(l.w), std::abs(rr.w)), std::max(std::abs(u.w), std::abs(d.w)));
+			ink = e * std::saturate(1.5 - near * 0.012) * (i.scene.info.x as f32 / 255.0);
+		}
+	}
+	if i.scene.fog.x > 0.0 && c.w != 0.0 {
+		shade *= std::pow(ink_ao(&i.scene, ek_shared::sampled(std::float_bits_to_uint(i.scene.fog.w), i.tex0, i.smp0), uv, c), i.scene.fog.x);
+	}
+	let lit = color.xyz * shade;
+	return { f32x4 { std::mix(lit, i.scene.splits.xyz, f32x3 { ink, ink, ink }), color.w } };
 }

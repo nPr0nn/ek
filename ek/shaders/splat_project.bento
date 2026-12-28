@@ -1,0 +1,34 @@
+// The GPU sort's first pass for a scene's splats (ek/render/ek_render_splat.c): one thread a splat projects and lights
+// it (ek_splat_shared::project) into the projected buffer and writes its sort key, far first, culled last; threads
+// past the splats fill the sort's padding. sort.bento orders the keys next, splat.bento's splat_vs draws them.
+import std;
+import ek_splat_shared;
+
+// Set 0 (ek_gpu.h): the scene's uniform, then the bound buffers (bindings 5 to 7).
+struct Data {
+	[[constant(0)]] scene:     ek_splat_shared::SplatScene,
+	[[storage(4)]]  splats:    [array; _]u32x4, // every cloud, two words a splat
+	[[storage(5)]]  keys:      [array; _]u32x2, // key, scene-local instance
+	[[storage(6)]]  projected: [array; _]u32x4, // two words a splat
+}
+
+[[stage(.Compute), workgroup_size(256, 1, 1)]]
+fn splat_project(d: Data) with (dispatch: std::Dispatch) {
+	let g = dispatch.thread.id.x;
+	thread if g >= d.scene.info.y {
+		return;
+	}
+	let kb = d.scene.info2.x + g;
+	thread if g >= d.scene.info.x {
+		d.keys[kb] = u32x2 { 0xFFFFFFFF, 0xFFFFFFFF };
+		return;
+	}
+	let at = ek_splat_shared::find_draw(&d.scene, g);
+	let a = d.splats[at.y * 2];
+	let b = d.splats[at.y * 2 + 1];
+	let p = ek_splat_shared::project(&d.scene, at.x, a, b);
+	let pi = d.scene.info2.y + g;
+	d.projected[pi * 2] = p.a;
+	d.projected[pi * 2 + 1] = p.b;
+	d.keys[kb] = u32x2 { ek_splat_shared::depth_key(&d.scene, at.x, a, p.a.w != 0), g };
+}

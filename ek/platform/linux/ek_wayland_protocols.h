@@ -84,6 +84,8 @@ struct xdg_activation_v1;
 struct xdg_activation_token_v1;
 struct zxdg_decoration_manager_v1;
 struct zxdg_toplevel_decoration_v1;
+struct zxdg_output_manager_v1;
+struct zxdg_output_v1;
 struct xdg_wm_base;
 struct xdg_positioner;
 struct xdg_surface;
@@ -141,6 +143,8 @@ static const struct wl_interface xdg_activation_v1_interface;
 static const struct wl_interface xdg_activation_token_v1_interface;
 static const struct wl_interface zxdg_decoration_manager_v1_interface;
 static const struct wl_interface zxdg_toplevel_decoration_v1_interface;
+static const struct wl_interface zxdg_output_manager_v1_interface;
+static const struct wl_interface zxdg_output_v1_interface;
 static const struct wl_interface xdg_wm_base_interface;
 static const struct wl_interface xdg_positioner_interface;
 static const struct wl_interface xdg_surface_interface;
@@ -304,6 +308,8 @@ static const struct wl_interface *ek_wl_types[] = {
   &wl_surface_interface,
   &zxdg_toplevel_decoration_v1_interface,
   &xdg_toplevel_interface,
+  &zxdg_output_v1_interface,
+  &wl_output_interface,
   &xdg_positioner_interface,
   &xdg_surface_interface,
   &wl_surface_interface,
@@ -2788,11 +2794,76 @@ static inline void zxdg_toplevel_decoration_v1_unset_mode(const ek_wl_calls_t *c
   c->proxy_marshal_flags((struct wl_proxy *)obj, 2, NULL, c->proxy_get_version((struct wl_proxy *)obj), 0);
 }
 
+// zxdg_output_manager_v1 (version 3, xdg-output-unstable-v1.xml)
+static const struct wl_message zxdg_output_manager_v1_requests[] = {
+  { "destroy", "", ek_wl_types + 0 },
+  { "get_xdg_output", "no", ek_wl_types + 154 },
+};
+static const struct wl_interface zxdg_output_manager_v1_interface = { "zxdg_output_manager_v1", 3, 2, zxdg_output_manager_v1_requests, 0, NULL };
+#define ZXDG_OUTPUT_MANAGER_V1_DESTROY_SINCE_VERSION 1
+#define ZXDG_OUTPUT_MANAGER_V1_GET_XDG_OUTPUT_SINCE_VERSION 1
+static inline void zxdg_output_manager_v1_set_user_data(const ek_wl_calls_t *c, struct zxdg_output_manager_v1 *obj, void *data) {
+  c->proxy_set_user_data((struct wl_proxy *)obj, data);
+}
+static inline void *zxdg_output_manager_v1_get_user_data(const ek_wl_calls_t *c, struct zxdg_output_manager_v1 *obj) {
+  return c->proxy_get_user_data((struct wl_proxy *)obj);
+}
+static inline u32 zxdg_output_manager_v1_get_version(const ek_wl_calls_t *c, struct zxdg_output_manager_v1 *obj) {
+  return c->proxy_get_version((struct wl_proxy *)obj);
+}
+static inline void zxdg_output_manager_v1_destroy(const ek_wl_calls_t *c, struct zxdg_output_manager_v1 *obj) {
+  c->proxy_marshal_flags((struct wl_proxy *)obj, 0, NULL, c->proxy_get_version((struct wl_proxy *)obj), EK_WL_MARSHAL_FLAG_DESTROY);
+}
+static inline struct zxdg_output_v1 *zxdg_output_manager_v1_get_xdg_output(const ek_wl_calls_t *c, struct zxdg_output_manager_v1 *obj, struct wl_output *output) {
+  return (struct zxdg_output_v1 *)c->proxy_marshal_flags((struct wl_proxy *)obj, 1, &zxdg_output_v1_interface, c->proxy_get_version((struct wl_proxy *)obj), 0, NULL, output);
+}
+
+// zxdg_output_v1 (version 3, xdg-output-unstable-v1.xml)
+static const struct wl_message zxdg_output_v1_requests[] = {
+  { "destroy", "", ek_wl_types + 0 },
+};
+static const struct wl_message zxdg_output_v1_events[] = {
+  { "logical_position", "ii", ek_wl_types + 0 },
+  { "logical_size", "ii", ek_wl_types + 0 },
+  { "done", "", ek_wl_types + 0 },
+  { "name", "2s", ek_wl_types + 0 },
+  { "description", "2s", ek_wl_types + 0 },
+};
+static const struct wl_interface zxdg_output_v1_interface = { "zxdg_output_v1", 3, 1, zxdg_output_v1_requests, 5, zxdg_output_v1_events };
+#define ZXDG_OUTPUT_V1_DESTROY_SINCE_VERSION 1
+#define ZXDG_OUTPUT_V1_LOGICAL_POSITION_SINCE_VERSION 1
+#define ZXDG_OUTPUT_V1_LOGICAL_SIZE_SINCE_VERSION 1
+#define ZXDG_OUTPUT_V1_DONE_SINCE_VERSION 1
+#define ZXDG_OUTPUT_V1_NAME_SINCE_VERSION 2
+#define ZXDG_OUTPUT_V1_DESCRIPTION_SINCE_VERSION 2
+struct zxdg_output_v1_listener {
+  void (*logical_position)(void *data, struct zxdg_output_v1 *zxdg_output_v1, s32 x, s32 y);
+  void (*logical_size)(void *data, struct zxdg_output_v1 *zxdg_output_v1, s32 width, s32 height);
+  void (*done)(void *data, struct zxdg_output_v1 *zxdg_output_v1);
+  void (*name)(void *data, struct zxdg_output_v1 *zxdg_output_v1, const c8 *name);
+  void (*description)(void *data, struct zxdg_output_v1 *zxdg_output_v1, const c8 *description);
+};
+static inline int zxdg_output_v1_add_listener(const ek_wl_calls_t *c, struct zxdg_output_v1 *obj, const struct zxdg_output_v1_listener *listener, void *data) {
+  return c->proxy_add_listener((struct wl_proxy *)obj, (void (**)(void))listener, data);
+}
+static inline void zxdg_output_v1_set_user_data(const ek_wl_calls_t *c, struct zxdg_output_v1 *obj, void *data) {
+  c->proxy_set_user_data((struct wl_proxy *)obj, data);
+}
+static inline void *zxdg_output_v1_get_user_data(const ek_wl_calls_t *c, struct zxdg_output_v1 *obj) {
+  return c->proxy_get_user_data((struct wl_proxy *)obj);
+}
+static inline u32 zxdg_output_v1_get_version(const ek_wl_calls_t *c, struct zxdg_output_v1 *obj) {
+  return c->proxy_get_version((struct wl_proxy *)obj);
+}
+static inline void zxdg_output_v1_destroy(const ek_wl_calls_t *c, struct zxdg_output_v1 *obj) {
+  c->proxy_marshal_flags((struct wl_proxy *)obj, 0, NULL, c->proxy_get_version((struct wl_proxy *)obj), EK_WL_MARSHAL_FLAG_DESTROY);
+}
+
 // xdg_wm_base (version 7, xdg-shell.xml)
 static const struct wl_message xdg_wm_base_requests[] = {
   { "destroy", "", ek_wl_types + 0 },
-  { "create_positioner", "n", ek_wl_types + 154 },
-  { "get_xdg_surface", "no", ek_wl_types + 155 },
+  { "create_positioner", "n", ek_wl_types + 156 },
+  { "get_xdg_surface", "no", ek_wl_types + 157 },
   { "pong", "u", ek_wl_types + 0 },
 };
 static const struct wl_message xdg_wm_base_events[] = {
@@ -2942,8 +3013,8 @@ static inline void xdg_positioner_set_parent_configure(const ek_wl_calls_t *c, s
 // xdg_surface (version 7, xdg-shell.xml)
 static const struct wl_message xdg_surface_requests[] = {
   { "destroy", "", ek_wl_types + 0 },
-  { "get_toplevel", "n", ek_wl_types + 157 },
-  { "get_popup", "n?oo", ek_wl_types + 158 },
+  { "get_toplevel", "n", ek_wl_types + 159 },
+  { "get_popup", "n?oo", ek_wl_types + 160 },
   { "set_window_geometry", "iiii", ek_wl_types + 0 },
   { "ack_configure", "u", ek_wl_types + 0 },
 };
@@ -2999,17 +3070,17 @@ static inline void xdg_surface_ack_configure(const ek_wl_calls_t *c, struct xdg_
 // xdg_toplevel (version 7, xdg-shell.xml)
 static const struct wl_message xdg_toplevel_requests[] = {
   { "destroy", "", ek_wl_types + 0 },
-  { "set_parent", "?o", ek_wl_types + 161 },
+  { "set_parent", "?o", ek_wl_types + 163 },
   { "set_title", "s", ek_wl_types + 0 },
   { "set_app_id", "s", ek_wl_types + 0 },
-  { "show_window_menu", "ouii", ek_wl_types + 162 },
-  { "move", "ou", ek_wl_types + 166 },
-  { "resize", "ouu", ek_wl_types + 168 },
+  { "show_window_menu", "ouii", ek_wl_types + 164 },
+  { "move", "ou", ek_wl_types + 168 },
+  { "resize", "ouu", ek_wl_types + 170 },
   { "set_max_size", "ii", ek_wl_types + 0 },
   { "set_min_size", "ii", ek_wl_types + 0 },
   { "set_maximized", "", ek_wl_types + 0 },
   { "unset_maximized", "", ek_wl_types + 0 },
-  { "set_fullscreen", "?o", ek_wl_types + 171 },
+  { "set_fullscreen", "?o", ek_wl_types + 173 },
   { "unset_fullscreen", "", ek_wl_types + 0 },
   { "set_minimized", "", ek_wl_types + 0 },
 };
@@ -3139,8 +3210,8 @@ static inline void xdg_toplevel_set_minimized(const ek_wl_calls_t *c, struct xdg
 // xdg_popup (version 7, xdg-shell.xml)
 static const struct wl_message xdg_popup_requests[] = {
   { "destroy", "", ek_wl_types + 0 },
-  { "grab", "ou", ek_wl_types + 172 },
-  { "reposition", "3ou", ek_wl_types + 174 },
+  { "grab", "ou", ek_wl_types + 174 },
+  { "reposition", "3ou", ek_wl_types + 176 },
 };
 static const struct wl_message xdg_popup_events[] = {
   { "configure", "iiii", ek_wl_types + 0 },
@@ -3187,8 +3258,8 @@ static inline void xdg_popup_reposition(const ek_wl_calls_t *c, struct xdg_popup
 // xdg_toplevel_icon_manager_v1 (version 1, xdg-toplevel-icon-v1.xml)
 static const struct wl_message xdg_toplevel_icon_manager_v1_requests[] = {
   { "destroy", "", ek_wl_types + 0 },
-  { "create_icon", "n", ek_wl_types + 176 },
-  { "set_icon", "o?o", ek_wl_types + 177 },
+  { "create_icon", "n", ek_wl_types + 178 },
+  { "set_icon", "o?o", ek_wl_types + 179 },
 };
 static const struct wl_message xdg_toplevel_icon_manager_v1_events[] = {
   { "icon_size", "i", ek_wl_types + 0 },
@@ -3230,7 +3301,7 @@ static inline void xdg_toplevel_icon_manager_v1_set_icon(const ek_wl_calls_t *c,
 static const struct wl_message xdg_toplevel_icon_v1_requests[] = {
   { "destroy", "", ek_wl_types + 0 },
   { "set_name", "s", ek_wl_types + 0 },
-  { "add_buffer", "oi", ek_wl_types + 179 },
+  { "add_buffer", "oi", ek_wl_types + 181 },
 };
 static const struct wl_interface xdg_toplevel_icon_v1_interface = { "xdg_toplevel_icon_v1", 1, 3, xdg_toplevel_icon_v1_requests, 0, NULL };
 enum xdg_toplevel_icon_v1_error {
@@ -3485,6 +3556,29 @@ static inline void xdg_toplevel_icon_v1_add_buffer(const ek_wl_calls_t *c, struc
 //
 // xdg-decoration-unstable-v1.xml:
 // Copyright © 2018 Simon Ser
+//
+// Permission is hereby granted, free of charge, to any person obtaining a
+// copy of this software and associated documentation files (the "Software"),
+// to deal in the Software without restriction, including without limitation
+// the rights to use, copy, modify, merge, publish, distribute, sublicense,
+// and/or sell copies of the Software, and to permit persons to whom the
+// Software is furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice (including the next
+// paragraph) shall be included in all copies or substantial portions of the
+// Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+// THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+// FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+// DEALINGS IN THE SOFTWARE.
+//
+//
+// xdg-output-unstable-v1.xml:
+// Copyright © 2017 Red Hat Inc.
 //
 // Permission is hereby granted, free of charge, to any person obtaining a
 // copy of this software and associated documentation files (the "Software"),

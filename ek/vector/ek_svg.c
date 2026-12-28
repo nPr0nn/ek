@@ -161,13 +161,13 @@ static sp_str_t ek_svg_href(const ek_svg_tag_t *t) {
 // Values
 
 static bool ek_svg_number(sp_str_t s, f32 *out) {
-  ek_svg_lex_t l = { s.data, s.data + s.len };
+  ek_svg_lex_t l = ek_svg_lex(s);
   return ek_svg_lex_number(&l, out);
 }
 
 // A length in user units; percentages of ref. Units: px, pt, pc, mm, cm, in, em (16 px).
 static f32 ek_svg_length(sp_str_t s, f32 ref, f32 fallback) {
-  ek_svg_lex_t l = { s.data, s.data + s.len };
+  ek_svg_lex_t l = ek_svg_lex(s);
   f32 v;
   if (!ek_svg_lex_number(&l, &v)) return fallback;
   sp_str_t unit = ek_svg_trim((sp_str_t){ l.at, (u32)(l.end - l.at) });
@@ -183,7 +183,7 @@ static f32 ek_svg_length(sp_str_t s, f32 ref, f32 fallback) {
 
 // A gradient coordinate: a fraction (from "50%" or "0.5") and whether it was a percentage.
 static bool ek_svg_coord(sp_str_t s, f32 *out, bool *percent) {
-  ek_svg_lex_t l = { s.data, s.data + s.len };
+  ek_svg_lex_t l = ek_svg_lex(s);
   f32 v;
   if (!ek_svg_lex_number(&l, &v)) return false;
   sp_str_t unit = ek_svg_trim((sp_str_t){ l.at, (u32)(l.end - l.at) });
@@ -296,7 +296,7 @@ bool ek_svg_color(sp_str_t s, ek_color_t *out) {
 // A transform list: matrix, translate, scale, rotate, skewX, skewY.
 static ek_affine_t ek_svg_transform(sp_str_t s) {
   ek_affine_t m = EK_AFFINE_IDENTITY;
-  ek_svg_lex_t l = { s.data, s.data + s.len };
+  ek_svg_lex_t l = ek_svg_lex(s);
   for (;;) {
     ek_svg_lex_space(&l);
     const c8 *n0 = l.at;
@@ -466,7 +466,7 @@ static void ek_svg_property(ek_svg_parser_t *p, ek_svg_state_t *st, sp_str_t nam
     if (ek_svg_number(v, &x)) st->miter_limit = EK_MAX(x, 1.0f);
   } else if (ek_svg_eq(name, "stroke-dasharray")) {
     st->dash = st->gap = 0.0f;
-    ek_svg_lex_t l = { v.data, v.data + v.len };
+    ek_svg_lex_t l = ek_svg_lex(v);
     f32 a, b;
     if (!ek_svg_eq(v, "none") && ek_svg_lex_number(&l, &a)) {
       if (!ek_svg_lex_number(&l, &b)) b = a;
@@ -744,7 +744,7 @@ static f32 ek_svg_len_attr(ek_svg_parser_t *p, const ek_svg_tag_t *t, const c8 *
 }
 
 static void ek_svg_points(ek_shape_t *s, sp_str_t v, bool closed) {
-  ek_svg_lex_t l = { v.data, v.data + v.len };
+  ek_svg_lex_t l = ek_svg_lex(v);
   f32 x, y;
   bool first = true;
   while (ek_svg_lex_number(&l, &x) && ek_svg_lex_number(&l, &y)) {
@@ -863,7 +863,7 @@ static void ek_svg_walk(ek_svg_parser_t *p, u32 pos, bool single, ek_svg_state_t
 static void ek_svg_viewport(ek_svg_parser_t *p, const ek_svg_tag_t *t, ek_svg_state_t *st) {
   f32 vb[4];
   sp_str_t vbs = ek_svg_attr(t, "viewBox");
-  ek_svg_lex_t l = { vbs.data, vbs.data + vbs.len };
+  ek_svg_lex_t l = ek_svg_lex(vbs);
   bool has_vb = ek_svg_lex_numbers(&l, vb, 4) && vb[2] > 0.0f && vb[3] > 0.0f;
   if (!p->root_seen) {
     p->root_seen = true;

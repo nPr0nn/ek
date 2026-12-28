@@ -1,0 +1,86 @@
+// Splats in a 3D scene's HDR pass (ek/render/ek_render_splat.c): one instance a splat, back to front, blended
+// premultiplied over the opaque meshes and tested against their depth (not writing it). Each is a quad along its
+// screen ellipse's axes; the fragment cuts a crisp disc or fades a Gaussian. splat_vs draws what the GPU projected and
+// sorted (splat_project.bento, sort.bento); splat_direct_vs projects in place, in the order the CPU sorted (an index
+// list in frame memory).
+import std;
+import ek_splat_shared;
+
+// Set 0 (ek_gpu.h).
+struct Data {
+	[[constant(0)]] scene:     ek_splat_shared::SplatScene,
+	[[storage(1)]]  frame:     [array; _]u32,   // the frame's memory (the CPU's sorted list)
+	[[storage(4)]]  splats:    [array; _]u32x4,
+	[[storage(5)]]  keys:      [array; _]u32x2,
+	[[storage(6)]]  projected: [array; _]u32x4,
+}
+
+struct Varyings {
+	[[location(0)]]                     uv:    f32x2, // -1 .. 1 across the quad
+	[[location(1), interpolate(.Flat)]] color: f32x4, // linear rgb, alpha
+	[[location(2), interpolate(.Flat)]] reach: f32,   // the quad's half size in standard deviations (negative: crisp)
+}
+
+struct VertexOut {
+	[[position]] position: f32x4,
+	...Varyings,
+}
+
+struct Corner {
+	position: f32x4,
+	uv:       f32x2,
+	color:    f32x4,
+	reach:    f32,
+}
+
+fn quad(a: u32x4, b: u32x4, vertex: u32) -> Corner {
+	// Two triangles: 0 1 2 and 0 2 3 over the corners (-1 -1) (1 -1) (1 1) (-1 1).
+	let corner = vertex < 3 ? vertex : (vertex == 3 ? 0 : vertex - 2);
+	let uv = f32x2 { corner == 1 || corner == 2 ? 1.0 : -1.0, corner >= 2 ? 1.0 : -1.0 };
+	let reach = std::uint_bits_to_float(a.w);
+	let centre = std::uint_bits_to_float(a.xyz);
+	let p = centre.xy + std::unpack_half2x16(b.x) * uv.x + std::unpack_half2x16(b.y) * uv.y;
+	let rg = std::unpack_half2x16(b.z);
+	let ba = std::unpack_half2x16(b.w);
+	// Culled: every corner at one point off screen.
+	let position = reach == 0.0 ? f32x4 { 2.0, 2.0, 2.0, 1.0 } : f32x4 { p, centre.z, 1.0 };
+	return { position, uv, f32x4 { rg, ba }, reach };
+}
+
+[[stage(.Vertex)]]
+fn splat_vs(d: Data) -> VertexOut with (vert: std::Vertex) {
+	let key = d.keys[d.scene.info2.x + vert.instance as u32];
+	let pi = d.scene.info2.y + key.y;
+	let c = quad(d.projected[pi * 2], d.projected[pi * 2 + 1], vert.index as u32);
+	return { c.position, c.uv, c.color, c.reach };
+}
+
+[[stage(.Vertex)]]
+fn splat_direct_vs(d: Data) -> VertexOut with (vert: std::Vertex) {
+	let g = d.frame[d.scene.info2.z + vert.instance as u32];
+	let at = ek_splat_shared::find_draw(&d.scene, g);
+	let p = ek_splat_shared::project(&d.scene, at.x, d.splats[at.y * 2], d.splats[at.y * 2 + 1]);
+	let c = quad(p.a, p.b, vert.index as u32);
+	return { c.position, c.uv, c.color, c.reach };
+}
+
+struct Painted {
+	[[color(0)]] color: f32x4,
+}
+
+[[stage(.Fragment)]]
+fn splat_fs(i: Varyings) -> Painted {
+	let r2 = std::dot(i.uv, i.uv);
+	let alpha = i.color.w;
+	thread if i.reach < 0.0 {
+		thread if r2 > 1.0 {
+			kill;
+		}
+	} else {
+		alpha *= std::exp(-0.5 * r2 * i.reach * i.reach);
+		thread if alpha < 1.0 / 255.0 {
+			kill;
+		}
+	}
+	return { f32x4 { i.color.xyz * alpha, alpha } };
+}

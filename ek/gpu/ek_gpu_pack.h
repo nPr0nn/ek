@@ -8,6 +8,6 @@
 //   magic, version, count, then count times: name length, name (padded to 4 bytes), code length, code (SPIR-V)
 #define EK_GPU_SHADER_PACK_MAGIC 0x50534b45u // "EKSP"
 #define EK_GPU_SHADER_PACK_VERSION 1u
-#define EK_GPU_SHADER_PACK_MAX_ENTRIES 16u // mesh.bento has 9
+#define EK_GPU_SHADER_PACK_MAX_ENTRIES 24u // vx_terrain.bento has 21
 
 #endif

@@ -182,6 +182,24 @@ static sp_str_t ek_ui_number(c8 *buf, u32 cap, f64 v, u32 decimals) {
 }
 
 ek_ui_signal_t ek_ui_slider(ek_ui_t *ui, sp_str_t label, f32 *value, f32 min, f32 max) {
+  return ek_ui_slider_pro(ui, label, value, min, max, NULL);
+}
+
+ek_ui_signal_t ek_ui_slider_box(ek_ui_t *ui, ek_ui_box_t *area, f32 *value, f32 min, f32 max, f32 step) {
+  ek_ui_signal_t s = ek_ui_signal(ui, area);
+  f32 v = *value;
+  if ((s.pressed || s.down) && !ui->nav_activate && area->rect.width > 0.0f && max != min) {
+    v = min + (max - min) * EK_CLAMP(s.mouse.x / area->rect.width, 0.0f, 1.0f);
+  }
+  u32 nav = ek_ui_nav_keys(ui, area);
+  if (nav & EK_UI_NAV_LEFT) v = EK_MAX(v - step, EK_MIN(min, max));
+  if (nav & EK_UI_NAV_RIGHT) v = EK_MIN(v + step, EK_MAX(min, max));
+  s.changed = v != *value;
+  *value = v;
+  return s;
+}
+
+ek_ui_signal_t ek_ui_slider_pro(ek_ui_t *ui, sp_str_t label, f32 *value, f32 min, f32 max, ek_ui_value_text_fn *says) {
   const ek_ui_theme_t *t = ek_ui_theme(ui);
   f32 v = value ? *value : min;
   ek_ui_box_begin(ui, label, &(ek_ui_box_desc_t){ .width = EK_UI_GROW(), .gap = t->gap, .align_y = EK_UI_ALIGN_CENTER });
@@ -190,20 +208,8 @@ ek_ui_signal_t ek_ui_slider(ek_ui_t *ui, sp_str_t label, f32 *value, f32 min, f3
     .width = EK_UI_GROW(.min = 32), .height = EK_UI_FIXED(ek_ui_row_h(ui)), .align_y = EK_UI_ALIGN_CENTER,
     .radius = t->radius, .flags = EK_UI_CLICKABLE | EK_UI_NAV | EK_UI_NAV_KEEPS_X, .kind = EK_UI_KIND_SLIDER,
     .cursor = EK_CURSOR_HAND });
-  ek_ui_signal_t s = ek_ui_signal(ui, area);
-  f32 nv = v;
-  if ((s.pressed || s.down) && !ui->nav_activate && area->rect.width > 0.0f && max != min) {
-    nv = min + (max - min) * EK_CLAMP(s.mouse.x / area->rect.width, 0.0f, 1.0f);
-  }
-  u32 nav = ek_ui_nav_keys(ui, area);
-  f32 step = (max - min) * ((ui->in.mods & EK_MOD_SHIFT) ? 0.01f : 0.05f);
-  if (nav & EK_UI_NAV_LEFT) nv = EK_MAX(nv - step, EK_MIN(min, max));
-  if (nav & EK_UI_NAV_RIGHT) nv = EK_MIN(nv + step, EK_MAX(min, max));
-  if (nv != v) {
-    v = nv;
-    s.changed = true;
-    if (value) *value = v;
-  }
+  ek_ui_signal_t s = ek_ui_slider_box(ui, area, &v, min, max, (max - min) * ((ui->in.mods & EK_MOD_SHIFT) ? 0.01f : 0.05f));
+  if (s.changed && value) *value = v;
   f32 frac = max != min ? EK_CLAMP((v - min) / (max - min), 0.0f, 1.0f) : 0.0f;
   f32 lift = EK_MAX(area->hot, area->active);
   ek_ui_box_begin(ui, (sp_str_t){0}, &(ek_ui_box_desc_t){
@@ -223,24 +229,98 @@ ek_ui_signal_t ek_ui_slider(ek_ui_t *ui, sp_str_t label, f32 *value, f32 min, f3
   ek_ui_box_end(ui);
   ek_ui_box_end(ui);
   c8 buf[48];
-  ek_ui_text_box(ui, (sp_str_t){0}, ek_ui_number(buf, sizeof(buf), (f64)v, 2),
+  ek_ui_text_box(ui, (sp_str_t){0}, says ? says(v, buf, sizeof(buf)) : ek_ui_number(buf, sizeof(buf), (f64)v, ek_absf(max - min) >= 50.0f ? 0 : 2),
                  &(ek_ui_text_style_t){ .color = t->text_weak, .align = EK_ALIGN_RIGHT },
                  &(ek_ui_box_desc_t){ .width = EK_UI_FIXED(44), .flags = EK_UI_NO_WRAP });
   ek_ui_box_end(ui);
   return s;
 }
 
-// Drags: the value under the mouse moves with it; keys and the pad step it.
+static ek_ui_signal_t ek_ui_edit_widget(ek_ui_t *ui, sp_str_t label, c8 *buf, u32 cap, bool multi, f32 height); // ek_ui_text.c
+
+// A typed number: [+-]digits[.digits]; false for anything else.
+static bool ek_ui_parse_number(sp_str_t s, f64 *out) {
+  u32 i = 0;
+  while (i < s.len && s.data[i] == ' ') i++;
+  f64 sign = 1.0;
+  if (i < s.len && (s.data[i] == '-' || s.data[i] == '+')) sign = s.data[i++] == '-' ? -1.0 : 1.0;
+  f64 v = 0.0, scale = 0.0;
+  u32 digits = 0;
+  for (; i < s.len; i++) {
+    c8 c = s.data[i];
+    if (c >= '0' && c <= '9') {
+      if (scale > 0.0) {
+        v += (f64)(c - '0') * scale;
+        scale *= 0.1;
+      } else {
+        v = v * 10.0 + (f64)(c - '0');
+      }
+      digits++;
+    } else if ((c == '.' || c == ',') && scale == 0.0) {
+      scale = 0.1;
+    } else {
+      break;
+    }
+  }
+  while (i < s.len && s.data[i] == ' ') i++;
+  if (!digits || i != s.len) return false;
+  *out = sign * v;
+  return true;
+}
+
+// Drags: the value under the mouse moves with it; keys and the pad step it; a double click types it (Enter or a
+// click away applies the number, Escape keeps the old one).
 static ek_ui_signal_t ek_ui_drag_impl(ek_ui_t *ui, sp_str_t label, f64 *v, f64 speed, f64 min, f64 max, bool integer) {
   const ek_ui_theme_t *t = ek_ui_theme(ui);
   ek_ui_box_begin(ui, label, &(ek_ui_box_desc_t){ .width = EK_UI_GROW(), .gap = t->gap, .align_y = EK_UI_ALIGN_CENTER });
   ek_ui_label_left(ui, ek_ui_display(label));
+  ek_ui_key_t type_key = ek_ui_key(ui, sp_str_lit("##type"));
+  if (ui->drag_edit.v == type_key.v && ui->drag_edit_frame + 1u < ui->frame_index) ui->drag_edit = (ek_ui_key_t){0}; // stale
+  if (ui->drag_edit.v == type_key.v) {
+    ui->drag_edit_frame = ui->frame_index;
+    if (ui->focus.v == type_key.v || ui->drag_edit_start) {
+      if (ui->drag_edit_start) { // the focus a box that wasn't built let go at the last frame's end: given again
+        ui->focus = type_key;
+        ui->caret_reset = true;
+      }
+      ek_ui_signal_t ts = ek_ui_edit_widget(ui, sp_str_lit("##type"), ui->drag_text, sizeof(ui->drag_text), false, 0.0f);
+      if (ui->drag_edit_start) { // the whole number selected: typing replaces it
+        ui->caret = (u32)sp_cstr_len(ui->drag_text);
+        ui->anchor = 0;
+        ui->drag_edit_start = false;
+      }
+      ek_ui_box_end(ui);
+      return (ek_ui_signal_t){ .focused = true, .hovered = ts.hovered };
+    }
+    // The field let the keyboard go: Escape cancels, anything else (Enter, a click, Tab) applies.
+    ui->drag_edit = (ek_ui_key_t){0};
+    f64 typed, before = *v;
+    if (!ui->cancel_used && ek_ui_parse_number(sp_cstr_as_str(ui->drag_text), &typed)) {
+      *v = integer ? (f64)(s64)(typed < 0.0 ? typed - 0.5 : typed + 0.5) : typed;
+      if (min < max) *v = EK_CLAMP(*v, min, max);
+    }
+    if (*v != before) {
+      ek_ui_signal_t applied = { .changed = true };
+      c8 buf[48];
+      ek_ui_text_box(ui, (sp_str_t){0}, ek_ui_number(buf, sizeof(buf), *v, integer ? 0u : 3u), NULL,
+                     &(ek_ui_box_desc_t){ .flags = EK_UI_NO_WRAP });
+      ek_ui_box_end(ui);
+      return applied;
+    }
+  }
   ek_ui_box_t *f = ek_ui_box_begin(ui, sp_str_lit("##drag"), &(ek_ui_box_desc_t){
     .width = EK_UI_GROW(.min = 32), .height = EK_UI_FIXED(ek_ui_row_h(ui)), .radius = t->radius, .background = t->field,
     .border = t->border, .border_width = t->border_width, .align_x = EK_UI_ALIGN_CENTER, .align_y = EK_UI_ALIGN_CENTER,
     .flags = EK_UI_CLICKABLE | EK_UI_NAV | EK_UI_NAV_KEEPS_X | EK_UI_HOT_EFFECTS, .kind = EK_UI_KIND_FIELD,
     .cursor = EK_CURSOR_RESIZE_EW });
   ek_ui_signal_t s = ek_ui_signal(ui, f);
+  if (s.double_clicked) { // type it: the field opens in the drag's place next frame
+    ui->drag_edit = type_key;
+    ui->drag_edit_frame = ui->frame_index;
+    ui->drag_edit_start = true;
+    sp_str_t shown = ek_ui_number(ui->drag_text, sizeof(ui->drag_text) - 1u, *v, integer ? 0u : 3u);
+    ui->drag_text[shown.len] = 0;
+  }
   f64 before = *v;
   f64 k = (ui->in.mods & EK_MOD_SHIFT) ? 0.1 : 1.0;
   if (s.down && s.drag.x != 0.0f) {
@@ -340,7 +420,7 @@ void ek_ui_space(ek_ui_t *ui, f32 pixels) {
 
 void ek_ui_tooltip(ek_ui_t *ui, ek_ui_signal_t over, sp_str_t text) {
   ek_ui_key_t key = over.box ? over.box->key : (ek_ui_key_t){0};
-  bool shown_by_nav = key.v && key.v == ui->nav.v && ui->nav_visible;
+  bool shown_by_nav = key.v && key.v == ui->nav.v && ui->nav_visible && (!ui->popup_count || ui->popup_building); // else a window lies over it
   if (!key.v || !(over.hovered || shown_by_nav) || over.down) {
     if (key.v && ui->tip_key.v == key.v) ui->tip_key = (ek_ui_key_t){0};
     return;
@@ -353,10 +433,11 @@ void ek_ui_tooltip(ek_ui_t *ui, ek_ui_signal_t over, sp_str_t text) {
   const ek_ui_theme_t *t = ek_ui_theme(ui);
   if (ui->tip_time < t->tooltip_delay) return;
   f32 k = 1.0f / ui->in.scale;
-  // At the mouse, or under the focused box; kept on screen.
-  ek_vec2_t p = shown_by_nav && !over.hovered ? (ek_vec2_t){ over.box->rect.x, over.box->rect.y + over.box->rect.height }
-                                              : ui->in.mouse;
-  bool right = p.x > ui->in.size.x * 0.6f, below = p.y < ui->in.size.y * 0.75f;
+  // At the mouse, or under the focused box, over it where there is no room for a line below; kept on screen.
+  const bool by_nav = shown_by_nav && !over.hovered;
+  ek_vec2_t p = by_nav ? (ek_vec2_t){ over.box->rect.x, over.box->rect.y + over.box->rect.height } : ui->in.mouse;
+  bool right = p.x > ui->in.size.x * 0.6f, below = by_nav ? p.y + 48.0f * ui->in.scale < ui->in.size.y : p.y < ui->in.size.y * 0.75f;
+  if (by_nav && !below) p.y = over.box->rect.y;
   ek_ui_point_t self = right ? (below ? EK_UI_RIGHT_TOP : EK_UI_RIGHT_BOTTOM) : (below ? EK_UI_LEFT_TOP : EK_UI_LEFT_BOTTOM);
   ek_vec2_t at = { p.x * k + (right ? -4.0f : 15.0f), p.y * k + (below ? 15.0f : -8.0f) };
   // One key for every tooltip: moving between widgets keeps it open (no fade again).

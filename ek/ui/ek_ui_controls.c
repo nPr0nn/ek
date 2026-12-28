@@ -213,7 +213,8 @@ ek_ui_signal_t ek_ui_segmented_pro(ek_ui_t *ui, sp_str_t key, const char *const 
   ek_ui_segmented_t o = opts ? *opts : (ek_ui_segmented_t){0};
   const ek_ui_theme_t *t = ek_ui_theme(ui);
   f32 h = ek_ui_row_h(ui);
-  u32 sel = selected && *selected < count ? *selected : 0u;
+  u32 sel = selected ? EK_MIN(*selected, count) : 0u;
+  f32 icon = o.icon_size > 0.0f ? o.icon_size : t->font_size;
   f32 inset = 3.0f;
   ek_ui_box_t *c = ek_ui_box_begin(ui, key, &(ek_ui_box_desc_t){
     .width = o.fill ? EK_UI_GROW() : EK_UI_FIT(), .height = EK_UI_FIXED(h + inset * 2.0f), .padding = EK_UI_PAD(inset),
@@ -224,8 +225,7 @@ ek_ui_signal_t ek_ui_segmented_pro(ek_ui_t *ui, sp_str_t key, const char *const 
     return result;
   }
   // Where the selection goes: last frame's place of the selected choice.
-  sp_str_t sel_label = sp_cstr_as_str(items[sel]);
-  u32 si = ek_ui_find(ui, ek_ui_key(ui, sel_label));
+  u32 si = sel < count ? ek_ui_find(ui, ek_ui_key(ui, sp_cstr_as_str(items[sel]))) : 0u;
   ek_rect_t sr = si && ui->boxes[si].frames > 1 ? ui->boxes[si].rect : (ek_rect_t){0};
   for (u32 i = 0; i < count; i++) {
     sp_str_t label = sp_cstr_as_str(items[i]);
@@ -240,10 +240,11 @@ ek_ui_signal_t ek_ui_segmented_pro(ek_ui_t *ui, sp_str_t key, const char *const 
       if (selected) *selected = i;
     }
     if (s.clicked) result.clicked = true;
+    if (o.focus && i == sel) ek_ui_set_focus(ui, b);
     ek_color_t fg = ek_ui_mix(t->text_weak, t->text, i == sel ? 1.0f : b->hot);
     if (o.icons) {
       ek_ui_box_begin(ui, (sp_str_t){0}, &(ek_ui_box_desc_t){
-        .width = EK_UI_FIXED(t->font_size), .height = EK_UI_FIXED(t->font_size), .icon = o.icons[i], .icon_t = 1, .icon_color = fg,
+        .width = EK_UI_FIXED(icon), .height = EK_UI_FIXED(icon), .icon = o.icons[i], .icon_t = 1, .icon_color = fg,
         .kind = EK_UI_KIND_ICON });
       ek_ui_box_end(ui);
     }
@@ -252,6 +253,7 @@ ek_ui_signal_t ek_ui_segmented_pro(ek_ui_t *ui, sp_str_t key, const char *const 
     ek_ui_box_end(ui);
   }
   // The selection: eases to its choice (x and width, pixels from the control's left).
+  if (sel == count) c->anim_at[1] = 0.0f;
   if (sr.width > 0.0f && c->frames > 1) {
     f32 tx = sr.x - c->rect.x, tw = sr.width;
     if (c->anim_at[1] <= 0.0f) {
@@ -270,11 +272,11 @@ ek_ui_signal_t ek_ui_segmented_pro(ek_ui_t *ui, sp_str_t key, const char *const 
       .floating = { .kind = EK_UI_FLOAT_PARENT, .self = EK_UI_LEFT_TOP, .to = EK_UI_LEFT_TOP, .offset = { c->anim_at[0] * k, inset } } });
     if (o.icons) {
       ek_ui_box_begin(ui, (sp_str_t){0}, &(ek_ui_box_desc_t){
-        .width = EK_UI_FIXED(t->font_size), .height = EK_UI_FIXED(t->font_size), .icon = o.icons[sel], .icon_t = 1,
-        .icon_color = t->text, .kind = EK_UI_KIND_ICON });
+        .width = EK_UI_FIXED(icon), .height = EK_UI_FIXED(icon), .icon = o.icons[sel], .icon_t = 1,
+        .icon_color = t->chosen_text, .kind = EK_UI_KIND_ICON });
       ek_ui_box_end(ui);
     }
-    ek_ui_text_box(ui, (sp_str_t){0}, ek_ui_display(sp_cstr_as_str(items[sel])), NULL, &(ek_ui_box_desc_t){ .flags = EK_UI_NO_WRAP });
+    ek_ui_text_box(ui, (sp_str_t){0}, ek_ui_display(sp_cstr_as_str(items[sel])), &(ek_ui_text_style_t){ .color = t->chosen_text }, &(ek_ui_box_desc_t){ .flags = EK_UI_NO_WRAP });
     ek_ui_box_end(ui);
   }
   ek_ui_box_end(ui);

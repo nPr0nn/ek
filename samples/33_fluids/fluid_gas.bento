@@ -1,0 +1,265 @@
+// Sample 33's gas: smoke, fire and wind on the water's MAC grid (fluid_grid.bento's faces, forces, advection and
+// pressure solve, over every tile). Every open cell is gas; SKY cells are open boundaries (the pressure there is 0: gas leaves through
+// them, or the wind comes in). Each cell carries smoke, a temperature above the room's and fuel. main.c dispatches,
+// for each substep:
+//   gas_source      the fill mask the grid's passes read (1 gas, 0 SKY and solids); vents breathe smoke and warmth
+//                   into the cell above them (and blow: fluid_grid.bento's faces over them), burners fuel and a pilot
+//                   flame; the mouse pours smoke or fuel; the
+//                   tunnel's inflow its stripes of dye (in place)
+//   gas_curl        the velocity's curl in each cell
+//   grid_forces     the mouse's push, the inflow's wind, walls (fluid_grid.bento)
+//   gas_forces      buoyancy (heat rises, smoke weighs) and vorticity confinement (Fedkiw, Stam and Jensen 2001:
+//                   the swirls the grid's smoothing loses, pushed back in) on the faces, in place
+//   grid_advect, grid_divergence, grid_pressure, grid_project (fluid_grid.bento)
+//   gas_advect      the scalars carried by the new velocity (RK2 back-trace, clamped cubic) into the out sections; fuel
+//                   burns where it is hot enough, into heat and soot; heat leaks away, smoke thins
+// and gas_view once a frame: the view field fluid_view.bento draws.
+import std;
+import fluid_shared;
+
+struct Gas {
+	[[constant(0)]] p:     fluid_shared::Params,
+	[[storage(4)]]  g:     [array; _]f32,   // the sections
+	[[storage(5)]]  cells: [array; _]u32,   // kinds (n)
+	[[storage(6)]]  field: [array; _]f32x4, // the view field, the shapes
+}
+
+[[stage(.Compute), workgroup_size(256, 1, 1)]]
+fn gas_source(d: Gas) with (dispatch: std::Dispatch) {
+	let c = dispatch.thread.id.x;
+	let w = d.p.size.x;
+	let h = d.p.size.y;
+	thread if c >= d.p.size.z {
+		return;
+	}
+	let i = (c % w) as i32;
+	let j = (c / w) as i32;
+	let pos = f32x2 { i as f32 + 0.5, j as f32 + 0.5 };
+	let k = d.cells[c];
+	let ss = d.p.gsec.x + c;
+	let ts = d.p.gsec.y + c;
+	let fs = d.p.gsec.z + c;
+	d.g[d.p.sec.z + c] = k == fluid_shared::AIR ? 1.0 : 0.0;
+	thread if k != fluid_shared::AIR {
+		// SKY: empty, but for the tunnel's inflow (the pipe's rect), striped with dye.
+		let inflow = k == fluid_shared::SKY && d.p.mouse_v.w > 0.5 && fluid_shared::in_spawn(pos, d.p.spawn_r, 0.0);
+		d.g[ss] = inflow && (j % 12) < 3 ? 1.0 : 0.0;
+		d.g[ts] = 0.0;
+		d.g[fs] = 0.0;
+		return;
+	}
+	let dt = d.p.step.x;
+	let rate = d.p.gas3.y;
+	let smoke = d.g[ss];
+	let temp = d.g[ts];
+	let fuel = d.g[fs];
+	let below = fluid_shared::kind(&d.cells, w, h, i, j + 1);
+	if below == fluid_shared::VENT {
+		smoke = std::min(smoke + rate * dt, 1.5);
+		temp = std::max(temp, 0.3);
+	}
+	if below == fluid_shared::BURNER {
+		fuel = std::min(fuel + rate * dt, 1.0);
+		temp = std::max(temp, 0.9);
+	}
+	if d.p.mouse.w > 0.5 && d.p.mouse.w < 1.5 {
+		let b = fluid_shared::brush(pos, d.p.mouse.xy, d.p.mouse.z);
+		if d.p.gas3.z > 0.5 {
+			fuel = std::min(fuel + b * 6.0 * dt, 1.0);
+			temp = std::max(temp, b * 1.2);
+		} else {
+			smoke = std::min(smoke + b * 4.0 * dt, 1.5);
+			temp = std::max(temp, b * 0.25);
+		}
+	}
+	d.g[ss] = smoke;
+	d.g[ts] = temp;
+	d.g[fs] = fuel;
+}
+
+// A cell's velocity: the mean of its faces'.
+fn cell_velocity(g: &storage [array; _]f32, bu: u32, bv: u32, w: u32, h: u32, i: i32, j: i32) -> f32x2 {
+	let x = std::clamp(i, 0, w as i32 - 1) as u32;
+	let y = std::clamp(j, 0, h as i32 - 1) as u32;
+	let su = bu + y * (w + 1) + x;
+	let sv = bv + y * w + x;
+	return f32x2 { 0.5 * (g[su] + g[su + 1]), 0.5 * (g[sv] + g[sv + w]) };
+}
+
+[[stage(.Compute), workgroup_size(256, 1, 1)]]
+fn gas_curl(d: Gas) with (dispatch: std::Dispatch) {
+	let c = dispatch.thread.id.x;
+	let w = d.p.size.x;
+	let h = d.p.size.y;
+	thread if c >= d.p.size.z {
+		return;
+	}
+	let i = (c % w) as i32;
+	let j = (c / w) as i32;
+	let curl = 0.0;
+	if !fluid_shared::solid(d.cells[c]) {
+		let bu = d.p.sec.x;
+		let bv = d.p.sec.y;
+		let r = cell_velocity(&d.g, bu, bv, w, h, i + 1, j);
+		let l = cell_velocity(&d.g, bu, bv, w, h, i - 1, j);
+		let b = cell_velocity(&d.g, bu, bv, w, h, i, j + 1);
+		let t = cell_velocity(&d.g, bu, bv, w, h, i, j - 1);
+		curl = 0.5 * (r.y - l.y) - 0.5 * (b.x - t.x);
+	}
+	d.g[d.p.gsec.w + c] = curl;
+}
+
+// Vorticity confinement's force at a cell: towards the stronger swirl, across it, eps times the curl.
+fn confine(g: &storage [array; _]f32, base: u32, w: u32, h: u32, i: i32, j: i32, eps: f32) -> f32x2 {
+	let curl = fluid_shared::fill(g, base, w, h, i, j);
+	let gx = 0.5 * (std::abs(fluid_shared::fill(g, base, w, h, i + 1, j)) - std::abs(fluid_shared::fill(g, base, w, h, i - 1, j)));
+	let gy = 0.5 * (std::abs(fluid_shared::fill(g, base, w, h, i, j + 1)) - std::abs(fluid_shared::fill(g, base, w, h, i, j - 1)));
+	let len = std::sqrt(gx * gx + gy * gy) + 0.00001;
+	return f32x2 { gy / len * curl, -gx / len * curl } * eps;
+}
+
+[[stage(.Compute), workgroup_size(256, 1, 1)]]
+fn gas_forces(d: Gas) with (dispatch: std::Dispatch) {
+	let t = dispatch.thread.id.x;
+	let w = d.p.size.x;
+	let h = d.p.size.y;
+	let nu = (w + 1) * h;
+	let nv = w * (h + 1);
+	thread if t >= nu + nv {
+		return;
+	}
+	let is_u = t < nu;
+	let s = is_u ? t : t - nu;
+	let stride = is_u ? w + 1 : w;
+	let i = (s % stride) as i32;
+	let j = (s / stride) as i32;
+	let ai = is_u ? i - 1 : i;
+	let aj = is_u ? j : j - 1;
+	thread if (is_u && (i == 0 || i == w as i32)) || (!is_u && (j == 0 || j == h as i32)) {
+		return;
+	}
+	thread if fluid_shared::solid(fluid_shared::kind(&d.cells, w, h, ai, aj)) || fluid_shared::solid(fluid_shared::kind(&d.cells, w, h, i, j)) {
+		return;
+	}
+	let eps = d.p.gas.z;
+	let push = 0.5 * (confine(&d.g, d.p.gsec.w, w, h, ai, aj, eps) + confine(&d.g, d.p.gsec.w, w, h, i, j, eps));
+	let acc = is_u ? push.x : push.y;
+	if !is_u {
+		let temp = 0.5 * (fluid_shared::fill(&d.g, d.p.gsec.y, w, h, ai, aj) + fluid_shared::fill(&d.g, d.p.gsec.y, w, h, i, j));
+		let smoke = 0.5 * (fluid_shared::fill(&d.g, d.p.gsec.x, w, h, ai, aj) + fluid_shared::fill(&d.g, d.p.gsec.x, w, h, i, j));
+		acc = acc - d.p.gas.x * temp + d.p.gas.y * smoke; // y is down: heat lifts
+	}
+	let at = (is_u ? d.p.sec.x : d.p.sec.y) + s;
+	d.g[at] = std::clamp(d.g[at] + acc * d.p.step.x, -d.p.step.w, d.p.step.w);
+}
+
+// Catmull-Rom weights for the four samples round a point at fraction t past the second.
+fn cubic_weights(t: f32) -> f32x4 {
+	let t2 = t * t;
+	let t3 = t2 * t;
+	return f32x4 {
+		-0.5 * t3 + t2 - 0.5 * t,
+		1.5 * t3 - 2.5 * t2 + 1.0,
+		-1.5 * t3 + 2.0 * t2 + 0.5 * t,
+		0.5 * t3 - 0.5 * t2,
+	};
+}
+
+// A cell-centred section at p, cubic (Catmull-Rom) over the 4x4 cells round it, held between the 2x2 nearest's least
+// and most: far sharper than bilinear over hundreds of back-traces (the tunnel's dye stays in stripes), and never
+// overshoots.
+fn sample_cubic(g: &storage [array; _]f32, base: u32, w: u32, h: u32, p: f32x2) -> f32 {
+	let x = std::clamp(p.x - 0.5, 0.0, (w - 1) as f32);
+	let y = std::clamp(p.y - 0.5, 0.0, (h - 1) as f32);
+	let i1 = std::min(x as i32, w as i32 - 2);
+	let j1 = std::min(y as i32, h as i32 - 2);
+	let wx = cubic_weights(x - i1 as f32);
+	let wy = cubic_weights(y - j1 as f32);
+	let total = 0.0;
+	let lo = 1e9;
+	let hi = -1e9;
+	let r: i32 = 0;
+	for ; r < 4; r += 1 {
+		let jj = std::clamp(j1 - 1 + r, 0, h as i32 - 1) as u32;
+		let row = 0.0;
+		let q: i32 = 0;
+		for ; q < 4; q += 1 {
+			let ii = std::clamp(i1 - 1 + q, 0, w as i32 - 1) as u32;
+			let v = g[base + jj * w + ii];
+			row = row + v * (q == 0 ? wx.x : (q == 1 ? wx.y : (q == 2 ? wx.z : wx.w)));
+			if (r == 1 || r == 2) && (q == 1 || q == 2) {
+				lo = std::min(lo, v);
+				hi = std::max(hi, v);
+			}
+		}
+		total = total + row * (r == 0 ? wy.x : (r == 1 ? wy.y : (r == 2 ? wy.z : wy.w)));
+	}
+	return std::clamp(total, lo, hi);
+}
+
+[[stage(.Compute), workgroup_size(256, 1, 1)]]
+fn gas_advect(d: Gas) with (dispatch: std::Dispatch) {
+	let c = dispatch.thread.id.x;
+	let w = d.p.size.x;
+	let h = d.p.size.y;
+	thread if c >= d.p.size.z {
+		return;
+	}
+	let k = d.cells[c];
+	let so = d.p.gsec2.x + c;
+	let to = d.p.gsec2.y + c;
+	let fo = d.p.gsec2.z + c;
+	thread if fluid_shared::solid(k) {
+		d.g[so] = 0.0;
+		d.g[to] = 0.0;
+		d.g[fo] = 0.0;
+		return;
+	}
+	thread if k == fluid_shared::SKY {
+		d.g[so] = d.g[d.p.gsec.x + c];
+		d.g[to] = 0.0;
+		d.g[fo] = 0.0;
+		return;
+	}
+	let dt = d.p.step.x;
+	let bu = d.p.sec.x;
+	let bv = d.p.sec.y;
+	let pos = f32x2 { (c % w) as f32 + 0.5, (c / w) as f32 + 0.5 };
+	let mid = pos - 0.5 * dt * fluid_shared::velocity(&d.g, bu, bv, w, h, pos);
+	let back = pos - dt * fluid_shared::velocity(&d.g, bu, bv, w, h, mid);
+	let smoke = std::max(sample_cubic(&d.g, d.p.gsec.x, w, h, back), 0.0);
+	let temp = std::max(sample_cubic(&d.g, d.p.gsec.y, w, h, back), 0.0);
+	let fuel = std::max(sample_cubic(&d.g, d.p.gsec.z, w, h, back), 0.0);
+	// Burning: hot enough, some of the fuel goes, into heat and soot.
+	if temp > d.p.gas2.z && fuel > 0.0 {
+		let burnt = std::min(fuel, d.p.gas2.x * dt);
+		fuel = fuel - burnt;
+		temp = temp + d.p.gas2.y * burnt;
+		smoke = smoke + d.p.gas2.w * burnt;
+	}
+	// Heat leaks away (faster when hotter: a flame's tip), smoke thins.
+	temp = temp * std::max(1.0 - d.p.gas.w * dt * (1.0 + temp), 0.0);
+	smoke = smoke * std::max(1.0 - d.p.gas3.x * dt, 0.0);
+	d.g[so] = std::min(smoke, 2.0);
+	d.g[to] = std::min(temp, 3.0);
+	d.g[fo] = fuel;
+}
+
+[[stage(.Compute), workgroup_size(256, 1, 1)]]
+fn gas_view(d: Gas) with (dispatch: std::Dispatch) {
+	let c = dispatch.thread.id.x;
+	let w = d.p.size.x;
+	thread if c >= d.p.size.z {
+		return;
+	}
+	let i = c % w;
+	let j = c / w;
+	let su = d.p.sec.x + j * (w + 1) + i;
+	let sv = d.p.sec.y + j * w + i;
+	let u = 0.5 * (d.g[su] + d.g[su + 1]);
+	let v = 0.5 * (d.g[sv] + d.g[sv + w]);
+	let open = d.cells[c] == fluid_shared::AIR;
+	let p = open ? d.g[d.p.sec.w + c] / d.p.step.x : 0.0;
+	d.field[c * 2] = f32x4 { d.g[d.p.gsec.x + c], u, v, p };
+	d.field[c * 2 + 1] = f32x4 { d.g[d.p.gsec.y + c], d.g[d.p.gsec.z + c], d.g[d.p.gsec.w + c], 0.0 };
+}

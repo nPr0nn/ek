@@ -173,10 +173,14 @@ void ek_draw_blur(ek_t *e, ek_rect_t rect, f32 radius, f32 corner_radius) {
   ek_draw_blur_pro(e, rect, radius, radii);
 }
 
-void ek_draw_rect_pro(ek_t *e, ek_rect_t rect, const ek_shape_style_t *style) {
+#define EK_SHAPE_HOLE_PX 48.0f // a hole at least this wide and high (target pixels) is worth four quads
+
+// ek_draw_rect_pro, but the pixels inside hole (draw units; NULL: none) need not be drawn: something opaque covers them.
+// An outline's own inside is such a hole. Around a big one the quad is cut into four strips: a window's border and
+// shadow would otherwise shade every pixel of the window, each as much as its fill does.
+static void ek_style_rect(ek_t *e, ek_rect_t rect, const ek_shape_style_t *s, const ek_rect_t *hole) {
   EK_ASSERT(e->drawing);
   if (!e->render) return;
-  const ek_shape_style_t *s = style;
   f32 hx = 0.5f * ek_absf(rect.width), hy = 0.5f * ek_absf(rect.height);
   bool per_corner = s->radii[0] != 0.0f || s->radii[1] != 0.0f || s->radii[2] != 0.0f || s->radii[3] != 0.0f;
   ek_render_shape_t p = {
@@ -194,8 +198,38 @@ void ek_draw_rect_pro(ek_t *e, ek_rect_t rect, const ek_shape_style_t *style) {
   if (rect.height < 0.0f) oy -= rect.height;
   ek_vec2_t center = { rect.x + c * ox - sn * oy, rect.y + sn * ox + c * oy };
   f32 m = ek_style_margin(e, s);
+  f32 scale, turned;
+  ek_render_view_transform(e->render, &scale, &turned);
+  if (s->rotation == 0.0f && turned == 0.0f && (hole || p.thickness > 0.0f)) {
+    // The hole, from the centre. Round corners reach 1 - 1/sqrt(2) of their radius into an outline's inside.
+    f32 x0, y0, x1, y1;
+    if (hole) {
+      x0 = hole->x - center.x, y0 = hole->y - center.y;
+      x1 = x0 + hole->width, y1 = y0 + hole->height;
+    } else {
+      f32 in = p.thickness + m + 0.3f * EK_MAX(EK_MAX(p.p[2], p.p[3]), EK_MAX(p.p[4], p.p[5]));
+      x0 = in - hx, y0 = in - hy, x1 = -x0, y1 = -y0;
+    }
+    f32 ex = hx + m, ey = hy + m;
+    x0 = EK_MAX(x0, -ex), y0 = EK_MAX(y0, -ey), x1 = EK_MIN(x1, ex), y1 = EK_MIN(y1, ey);
+    if (EK_MIN(x1 - x0, y1 - y0) * ek_absf(scale) >= EK_SHAPE_HOLE_PX) {
+      const f32 strips[4][4] = { { -ex, -ey, ex, y0 }, { -ex, y0, x0, y1 }, { x1, y0, ex, y1 }, { -ex, y1, ex, ey } };
+      for (u32 k = 0; k < 4; k++) {
+        const f32 *b = strips[k];
+        if (b[2] <= b[0] || b[3] <= b[1]) continue;
+        p.origin[0] = b[0], p.origin[1] = b[1];
+        p.extent[0] = b[2] - b[0], p.extent[1] = b[3] - b[1];
+        const ek_vec2_t corners[4] = { { center.x + b[0], center.y + b[1] }, { center.x + b[2], center.y + b[1] },
+                                       { center.x + b[2], center.y + b[3] }, { center.x + b[0], center.y + b[3] } };
+        ek_render_shape(e->render, ek_tex(s->texture), corners, ek_style_color(s), &p);
+      }
+      return;
+    }
+  }
   ek_style_centred(e, s, center, hx + m, hy + m, s->rotation, &p);
 }
+
+void ek_draw_rect_pro(ek_t *e, ek_rect_t rect, const ek_shape_style_t *style) { ek_style_rect(e, rect, style, NULL); }
 
 void ek_draw_ellipse_pro(ek_t *e, ek_vec2_t center, ek_vec2_t radii, const ek_shape_style_t *style) {
   EK_ASSERT(e->drawing);

@@ -2223,7 +2223,7 @@ plm_packet_t *plm_demux_decode(plm_demux_t *self) {
 }
 
 double plm_demux_decode_time(plm_demux_t *self) {
-	int64_t clock = plm_buffer_read(self->buffer, 3) << 30;
+	int64_t clock = (int64_t)plm_buffer_read(self->buffer, 3) << 30; // ek patch 0003: past an int from 2 on
 	plm_buffer_skip(self->buffer, 1);
 	clock |= plm_buffer_read(self->buffer, 15) << 15;
 	plm_buffer_skip(self->buffer, 1);
@@ -3424,7 +3424,7 @@ void plm_video_decode_block(plm_video_t *self, int block) {
 		self->dc_predictor[plane_index] = self->block_data[0];
 
 		// Dequantize + premultiply
-		self->block_data[0] <<= (3 + 5);
+		self->block_data[0] = (int)((unsigned int)self->block_data[0] << (3 + 5)); // ek patch 0002: it may be negative
 
 		quant_matrix = self->intra_quant_matrix;
 		n = 1;

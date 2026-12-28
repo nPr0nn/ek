@@ -522,6 +522,12 @@ static bool ek_x11_open(ek_platform_t *p, const ek_window_desc_t *desc) {
   p->window.scale = scale;
   u32 width = EK_CLAMP(ek_x11_scaled(desc->width, scale), 1u, EK_X11_MAX_SIDE);
   u32 height = EK_CLAMP(ek_x11_scaled(desc->height, scale), 1u, EK_X11_MAX_SIDE);
+  if (desc->mode == EK_WINDOW_WINDOWED && !desc->maximized && !desc->hidden) { // too big for the monitor: smaller
+    ek_x11_rect_t monitor = ek_x11_current_monitor(x);
+    if (ek_window_fit_work_area(&width, &height, monitor.width, monitor.height)) {
+      EK_LOG(EK_LOG_DEBUG, "x11", "window shrunk to {}x{} to fit its monitor", sp_fmt_uint(width), sp_fmt_uint(height));
+    }
+  }
   x->min_width = ek_x11_scaled(desc->min_width, scale);
   x->min_height = ek_x11_scaled(desc->min_height, scale);
   x->max_width = ek_x11_scaled(desc->max_width, scale);

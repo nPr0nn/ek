@@ -101,3 +101,20 @@ __int128 __multi3(__int128 a, __int128 b) {
   unsigned long long hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32) + al * bh + ah * bl;
   return (__int128)(((unsigned __int128)hi << 64) | lo);
 }
+
+// Its 128-bit shifts, by 0 to 127, in halves for the same reason.
+__int128 __ashlti3(__int128 a, int by);
+__int128 __ashlti3(__int128 a, int by) {
+  unsigned long long lo = (unsigned long long)a, hi = (unsigned long long)((unsigned __int128)a >> 64);
+  if (by >= 64) hi = lo << (by - 64), lo = 0;
+  else if (by) hi = hi << by | lo >> (64 - by), lo <<= by;
+  return (__int128)(((unsigned __int128)hi << 64) | lo);
+}
+
+__int128 __lshrti3(__int128 a, int by);
+__int128 __lshrti3(__int128 a, int by) {
+  unsigned long long lo = (unsigned long long)a, hi = (unsigned long long)((unsigned __int128)a >> 64);
+  if (by >= 64) lo = hi >> (by - 64), hi = 0;
+  else if (by) lo = lo >> by | hi << (64 - by), hi >>= by;
+  return (__int128)(((unsigned __int128)hi << 64) | lo);
+}

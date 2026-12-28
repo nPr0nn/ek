@@ -26,6 +26,7 @@ static ek_vec2_t ek_ui_engine_measure(void *user, sp_str_t text, ek_font_t font,
 
 static f32 ek_ui_engine_line_height(void *user, ek_font_t font, f32 size) {
   ek_t *e = user;
+  if (font.v == EK_FONT_PIXEL_HANDLE) return ek_text_pixel_grid(size, 0.0f).line; // a bitmap font: no shaping
   ek_text_resolved_t st;
   if (!e->text || !ek_text_resolve(e, &(ek_text_style_t){ .font = font, .size = size }, &st)) return size * 1.3f;
   return st.layout.line_height * st.size;
@@ -43,6 +44,7 @@ static f32 ek_ui_engine_pen(const ek_shaped_t *shaped, const ek_text_line_t *lin
 
 static ek_vec2_t ek_ui_engine_caret(void *user, sp_str_t text, ek_font_t font, f32 size, f32 wrap, u32 index) {
   ek_t *e = user;
+  if (font.v == EK_FONT_PIXEL_HANDLE) return ek_text_pixel_caret(text, size, wrap, index); // the shaper doesn't know it
   if (!e->text || !text.len) return (ek_vec2_t){0};
   ek_temp_t scratch = ek_scratch_begin(NULL);
   ek_text_resolved_t st;
@@ -71,6 +73,7 @@ static ek_vec2_t ek_ui_engine_caret(void *user, sp_str_t text, ek_font_t font, f
 
 static u32 ek_ui_engine_hit(void *user, sp_str_t text, ek_font_t font, f32 size, f32 wrap, ek_vec2_t p) {
   ek_t *e = user;
+  if (font.v == EK_FONT_PIXEL_HANDLE) return ek_text_pixel_hit(text, size, wrap, p);
   if (!e->text || !text.len) return 0;
   ek_temp_t scratch = ek_scratch_begin(NULL);
   ek_text_resolved_t st;
@@ -149,8 +152,9 @@ static u32 ek_ui_engine_keys(ek_t *e) {
 static u32 ek_ui_engine_nav(ek_t *e, ek_ui_t *ui, bool *from_pad) {
   u32 nav = 0;
   u32 mods = ek_mods(e);
-  bool ring = ui->nav_visible || ui->popup_count;
-  if (ek_key_pressed(e, EK_KEY_TAB)) nav |= (mods & EK_MOD_CTRL) ? ((mods & EK_MOD_SHIFT) ? EK_UI_NAV_TAB_PREV : EK_UI_NAV_TAB_NEXT)
+  bool keyboard = !ui->nav_keyboard_off;
+  bool ring = (keyboard && ui->nav_visible) || ui->popup_count || ui->nav_keys_on;
+  if (keyboard && ek_key_pressed(e, EK_KEY_TAB)) nav |= (mods & EK_MOD_CTRL) ? ((mods & EK_MOD_SHIFT) ? EK_UI_NAV_TAB_PREV : EK_UI_NAV_TAB_NEXT)
                                                                   : ((mods & EK_MOD_SHIFT) ? EK_UI_NAV_PREV : EK_UI_NAV_NEXT);
   if (ring) {
     if (ek_key_repeated(e, EK_KEY_UP)) nav |= EK_UI_NAV_UP;
@@ -162,20 +166,24 @@ static u32 ek_ui_engine_nav(ek_t *e, ek_ui_t *ui, bool *from_pad) {
   if (ek_key_pressed(e, EK_KEY_ESCAPE)) nav |= EK_UI_NAV_CANCEL;
   if (ek_key_pressed(e, EK_KEY_MENU)) nav |= EK_UI_NAV_MENU;
   *from_pad = false;
-  if (!ui->nav_gamepad_on) return nav;
   // Gamepads: any pad drives it.
-  u32 pad = 0;
-  if (ek_pad_pressed(e, EK_PAD_ANY, EK_PAD_SOUTH)) pad |= EK_UI_NAV_ACTIVATE;
-  if (ek_pad_pressed(e, EK_PAD_ANY, EK_PAD_EAST)) pad |= EK_UI_NAV_CANCEL;
-  if (ek_pad_pressed(e, EK_PAD_ANY, EK_PAD_WEST)) pad |= EK_UI_NAV_MENU;
-  if (ek_pad_pressed(e, EK_PAD_ANY, EK_PAD_LEFT_SHOULDER)) pad |= EK_UI_NAV_TAB_PREV;
-  if (ek_pad_pressed(e, EK_PAD_ANY, EK_PAD_RIGHT_SHOULDER)) pad |= EK_UI_NAV_TAB_NEXT;
   ek_vec2_t stick = ek_pad_stick(e, EK_PAD_ANY, EK_PAD_STICK_LEFT);
   u32 dir = 0;
   if (ek_pad_down(e, EK_PAD_ANY, EK_PAD_DPAD_UP) || stick.y < -0.5f) dir |= EK_UI_NAV_UP;
   if (ek_pad_down(e, EK_PAD_ANY, EK_PAD_DPAD_DOWN) || stick.y > 0.5f) dir |= EK_UI_NAV_DOWN;
   if (ek_pad_down(e, EK_PAD_ANY, EK_PAD_DPAD_LEFT) || stick.x < -0.5f) dir |= EK_UI_NAV_LEFT;
   if (ek_pad_down(e, EK_PAD_ANY, EK_PAD_DPAD_RIGHT) || stick.x > 0.5f) dir |= EK_UI_NAV_RIGHT;
+  if (!ui->nav_gamepad_on) { // what is held when a screen comes was meant for the game: let go first
+    e->ui_pad_dir = dir;
+    e->ui_pad_repeat = 1e9f;
+    return nav;
+  }
+  u32 pad = 0;
+  if (ek_pad_pressed(e, EK_PAD_ANY, EK_PAD_SOUTH)) pad |= EK_UI_NAV_ACTIVATE;
+  if (ek_pad_pressed(e, EK_PAD_ANY, EK_PAD_EAST)) pad |= EK_UI_NAV_CANCEL;
+  if (ek_pad_pressed(e, EK_PAD_ANY, EK_PAD_WEST)) pad |= EK_UI_NAV_MENU;
+  if (ek_pad_pressed(e, EK_PAD_ANY, EK_PAD_LEFT_SHOULDER)) pad |= EK_UI_NAV_TAB_PREV;
+  if (ek_pad_pressed(e, EK_PAD_ANY, EK_PAD_RIGHT_SHOULDER)) pad |= EK_UI_NAV_TAB_NEXT;
   if (dir != e->ui_pad_dir) { // a new direction moves now
     e->ui_pad_dir = dir;
     e->ui_pad_repeat = EK_UI_PAD_FIRST_REPEAT;
@@ -228,7 +236,7 @@ ek_ui_t *ek_ui(ek_t *e) {
     // After the begin: it clears the frame arena the pasted text is copied into.
     if ((in.keys & EK_UI_KEY_PASTE) && e->platform) {
       ek_temp_t scratch = ek_scratch_begin(NULL);
-      ek_ui_set_clipboard_in(e->ui, ek_platform_clipboard_get(e->platform, scratch.arena));
+      ek_ui_set_clipboard_in(e->ui, ek_clipboard_get(e, scratch.arena));
       ek_temp_end(scratch);
     }
   }
@@ -636,7 +644,11 @@ void ek_ui_draw_default(ek_t *e, const ek_ui_draw_item_t *it) {
     ek_shape_style_t s = shape;
     s.color = ek_ui_alpha(shadow, k * dim);
     s.softness = 2.0f * sz;
-    ek_ui_engine_rect(e, (ek_rect_t){ r.x + sz * 0.5f, r.y + sz * 0.5f, r.width, r.height }, &s);
+    // Under an opaque fill (its edge and round corners left out) there is no shadow to see: a window's isn't shaded there.
+    f32 in = 1.5f + EK_MAX(shape.radius, EK_MAX(EK_MAX(shape.radii[0], shape.radii[1]), EK_MAX(shape.radii[2], shape.radii[3])));
+    ek_rect_t under = { r.x + in, r.y + in, r.width - 2.0f * in, r.height - 2.0f * in };
+    bool hidden = !gradient && d->background.a == 255u && dim >= 1.0f;
+    if (s.color.a) ek_style_rect(e, (ek_rect_t){ r.x + sz * 0.5f, r.y + sz * 0.5f, r.width, r.height }, &s, hidden ? &under : NULL);
   }
   if (d->blur > 0.0f && alpha > 0.5f) { // frosted glass under the fill (a floating panel)
     f32 radii[4] = { shape.radius, shape.radius, shape.radius, shape.radius };
@@ -721,7 +733,17 @@ void ek_ui_draw_default(ek_t *e, const ek_ui_draw_item_t *it) {
     ek_color_t ic = d->icon_color.a ? d->icon_color : t->text;
     ek_ui_engine_icon(e, r, d->icon, d->icon_t, ek_ui_alpha(ic, dim));
   }
-  if (d->draw) d->draw(e, it, d->user);
+  if (d->draw && d->clip) { // a box that cuts its children cuts its own drawing too (a canvas zoomed past its box)
+    ek_ui_draw_item_t inner = *it;
+    inner.clip = ek_ui_intersect(it->clip, it->rect);
+    if (inner.clip.width > 0.0f && inner.clip.height > 0.0f) {
+      ek_clip_t before = ek_draw_clip(e, (ek_clip_t){ true, inner.clip });
+      d->draw(e, &inner, d->user);
+      ek_draw_clip(e, before);
+    }
+  } else if (d->draw) {
+    d->draw(e, it, d->user);
+  }
   if (it->text.len) {
     f32 x = r.x + d->padding.left, y = r.y + d->padding.top;
     f32 cw = r.width - d->padding.left - d->padding.right;
@@ -833,7 +855,7 @@ static void ek_ui_engine_end(ek_t *e) {
 static void ek_ui_engine_end_frame(ek_t *e, ek_ui_t *ui) {
   ek_ui_frame_end(ui);
   sp_str_t copied = ek_ui_clipboard_out(ui);
-  if (copied.len && e->platform) ek_platform_clipboard_set(e->platform, copied);
+  if (copied.len) ek_clipboard_set(e, copied);
   // The IME's window follows the caret (draw coordinates, like the mouse).
   ek_rect_t ime;
   if (ek_ui_ime_rect(ui, &ime)) {

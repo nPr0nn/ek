@@ -3,6 +3,7 @@
 
 #include "base/ek_base.h"
 #include "base/ek_arena.h"
+#include "base/ek_math.h"
 #include "audio/ek_qoa.h"
 
 // Audio (L2): the mixer, sounds and decoders. Pure: no OS calls, so tests mix
@@ -158,6 +159,7 @@ typedef enum {
   EK_MIX_BUS_REMOVE,   // its voices move to the master; its children too
   EK_MIX_STREAM,       // a pushed stream's ring: slot, data, capacity, channels, rate
   EK_MIX_RELEASE,      // sound or stream gone: voices playing it end now, no fade
+  EK_MIX_SPACE,        // play.params' space_*: a positional voice moved; fades under way keep their length
   EK_MIX_DETACH_GAME_CBS, // hot reload: stop game-supplied fn voices and clear game bus effects
 } ek_mix_op_t;
 
@@ -177,6 +179,8 @@ typedef struct {
   u64 loop_end;
   u64 at;          // the mixer clock frame to start at; 0 (or past): the next period
   u32 fade_in;     // frames
+  bool spatial;    // the three below count
+  f32 space_gain, space_pan, space_pitch; // where it is heard from (EK_MIX_SPACE moves it)
   s32 priority;    // lane 0's: who gives way
 } ek_mix_play_t;
 
@@ -222,6 +226,36 @@ typedef struct {
   sp_atomic_u32_t write; // frames ever written (lane 0)
   sp_atomic_u32_t read;  // frames ever read (audio thread)
 } ek_mix_stream_t;
+
+// ---------------------------------------------------------------------------
+// Positional sound (ek_spatial.c): how a source at a point sounds to a
+// listener. World units are the game's: metres in 3D, pixels in 2D (z 0; the
+// zeroed listener looks down -Z with +X to the right, so a 2D game sets only
+// its position, and distances in pixels).
+
+typedef struct {
+  ek_vec3_t position;
+  ek_vec3_t forward, up;  // zero: down -Z, +Y up
+  ek_vec3_t velocity;     // units a second, for doppler
+  f32 speed_of_sound;     // units a second; 0: 343 (metres)
+} ek_listener_t;
+
+typedef enum {
+  EK_FALLOFF_INVERSE = 0, // half as loud at twice the distance, down to silence at range
+  EK_FALLOFF_LINEAR,
+} ek_falloff_t;
+
+typedef struct {
+  ek_vec3_t position;
+  ek_vec3_t velocity;     // for doppler
+  f32 full_distance;      // full volume up to here; 0: 1
+  f32 range;              // silent from here on; 0: 50
+  ek_falloff_t falloff;
+  f32 doppler;            // 0: none; 1: as in air
+} ek_spatial_t;
+
+typedef struct { f32 gain, pan, pitch; } ek_spatial_mix_t; // multiply, add, multiply the voice's own
+ek_spatial_mix_t ek_spatial_mix(const ek_listener_t *listener, const ek_spatial_t *source);
 
 // ---------------------------------------------------------------------------
 // The mixer.

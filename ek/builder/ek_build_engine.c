@@ -39,7 +39,8 @@ typedef struct {
 
 // The DLLs every Windows program links (all of Windows 10 and later).
 static const c8 *const ek_build_windows_libs[] = { "kernel32", "kernelbase", "user32", "gdi32", "shell32", "shcore",
-                                                    "dwmapi",   "imm32",      "setupapi", "ole32", "ucrtbase" };
+                                                    "dwmapi",   "imm32",      "setupapi", "ole32", "ucrtbase",
+                                                    "ws2_32",   "iphlpapi" };
 
 #define EK_BUILD_WARNINGS                                                                                    \
   "-std=c11 -Wall -Wextra -Wshadow -Wconversion -Wsign-conversion -Wdouble-promotion -Wvla "                 \
@@ -91,6 +92,10 @@ ek_build_program_t *ek_build_game(ek_build_t *b, const ek_build_game_t *game) {
   if (!g->source && g->dir) g->source = ek_build_text(b, "{}/main.c", EK_CSTR(g->dir));
   if (!g->source) {
     EK_ERROR(b, "a game needs a dir or a source");
+    sp_sys_exit(2);
+  }
+  if (g->sources[EK_BUILD_MAX - 1u]) { // C drops the initializers past an array's end
+    EK_ERROR(b, "{} may list {} sources at most: raise EK_BUILD_MAX", EK_CSTR(g->name ? g->name : "a game"), sp_fmt_uint(EK_BUILD_MAX - 1u));
     sp_sys_exit(2);
   }
   if (!g->name) g->name = ek_build_cstr(b, sp_fs_get_name(sp_cstr_as_str(g->dir ? g->dir : g->source)));
@@ -168,6 +173,8 @@ static void ek_build_add_bento(ek_build_t *b, ek_build_engine_t *e, ek_build_str
   if (bindless) {
     sp_da_push(s.args, EK_F(b, "--feature=ek_shared::Ek.Bindless={}", EK_CSTR(bindless)));
     sp_da_push(s.inputs, EK_F(b, "{}/shaders/ek_shared.bento", EK_STR(e->dir)));
+    sp_da_push(s.inputs, EK_F(b, "{}/shaders/ek_sprite_shared.bento", EK_STR(e->dir)));
+    sp_da_push(s.inputs, EK_F(b, "{}/shaders/ek_scene_shared.bento", EK_STR(e->dir)));
   }
   ek_build_add(b, s);
 }
@@ -224,12 +231,17 @@ static bool ek_build_add_shaders(ek_build_t *b, ek_build_engine_t *e, sp_str_t d
     if (twin && e->slang) continue;
     if (!e->shaderc.len) e->shaderc = ek_build_plan_shaderc(b, e);
     // The engine's variants (ek_shared.bento's feature Ek): Bindless false for a shader that imports it, and a
-    // <stem>_bindless.spv with it true for one that says Ek.Bindless, as EK_BINDLESS does for Slang.
+    // <stem>_bindless.spv with it true for one that says Ek.Bindless, as EK_BINDLESS does for Slang. A game's 2D
+    // program (it imports ek_sprite_shared, which imports ek_shared) or scene program (ek_scene_shared) gets both too: the
+    // renderer picks one.
     sp_str_t text = {0};
-    bool shared = sp_fs_read(b->mem, bento[i], &text) == SP_OK && sp_str_contains(text, EK_S("import ek_shared;"));
+    bool read = sp_fs_read(b->mem, bento[i], &text) == SP_OK;
+    bool sprite = read && (sp_str_contains(text, EK_S("import ek_sprite_shared;")) ||
+                           sp_str_contains(text, EK_S("import ek_scene_shared;"))); // a game's 2D or scene program
+    bool shared = read && (sprite || sp_str_contains(text, EK_S("import ek_shared;")));
     ek_build_add_bento(b, e, bento, i, EK_F(b, "{}/{}{}", EK_STR(out_dir), EK_STR(stem), EK_CSTR(web ? ".wgsl" : ".spv")),
                        shared ? "false" : NULL);
-    if (!web && shared && sp_str_contains(text, EK_S("Ek.Bindless"))) {
+    if (!web && shared && (sprite || sp_str_contains(text, EK_S("Ek.Bindless")))) {
       ek_build_add_bento(b, e, bento, i, EK_F(b, "{}/{}_bindless.spv", EK_STR(out_dir), EK_STR(stem)), "true");
     }
   }
@@ -257,6 +269,7 @@ static bool ek_build_plan_linux(ek_build_t *b, ek_build_engine_t *e) {
                                                 "-DEK_AUDIO_PIPEWIRE -DEK_AUDIO_ALSA"));
   ek_build_push_dirs(b, e, &e->compile);
   bool gcc = ek_build_is_gcc(b);
+  if (gcc) sp_da_push(e->compile, EK_S("-Wno-missing-braces")); // it warns about { 0 } inside a larger initializer
   const c8 *const modes[EK_BUILD_MODES] = {
     [EK_BUILD_DEFAULT] = "-g -O0 -DEK_DEV",
     [EK_BUILD_VERIFICATION] = gcc ? "-g1 -O1 -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all -DEK_DEV"
@@ -286,8 +299,10 @@ static bool ek_build_plan_windows(ek_build_t *b, ek_build_engine_t *e) {
   }
   sp_str_t inc = sp_os_env_get(EK_S("WINE_INC"));
   e->wine_lib = sp_os_env_get(EK_S("WINE_LIB"));
-  if (!inc.len) inc = EK_S("/usr/include/wine");
-  if (!e->wine_lib.len) e->wine_lib = EK_S("/usr/lib/wine/x86_64-windows");
+  // Arch's and Fedora's place, or Debian's and Ubuntu's (packages libwine-dev and wine64-tools).
+  if (!inc.len) inc = ek_build_has_dir(EK_S("/usr/include/wine/windows")) ? EK_S("/usr/include/wine") : EK_S("/usr/include/wine/wine");
+  sp_str_t debian = EK_S("/usr/lib/x86_64-linux-gnu/wine/x86_64-windows");
+  if (!e->wine_lib.len) e->wine_lib = ek_build_has_dir(debian) ? debian : EK_S("/usr/lib/wine/x86_64-windows");
   bool cross = ek_build_host() != EK_BUILD_WINDOWS;
   bool arm64 = b->arch == EK_BUILD_ARM64;
   if (cross && (!ek_build_has_dir(EK_F(b, "{}/windows", EK_STR(inc))) || !ek_build_has_file(EK_F(b, "{}/libkernel32.a", EK_STR(e->wine_lib))))) {
@@ -310,6 +325,8 @@ static bool ek_build_plan_windows(ek_build_t *b, ek_build_engine_t *e) {
       sp_da_push(e->compile, EK_S("-isystem"));
       sp_da_push(e->compile, dirs[i]);
     }
+    // Wine 9's winnt.h (Ubuntu 24.04) defines a function clang has built in for ARM64, an error. Nothing calls it: another name.
+    if (arm64) sp_da_push(e->compile, EK_S("-D_InterlockedCompareExchange128=ek_wine_compare_exchange_128"));
   }
   const c8 *const modes[EK_BUILD_MODES] = { "-g -gcodeview -O0 -DEK_DEV", "-gline-tables-only -gcodeview -O1 -fno-omit-frame-pointer -DEK_DEV",
                                             "-O2 -g -gcodeview", "" };
@@ -449,12 +466,15 @@ static bool ek_build_plan_engine(ek_build_t *b, ek_build_engine_t *e) {
 
 // --- a game ---
 
-// A source that includes ek_engine.c is a whole program; others link the engine's object.
-static bool ek_build_is_unity(ek_build_t *b, sp_str_t source) {
+// A source that includes ek_engine.c is a whole program; others link the engine's object. core (may be null): it also
+// defines EK_CORE_ONLY, and then links no vendored libraries (their adapters need the parts it leaves out).
+static bool ek_build_is_unity(ek_build_t *b, sp_str_t source, bool *core) {
+  if (core) *core = false;
   sp_str_t text = {0}, line = {0};
   if (sp_fs_read(b->mem, source, &text) != SP_OK) return false;
   sp_str_split_it_t it = sp_str_split_it(text, '\n');
   while (sp_str_split_it_next(&it, &line)) {
+    if (core && sp_str_starts_with(line, EK_S("#define EK_CORE_ONLY"))) *core = true;
     if (sp_str_starts_with(line, EK_S("#include")) && sp_str_contains(line, EK_S("ek_engine.c"))) return true;
   }
   return false;
@@ -464,12 +484,13 @@ static bool ek_build_is_unity(ek_build_t *b, sp_str_t source) {
 static ek_build_strs_t ek_build_game_objects(ek_build_t *b, ek_build_engine_t *e, const ek_build_game_t *g, bool st) {
   const c8 *ext = b->target == EK_BUILD_WINDOWS ? ".obj" : ".o";
   ek_build_strs_t base = st ? e->compile_st : e->compile, flags = ek_build_list(b), objects = ek_build_list(b);
-  bool unity = ek_build_is_unity(b, sp_cstr_as_str(g->source));
+  bool core, unity = ek_build_is_unity(b, sp_cstr_as_str(g->source), &core);
   sp_str_t *vendors = st ? &e->vendors_st : &e->vendors;
-  if (!vendors->len) {
+  core = core && unity;
+  if (!core && !vendors->len) {
     *vendors = ek_build_add_compile(b, EK_F(b, "{}/ek_vendors.c", EK_STR(e->dir)), st ? EK_S("ek_vendors-st") : EK_S("ek_vendors"), base, ext);
   }
-  sp_da_push(objects, *vendors);
+  if (!core) sp_da_push(objects, *vendors);
   if (!unity) {
     sp_str_t *object = st ? &e->object_st : &e->object;
     if (!object->len) {
@@ -481,7 +502,7 @@ static ek_build_strs_t ek_build_game_objects(ek_build_t *b, ek_build_engine_t *e
     sp_da_push(objects, *object);
   }
   ek_build_push_all(&flags, base);
-  if (unity) sp_da_push(flags, EK_S("-DEK_VENDORS_SEPARATE"));
+  if (unity && !core) sp_da_push(flags, EK_S("-DEK_VENDORS_SEPARATE"));
   ek_build_push_all(&flags, ek_build_words(b, g->flags));
   sp_str_t name = EK_F(b, "{}{}", EK_CSTR(g->name), EK_CSTR(st ? "-st" : ""));
   sp_da_push(objects, ek_build_add_compile(b, sp_cstr_as_str(g->source), name, flags, ext));
@@ -686,17 +707,37 @@ static sp_str_t ek_build_plan_shaderc(ek_build_t *b, ek_build_engine_t *e) {
   return ek_build_plan_host_tool(b, e, "ek_shaderc", EK_F(b, "{}/shaders/ek_shaderc.c", EK_STR(e->dir)), flags);
 }
 
+// A font drawn as text (ek/text/ek_grid_font.h): name.ttf, and cuts for one and a half and two and a half times its size,
+// name-3.ttf and name-5.ttf.
+static void ek_build_cook_font(ek_build_t *b, const ek_build_program_t *p, sp_str_t cooker, sp_str_t source, sp_str_t stem) {
+  static const c8 *const cuts[][2] = { { "2", "" }, { "3", "-3" }, { "5", "-5" } };
+  SP_CARR_FOR(cuts, i) {
+    ek_build_job_t s = { .verb = "cook", .label = source, .inputs = ek_build_list(b), .args = ek_build_list(b),
+                         .out = EK_F(b, "{}/data/{}/{}{}.ttf", EK_STR(b->out), EK_CSTR(p->name), EK_STR(stem), EK_CSTR(cuts[i][1])) };
+    const sp_str_t args[] = { cooker, EK_S("font"), source, s.out, sp_cstr_as_str(cuts[i][0]) };
+    SP_CARR_FOR(args, k) sp_da_push(s.args, args[k]);
+    sp_da_push(s.inputs, cooker);
+    sp_da_push(s.inputs, source);
+    ek_build_add(b, s);
+  }
+}
+
 // A game's assets: each glTF (.gltf, with the buffers and images beside it; .glb) cooked to .ekmodel at the same
-// place inside the game's data. Other files there are left alone (sources of what is in data/).
+// place inside the game's data, each .grid to fonts. Other files there are left alone (sources of what is in data/).
 static void ek_build_cook_assets(ek_build_t *b, ek_build_engine_t *e, const ek_build_program_t *p, sp_str_t assets) {
   ek_build_strs_t files = ek_build_dir(b, assets, SP_FS_KIND_FILE, true);
   sp_str_t cooker = {0};
   sp_da_for(files, i) {
     sp_str_t rel = files[i];
     bool gltf = sp_str_ends_with(rel, EK_S(".gltf")), glb = sp_str_ends_with(rel, EK_S(".glb"));
-    if (!gltf && !glb) continue;
+    bool font = sp_str_ends_with(rel, EK_S(".grid"));
+    if (!gltf && !glb && !font) continue;
     if (!cooker.len) cooker = ek_build_plan_cooker(b, e);
     sp_str_t source = EK_F(b, "{}/{}", EK_STR(assets), EK_STR(rel));
+    if (font) {
+      ek_build_cook_font(b, p, cooker, source, sp_str_sub(rel, 0, (s32)rel.len - 5));
+      continue;
+    }
     sp_str_t stem = sp_str_sub(rel, 0, (s32)rel.len - (gltf ? 5 : 4));
     ek_build_job_t s = { .verb = "cook", .label = source, .inputs = ek_build_list(b),
                          .out = EK_F(b, "{}/data/{}/{}.ekmodel", EK_STR(b->out), EK_CSTR(p->name), EK_STR(stem)) };
@@ -724,7 +765,7 @@ static bool ek_build_plan_game(ek_build_t *b, const ek_build_program_t *p) {
     EK_ERROR(b, "{}: {} isn't there", EK_CSTR(p->name), EK_CSTR(g->source));
     return false;
   }
-  if (e->hot && !p->test && !ek_build_is_unity(b, sp_cstr_as_str(g->source))) {
+  if (e->hot && !p->test && !ek_build_is_unity(b, sp_cstr_as_str(g->source), SP_NULLPTR)) {
     ek_build_hot_plan_game(b, e, p, g);
   } else {
     ek_build_strs_t objects = ek_build_game_objects(b, e, g, false);
@@ -739,6 +780,14 @@ static bool ek_build_plan_game(ek_build_t *b, const ek_build_program_t *p) {
     }
   }
   if (g->dir && !ek_build_add_shaders(b, e, sp_cstr_as_str(g->dir), EK_F(b, "{}/data", EK_STR(b->out)))) return false;
+  for (u32 i = 0; i < EK_BUILD_MAX && g->shaders[i]; i++) {
+    sp_str_t dir = sp_cstr_as_str(g->shaders[i]);
+    if (!ek_build_is_dir(g->shaders[i])) {
+      EK_ERROR(b, "{}: the shader folder {} isn't there", EK_CSTR(p->name), EK_STR(dir));
+      return false;
+    }
+    if (!ek_build_add_shaders(b, e, dir, EK_F(b, "{}/data/{}", EK_STR(b->out), EK_STR(sp_fs_get_name(dir))))) return false;
+  }
   if (g->data && ek_build_is_dir(g->data)) ek_build_add_copy_dir(b, sp_cstr_as_str(g->data), EK_F(b, "{}/data/{}", EK_STR(b->out), EK_CSTR(p->name)));
   if (g->assets && ek_build_is_dir(g->assets)) ek_build_cook_assets(b, e, p, sp_cstr_as_str(g->assets));
   return true;
@@ -768,6 +817,68 @@ static bool ek_build_engine_after(ek_build_t *b) {
 
 // --- running ---
 
+// The discrete GPU's PCI vendor on a Linux machine with two (0: one GPU, or not Linux): the card the firmware didn't
+// boot the display on (/sys/class/drm/cardN/device/boot_vga 0).
+static u32 ek_build_discrete_gpu(ek_build_t *b) {
+  if (ek_build_host() != EK_BUILD_LINUX) return 0;
+  u32 cards = 0, discrete = 0;
+  for (u32 n = 0; n < 8; n++) {
+    sp_str_t vendor = {0}, boot = {0};
+    if (sp_fs_read(b->mem, EK_F(b, "/sys/class/drm/card{}/device/vendor", sp_fmt_uint(n)), &vendor) != SP_OK) continue;
+    cards++;
+    sp_fs_read(b->mem, EK_F(b, "/sys/class/drm/card{}/device/boot_vga", sp_fmt_uint(n)), &boot);
+    if (!sp_str_starts_with(sp_str_trim(boot), EK_S("1"))) {
+      sp_str_t v = sp_str_trim(vendor);
+      u32 id = 0;
+      for (u32 i = 2; i < v.len; i++) { // "0x10de"
+        c8 c = v.data[i];
+        id = id * 16u + (u32)(c >= 'a' ? c - 'a' + 10 : c >= 'A' ? c - 'A' + 10 : c - '0');
+      }
+      discrete = id;
+    }
+  }
+  return cards >= 2 ? discrete : 0;
+}
+
+// Opens the page. On a Linux machine with two GPUs, Chromium composites pages on the one driving the display (the
+// integrated GPU), and a WebGPU canvas can only be drawn from that GPU: the page falls back to it, whatever it asks
+// for. So there the builder starts a Chromium of its own on the discrete GPU (PRIME offload,
+// its own profile in out/browser so that it is a new instance the environment reaches), with the flags WebGPU needs
+// on Linux. Elsewhere, or without Chromium, the system's browser.
+static void ek_build_open_page(ek_build_t *b, sp_str_t url) {
+  u32 gpu = ek_build_discrete_gpu(b);
+  const c8 *browsers[] = { "chromium", "google-chrome-stable", "google-chrome", "chromium-browser" };
+  const c8 *browser = SP_NULLPTR;
+  for (u32 i = 0; gpu && !browser && i < sp_carr_len(browsers); i++) {
+    if (ek_build_on_path(b, sp_cstr_as_str(browsers[i]))) browser = browsers[i];
+  }
+  if (!browser) {
+    if (gpu) EK_SAY(b, "Two GPUs and no Chromium found: the browser may run the page on the integrated GPU (the page says so)");
+    ek_build_strs_t args = ek_build_words(b, ek_build_host() == EK_BUILD_WINDOWS ? "rundll32 url.dll,FileProtocolHandler" : "xdg-open");
+    sp_da_push(args, url);
+    ek_build_spawn(b, args);
+    return;
+  }
+  bool nvidia = gpu == 0x10deu;
+  ek_build_strs_t args = ek_build_words(b, browser);
+  sp_da_push(args, EK_F(b, "--user-data-dir={}/out/browser", EK_STR(b->root)));
+  ek_build_push_words(b, &args, EK_S("--no-first-run --no-default-browser-check --ozone-platform=x11 "
+                                     "--enable-features=Vulkan --use-angle=vulkan --enable-unsafe-webgpu --new-window"));
+  sp_da_push(args, url);
+  sp_ps_config_t config = ek_build_ps(b, args);
+  config.io = (sp_ps_io_config_t)SP_PS_NO_STDIO;
+  if (nvidia) {
+    config.env.extra[0] = (sp_env_var_t){ EK_S("__NV_PRIME_RENDER_OFFLOAD"), EK_S("1") };
+    config.env.extra[1] = (sp_env_var_t){ EK_S("__GLX_VENDOR_LIBRARY_NAME"), EK_S("nvidia") };
+    config.env.extra[2] = (sp_env_var_t){ EK_S("__VK_LAYER_NV_optimus"), EK_S("NVIDIA_only") };
+  } else {
+    config.env.extra[0] = (sp_env_var_t){ EK_S("DRI_PRIME"), EK_S("1") };
+  }
+  EK_SAY(b, "Opening it in {} on the {} GPU, in a window of its own (profile out/browser): with two GPUs, a browser "
+            "started otherwise runs WebGPU pages on the integrated one", EK_CSTR(browser), EK_CSTR(nvidia ? "NVIDIA" : "discrete"));
+  sp_ps_create(b->mem, config);
+}
+
 s32 ek_build_serve(ek_build_t *b, const c8 *path) {
   ek_serve_t *server = SP_NULLPTR;
   ek_serve_desc_t desc = { .root = b->out, .port = b->port, .port_tries = b->port ? 0 : 16, .quiet = !b->verbose };
@@ -778,11 +889,7 @@ s32 ek_build_serve(ek_build_t *b, const c8 *path) {
   }
   sp_str_t url = EK_F(b, "http://localhost:{}/{}", sp_fmt_uint(ek_serve_port(server)), EK_CSTR(path ? path : ""));
   EK_SAY(b, "Serving {} at {} (Ctrl+C stops)", EK_STR(b->out), EK_STR(url));
-  if (!b->no_open) {
-    ek_build_strs_t args = ek_build_words(b, ek_build_host() == EK_BUILD_WINDOWS ? "rundll32 url.dll,FileProtocolHandler" : "xdg-open");
-    sp_da_push(args, url);
-    ek_build_spawn(b, args);
-  }
+  if (!b->no_open) ek_build_open_page(b, url);
   ek_serve_run(server);
   return 0;
 }
@@ -833,7 +940,7 @@ static s32 ek_build_run_game(ek_build_t *b, const ek_build_program_t *p, ek_buil
     return 1;
   }
   if (e->hot) {
-    if (p->test || ek_build_is_unity(b, sp_cstr_as_str(g->source))) {
+    if (p->test || ek_build_is_unity(b, sp_cstr_as_str(g->source), SP_NULLPTR)) {
       EK_ERROR(b, "{} includes ek_engine.c directly and can't be hot-reloaded", EK_CSTR(p->name));
       return 1;
     }

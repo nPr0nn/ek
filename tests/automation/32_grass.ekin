@@ -1,0 +1,21 @@
+# A fixed run of sample 32 (grass), the panel off (it shows wall-clock numbers): the slow tour at sunset with the
+# wind moving the blades, then the tour off and the fly camera walking forward, then a look round with the right
+# mouse button. The blades come from their index alone: the same pixels on any lane count, bindless or not.
+# Used by tests/automation/run.sh.
+0 resize 1280 720
+0 scale 1
+0 dt 0.016666668
+0 key H
+0 mouse_enter 100 600
+20 screenshot "SHOT_a.png"
+50 screenshot "SHOT_b.png"
+51 key T
+52 key_down W
+70 key_up W
+72 screenshot "SHOT_c.png"
+73 mouse_down RIGHT 640 360
+74 mouse_move 600 370
+75 mouse_move 520 380
+76 mouse_up RIGHT 520 380
+80 screenshot "SHOT_d.png"
+81 quit

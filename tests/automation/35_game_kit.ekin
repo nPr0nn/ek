@@ -1,0 +1,25 @@
+# A fixed run of sample 35 (the game kit): run right with the keyboard, jump on the way, then bind jump to J and jump
+# with it. Tilemap, clips, particles, trail and actions: the same pixels on any lane count. Used by
+# tests/automation/run.sh, with a fresh save directory.
+0 resize 1280 720
+0 scale 1
+0 dt 0.016666668
+20 screenshot "SHOT_a.png"
+21 key_down D
+60 key_down SPACE
+75 screenshot "SHOT_b.png"
+80 key_up SPACE
+130 key_up D
+131 key TAB
+133 key UP
+135 key ENTER
+137 screenshot "SHOT_c.png"
+138 key J
+140 screenshot "SHOT_d.png"
+141 key TAB
+150 key_down J
+160 screenshot "SHOT_e.png"
+170 key_up J
+171 key_down SPACE
+181 screenshot "SHOT_f.png"
+190 quit

@@ -20,10 +20,12 @@ EK_WEBGPU_IMPORT(ek_js_gpu_pipeline_create)
 u32 ek_js_gpu_pipeline_create(u32 slot, u32 vertex_slot, const c8 *vertex_entry, u32 vertex_len, u32 fragment_slot,
                               const c8 *fragment_entry, u32 fragment_len, const u32 *formats, u32 format_count,
                               const u32 *state);
+EK_WEBGPU_IMPORT(ek_js_gpu_compute_pipeline_create)
+u32 ek_js_gpu_compute_pipeline_create(u32 slot, u32 shader_slot, const c8 *entry, u32 entry_len);
 EK_WEBGPU_IMPORT(ek_js_gpu_pipeline_destroy) void ek_js_gpu_pipeline_destroy(u32 slot);
 // Textures: slot, size, format name, whether it can be a render target, sample count, levels.
 EK_WEBGPU_IMPORT(ek_js_gpu_texture_create)
-u32 ek_js_gpu_texture_create(u32 slot, u32 width, u32 height, const c8 *format, u32 format_len, u32 render_target,
+void ek_js_gpu_texture_create(u32 slot, u32 width, u32 height, const c8 *format, u32 format_len, u32 render_target,
                              u32 samples, u32 mips);
 EK_WEBGPU_IMPORT(ek_js_gpu_texture_write)
 void ek_js_gpu_texture_write(u32 slot, u32 level, u32 x, u32 y, u32 width, u32 height, u32 texel_bytes, const void *texels);
@@ -35,7 +37,8 @@ u32 ek_js_gpu_sampler_create(u32 slot, u32 filter, u32 wrap, u32 compare, u32 mi
 EK_WEBGPU_IMPORT(ek_js_gpu_sampler_destroy) void ek_js_gpu_sampler_destroy(u32 slot);
 // Storage buffers (zeroed), and the ones group 0 bindings 3 and 4 show (0:
 // none, an empty buffer); buffer slots count from 1 here.
-EK_WEBGPU_IMPORT(ek_js_gpu_buffer_create) u32 ek_js_gpu_buffer_create(u32 slot, u32 size);
+EK_WEBGPU_IMPORT(ek_js_gpu_buffer_create) void ek_js_gpu_buffer_create(u32 slot, u32 size);
+EK_WEBGPU_IMPORT(ek_js_gpu_buffer_grow) void ek_js_gpu_buffer_grow(u32 slot, u32 size);
 EK_WEBGPU_IMPORT(ek_js_gpu_buffer_destroy) void ek_js_gpu_buffer_destroy(u32 slot);
 EK_WEBGPU_IMPORT(ek_js_gpu_buffer_write) void ek_js_gpu_buffer_write(u32 slot, u32 offset, const void *data, u32 size);
 EK_WEBGPU_IMPORT(ek_js_gpu_set_global) void ek_js_gpu_set_global(u32 global, u32 slot_plus_one);
@@ -43,6 +46,16 @@ EK_WEBGPU_IMPORT(ek_js_gpu_set_global) void ek_js_gpu_set_global(u32 global, u32
 // decodes and submits the command words.
 EK_WEBGPU_IMPORT(ek_js_gpu_submit)
 void ek_js_gpu_submit(const u32 *words, u32 count, const u8 *transient, u32 transient_used);
+
+// The GPU time of a recent frame's passes (ms), 0 without timestamp queries.
+EK_WEBGPU_IMPORT(ek_js_gpu_frame_time) f64 ek_js_gpu_frame_time(void);
+EK_WEBGPU_IMPORT(ek_js_gpu_zone_time) f64 ek_js_gpu_zone_time(u32 zone); // its part in one zone's dispatches
+
+// What only the page knows of ek_gpu_memory: the bytes of the blocks that carry transient memory over; how many buffers
+// and textures there was no room for; whether the device is lost.
+EK_WEBGPU_IMPORT(ek_js_gpu_blocks) u32 ek_js_gpu_blocks(void);
+EK_WEBGPU_IMPORT(ek_js_gpu_refused) u32 ek_js_gpu_refused(void);
+EK_WEBGPU_IMPORT(ek_js_gpu_lost) u32 ek_js_gpu_lost(void);
 
 // Texture reads. poll: 0 not yet, 1 ready, 2 failed; take copies the rows out (as they are in the texture) and frees.
 EK_WEBGPU_IMPORT(ek_js_gpu_read_poll) u32 ek_js_gpu_read_poll(u32 slot, u32 *width, u32 *height);
@@ -83,17 +96,22 @@ enum {
   EK_WG_OP_DRAW = 4,         // vertex_count, instance_count, first_vertex, first_instance
   EK_WG_OP_BIND = 5,         // uniform offset, storage offset (into the transient buffer)
   // EK_GPU_TEXTURE_SLOTS texture slots, as many sampler slots, then the depth
-  // texture and comparison sampler slots + 1 (0: the defaults)
+  // texture, comparison sampler and EK_GPU_RAW_SLOTS raw texture slots + 1 (0:
+  // the defaults)
   EK_WG_OP_BIND_TEXTURES = 6,
   EK_WG_OP_SCISSOR = 7,      // x, y (s32 bits), width, height
-  // In-frame uploads, run as queue writes from wasm memory (the transient
-  // block) as JS decodes them: before the frame's commands are submitted.
+  // In-frame uploads. Textures: queue writes from wasm memory (the transient
+  // block) as JS decodes them, before the frame's commands are submitted.
+  // Buffers: copies on the GPU from the transient buffer, which has the bytes.
   EK_WG_OP_UPLOAD_TEXTURE = 8, // slot, x, y, width, height, texel bytes, transient offset
   EK_WG_OP_UPLOAD_BUFFER = 9,  // slot, offset, transient offset, size
   EK_WG_OP_SET_INDEX = 10,     // buffer slot + 1 (0: transient memory), offset, ek_gpu_index_t
   EK_WG_OP_DRAW_INDEXED = 11,  // index_count, instance_count, first_index, base_vertex (s32 bits)
   EK_WG_OP_VIEWPORT = 12,      // x, y (s32 bits), width, height
   EK_WG_OP_READ = 13,          // read slot, texture slot (the canvas's: the canvas)
+  EK_WG_OP_BIND_BUFFERS = 14,  // EK_GPU_BOUND_BUFFERS buffer slots + 1 (0: none)
+  EK_WG_OP_DISPATCH = 15,      // x, y, z workgroups (or 0, a buffer, where in it x, y, z are), the zone it is timed as
+  EK_WG_OP_READ_BUFFER = 16,   // read slot, buffer slot, offset, size
 };
 
 typedef struct {
@@ -108,6 +126,7 @@ struct ek_gpu_cmd {
   u32 *words;
   u32 count;
   bool in_pass;
+  u32 zone; // what the next dispatches are timed as (ek_gpu_zone)
   // Transient memory lives in wasm memory; ek_gpu_frame_end hands the used
   // part to JS, which writes it into the GPU buffer before the commands run.
   // One staging block is enough: WebGPU orders queue writes before later
@@ -123,6 +142,7 @@ struct ek_gpu {
   ek_gpu_cmd_t cmd;
   ek_pool_t shader_pool;
   ek_pool_t pipeline_pool;
+  bool pipeline_compute[EK_WG_MAX_PIPELINES]; // by slot
   ek_pool_t texture_pool;
   ek_pool_t sampler_pool;
   ek_wg_texture_t *textures; // by slot
@@ -137,11 +157,15 @@ struct ek_gpu {
   u32 dead_buffer_count;
   struct {
     ek_gpu_texture_h texture;
+    ek_gpu_buffer_h source; // a buffer read: source_size bytes from source_offset
+    u32 source_offset, source_size;
     u32 state; // 0 free, 1 asked, 2 with JS, 3 failed
     u32 generation;
     u32 width, height;
     bool window;
   } reads[EK_GPU_READS];
+  ek_gpu_memory_t memory; // but for what the page knows
+  u64 most;               // ek_gpu_desc_t.most
   u32 bindless_warned; // bitmask: one warning per bindless call that reached WebGPU
 };
 
@@ -207,6 +231,7 @@ ek_gpu_t *ek_gpu_init(ek_arena_t *arena, ek_arena_t *scratch, const ek_gpu_desc_
     ek_temp_end(undo);
     return NULL;
   }
+  gpu->most = desc->most;
   gpu->format = format == 0 ? EK_GPU_FORMAT_BGRA8_SRGB : EK_GPU_FORMAT_RGBA8_SRGB;
   EK_LOG(EK_LOG_INFO, "gpu", "WebGPU, canvas format {}", sp_fmt_cstr(ek_wg_format_name(gpu->format)));
   return gpu;
@@ -312,6 +337,7 @@ ek_gpu_pipeline_h ek_gpu_pipeline_create(ek_gpu_t *gpu, const ek_gpu_pipeline_de
     [EK_WG_STATE_DEPTH_BIAS] = ek_wg_f32_bits(desc->depth_bias),
     [EK_WG_STATE_DEPTH_BIAS_SLOPE] = ek_wg_f32_bits(desc->depth_bias_slope),
   };
+  gpu->pipeline_compute[ek_handle_index(handle)] = false;
   u32 ok = ek_js_gpu_pipeline_create(ek_handle_index(handle), ek_handle_index(desc->vertex.shader.v),
                                      desc->vertex.entry.data, desc->vertex.entry.len,
                                      fragment ? ek_handle_index(desc->fragment.shader.v) + 1u : 0u,
@@ -324,12 +350,66 @@ ek_gpu_pipeline_h ek_gpu_pipeline_create(ek_gpu_t *gpu, const ek_gpu_pipeline_de
   return (ek_gpu_pipeline_h){ handle };
 }
 
+ek_gpu_pipeline_h ek_gpu_compute_pipeline_create(ek_gpu_t *gpu, const ek_gpu_compute_desc_t *desc) {
+  if (!ek_pool_alive(&gpu->shader_pool, desc->compute.shader.v)) {
+    EK_LOG(EK_LOG_ERROR, "gpu", "compute pipeline shader is not a live shader");
+    return (ek_gpu_pipeline_h){0};
+  }
+  if (desc->compute.entry.len == 0 || desc->compute.entry.len >= EK_WG_MAX_ENTRY_NAME) {
+    EK_LOG(EK_LOG_ERROR, "gpu", "pipeline entry point name must be 1 to {} bytes", sp_fmt_uint(EK_WG_MAX_ENTRY_NAME - 1));
+    return (ek_gpu_pipeline_h){0};
+  }
+  u32 handle = ek_pool_alloc(&gpu->pipeline_pool);
+  if (!handle) {
+    EK_LOG(EK_LOG_ERROR, "gpu", "pipeline pool full ({} pipelines)", sp_fmt_uint(EK_WG_MAX_PIPELINES));
+    return (ek_gpu_pipeline_h){0};
+  }
+  if (!ek_js_gpu_compute_pipeline_create(ek_handle_index(handle), ek_handle_index(desc->compute.shader.v),
+                                         desc->compute.entry.data, desc->compute.entry.len)) {
+    ek_pool_free(&gpu->pipeline_pool, handle);
+    return (ek_gpu_pipeline_h){0};
+  }
+  gpu->pipeline_compute[ek_handle_index(handle)] = true;
+  return (ek_gpu_pipeline_h){ handle };
+}
+
 // WebGPU keeps an object alive while queued work uses it, so this needs no wait.
 void ek_gpu_pipeline_destroy(ek_gpu_t *gpu, ek_gpu_pipeline_h pipeline) {
   if (!pipeline.v) return;
   EK_ASSERT(ek_pool_alive(&gpu->pipeline_pool, pipeline.v));
   ek_js_gpu_pipeline_destroy(ek_handle_index(pipeline.v));
+  gpu->pipeline_compute[ek_handle_index(pipeline.v)] = false;
   ek_pool_free(&gpu->pipeline_pool, pipeline.v);
+}
+
+ek_gpu_memory_t ek_gpu_memory(const ek_gpu_t *gpu) {
+  ek_gpu_memory_t m = gpu->memory;
+  m.refused += ek_js_gpu_refused();
+  m.lost = ek_js_gpu_lost();
+  return m;
+}
+
+static void ek_wg_count(ek_gpu_t *gpu) {
+  ek_gpu_memory_t *m = &gpu->memory;
+  m->uploads = EK_GPU_TRANSIENT_BYTES + EK_GPU_STORAGE_RANGE + ek_js_gpu_blocks();
+  m->peak = EK_MAX(m->peak, m->buffers + m->textures + m->uploads);
+}
+
+// Whether there may be so much more; if so it is counted.
+static bool ek_wg_take(ek_gpu_t *gpu, u64 *sort, u64 bytes) {
+  if (gpu->most && gpu->memory.buffers + gpu->memory.textures + bytes > gpu->most) {
+    gpu->memory.refused++;
+    return false;
+  }
+  *sort += bytes;
+  ek_wg_count(gpu);
+  return true;
+}
+
+static u64 ek_wg_texture_bytes(const ek_wg_texture_t *t) {
+  u64 bytes = 0;
+  for (u32 i = 0; i < t->mips; i++) bytes += (u64)EK_MAX(t->width >> i, 1u) * EK_MAX(t->height >> i, 1u);
+  return bytes * t->samples * ek_gpu_format_bytes(t->format);
 }
 
 ek_gpu_texture_h ek_gpu_texture_create(ek_gpu_t *gpu, const ek_gpu_texture_desc_t *desc) {
@@ -358,11 +438,13 @@ ek_gpu_texture_h ek_gpu_texture_create(ek_gpu_t *gpu, const ek_gpu_texture_desc_
     ek_pool_free(&gpu->texture_pool, handle);
     return (ek_gpu_texture_h){0};
   }
-  if (!ek_js_gpu_texture_create(slot, desc->width, desc->height, format.data, format.len, target, samples, mips)) {
+  const ek_wg_texture_t made = { desc->width, desc->height, desc->format, samples, mips };
+  if (!ek_wg_take(gpu, &gpu->memory.textures, ek_wg_texture_bytes(&made))) {
     ek_pool_free(&gpu->texture_pool, handle);
     return (ek_gpu_texture_h){0};
   }
-  gpu->textures[slot] = (ek_wg_texture_t){ desc->width, desc->height, desc->format, samples, mips };
+  ek_js_gpu_texture_create(slot, desc->width, desc->height, format.data, format.len, target, samples, mips);
+  gpu->textures[slot] = made;
   return (ek_gpu_texture_h){ handle };
 }
 
@@ -387,6 +469,7 @@ bool ek_gpu_texture_write_pro(ek_gpu_t *gpu, ek_gpu_texture_h texture, u32 level
 
 static void ek_wg_texture_release(ek_gpu_t *gpu, ek_gpu_texture_h texture) {
   ek_js_gpu_texture_destroy(ek_handle_index(texture.v));
+  gpu->memory.textures -= ek_wg_texture_bytes(&gpu->textures[ek_handle_index(texture.v)]);
   gpu->textures[ek_handle_index(texture.v)] = (ek_wg_texture_t){0};
   ek_pool_free(&gpu->texture_pool, texture.v);
 }
@@ -450,10 +533,11 @@ ek_gpu_buffer_h ek_gpu_buffer_create(ek_gpu_t *gpu, u64 size) {
     EK_LOG(EK_LOG_ERROR, "gpu", "buffer pool full ({} buffers)", sp_fmt_uint(EK_WG_MAX_BUFFERS));
     return (ek_gpu_buffer_h){0};
   }
-  if (!ek_js_gpu_buffer_create(ek_handle_index(handle), (u32)size)) {
+  if (!ek_wg_take(gpu, &gpu->memory.buffers, size)) {
     ek_pool_free(&gpu->buffer_pool, handle);
     return (ek_gpu_buffer_h){0};
   }
+  ek_js_gpu_buffer_create(ek_handle_index(handle), (u32)size);
   gpu->buffer_sizes[ek_handle_index(handle)] = size;
   return (ek_gpu_buffer_h){ handle };
 }
@@ -467,6 +551,17 @@ bool ek_gpu_buffer_write(ek_gpu_t *gpu, ek_gpu_buffer_h buffer, u64 offset, cons
   return true;
 }
 
+bool ek_gpu_buffer_grow(ek_gpu_t *gpu, ek_gpu_buffer_h buffer, u64 size) {
+  EK_ASSERT(!gpu->in_frame && ek_pool_alive(&gpu->buffer_pool, buffer.v));
+  u64 *has = &gpu->buffer_sizes[ek_handle_index(buffer.v)];
+  EK_ASSERT(size % 4u == 0 && size >= *has && size <= UINT32_MAX);
+  if (!ek_wg_take(gpu, &gpu->memory.buffers, size)) return false;
+  ek_js_gpu_buffer_grow(ek_handle_index(buffer.v), (u32)size);
+  gpu->memory.buffers -= *has;
+  *has = size;
+  return true;
+}
+
 static void ek_wg_buffer_release(ek_gpu_t *gpu, ek_gpu_buffer_h buffer) {
   for (u32 g = 0; g < EK_GPU_GLOBAL_BUFFERS; g++) {
     if (gpu->global[g].v == buffer.v) gpu->global[g] = (ek_gpu_buffer_h){0};
@@ -476,6 +571,7 @@ static void ek_wg_buffer_release(ek_gpu_t *gpu, ek_gpu_buffer_h buffer) {
     }
   }
   ek_js_gpu_buffer_destroy(ek_handle_index(buffer.v));
+  gpu->memory.buffers -= gpu->buffer_sizes[ek_handle_index(buffer.v)];
   gpu->buffer_sizes[ek_handle_index(buffer.v)] = 0;
   ek_pool_free(&gpu->buffer_pool, buffer.v);
 }
@@ -508,6 +604,7 @@ ek_gpu_cmd_t *ek_gpu_frame_begin(ek_gpu_t *gpu) {
     }
   }
   gpu->cmd.count = 0;
+  gpu->cmd.zone = 0;
   sp_atomic_u64_store(&gpu->cmd.transient_used, 0, SP_ATOMIC_RELAXED);
   gpu->in_frame = true;
   return &gpu->cmd;
@@ -529,6 +626,19 @@ void ek_gpu_frame_end(ek_gpu_t *gpu, ek_gpu_cmd_t *cmd) {
   u64 used = EK_MIN(sp_atomic_u64_load(&cmd->transient_used, SP_ATOMIC_RELAXED), EK_GPU_TRANSIENT_BYTES);
   for (u32 i = 0; i < EK_GPU_READS; i++) {
     if (gpu->reads[i].state != 1u) continue;
+    if (gpu->reads[i].source.v) {
+      if (!ek_pool_alive(&gpu->buffer_pool, gpu->reads[i].source.v)) {
+        gpu->reads[i].state = 3;
+        continue;
+      }
+      gpu->reads[i].state = 2;
+      ek_wg_emit(cmd, EK_WG_OP_READ_BUFFER);
+      ek_wg_emit(cmd, i);
+      ek_wg_emit(cmd, ek_handle_index(gpu->reads[i].source.v));
+      ek_wg_emit(cmd, gpu->reads[i].source_offset);
+      ek_wg_emit(cmd, gpu->reads[i].source_size);
+      continue;
+    }
     ek_gpu_texture_h t = gpu->reads[i].window ? gpu->canvas : gpu->reads[i].texture;
     const ek_wg_texture_t *tex = &gpu->textures[ek_handle_index(t.v)];
     // The canvas only has an image to copy in a frame that drew.
@@ -545,6 +655,7 @@ void ek_gpu_frame_end(ek_gpu_t *gpu, ek_gpu_cmd_t *cmd) {
     ek_wg_emit(cmd, ek_handle_index(t.v));
   }
   ek_js_gpu_submit(cmd->words, cmd->count, cmd->transient, (u32)used);
+  ek_wg_count(gpu);
   gpu->in_frame = false;
   for (u32 i = 0; i < gpu->dead_texture_count; i++) ek_wg_texture_release(gpu, gpu->dead_textures[i]);
   gpu->dead_texture_count = 0;
@@ -599,7 +710,8 @@ u32 ek_gpu_window_kinds(const ek_gpu_loader_t *loader, ek_arena_t *scratch) {
   return 1u << EK_NATIVE_WINDOW_WEB;
 }
 
-u64 ek_gpu_frame_pace(ek_gpu_t *gpu) {
+u64 ek_gpu_frame_pace(ek_gpu_t *gpu, u32 queued) {
+  (void)queued;
   (void)gpu;
   return 0;
 }
@@ -607,6 +719,27 @@ u64 ek_gpu_frame_pace(ek_gpu_t *gpu) {
 u64 ek_gpu_frame_presented(ek_gpu_t *gpu) {
   (void)gpu;
   return 0;
+}
+
+f32 ek_gpu_copy_time(ek_gpu_t *gpu) {
+  (void)gpu;
+  return 0.0f;
+}
+
+f32 ek_gpu_frame_time(ek_gpu_t *gpu) {
+  (void)gpu;
+  return (f32)ek_js_gpu_frame_time();
+}
+
+f32 ek_gpu_zone_time(ek_gpu_t *gpu, u32 zone) {
+  (void)gpu;
+  return zone && zone < EK_GPU_ZONES ? (f32)ek_js_gpu_zone_time(zone) : 0.0f;
+}
+
+// The browser doesn't say which kind it gave: the web's common case.
+bool ek_gpu_integrated(ek_gpu_t *gpu) {
+  (void)gpu;
+  return true;
 }
 
 // Reading back takes frames here (ek_gpu_texture_read): nothing can wait for it.
@@ -650,7 +783,26 @@ u32 ek_gpu_texture_read(ek_gpu_t *gpu, ek_gpu_texture_h texture) {
     if (gpu->reads[i].state) continue;
     gpu->reads[i].state = 1;
     gpu->reads[i].texture = texture;
+    gpu->reads[i].source = (ek_gpu_buffer_h){0};
     gpu->reads[i].window = !texture.v;
+    gpu->reads[i].generation = gpu->reads[i].generation % 0xFFFFu + 1u;
+    return i + 1u + gpu->reads[i].generation * 256u;
+  }
+  return 0;
+}
+
+u32 ek_gpu_buffer_read(ek_gpu_t *gpu, ek_gpu_buffer_h buffer, u64 offset, u64 size) {
+  if (!ek_pool_alive(&gpu->buffer_pool, buffer.v)) return 0;
+  u64 have = gpu->buffer_sizes[ek_handle_index(buffer.v)];
+  if (!size || size % 4u || offset % 4u || offset > have || size > have - offset) return 0;
+  for (u32 i = 0; i < EK_GPU_READS; i++) {
+    if (gpu->reads[i].state) continue;
+    gpu->reads[i].state = 1;
+    gpu->reads[i].texture = (ek_gpu_texture_h){0};
+    gpu->reads[i].source = buffer;
+    gpu->reads[i].source_offset = (u32)offset;
+    gpu->reads[i].source_size = (u32)size;
+    gpu->reads[i].window = false;
     gpu->reads[i].generation = gpu->reads[i].generation % 0xFFFFu + 1u;
     return i + 1u + gpu->reads[i].generation * 256u;
   }
@@ -706,9 +858,10 @@ sp_str_t ek_gpu_shader_extension(ek_gpu_t *gpu) {
 }
 
 ek_gpu_transient_t ek_gpu_transient_alloc(ek_gpu_cmd_t *cmd, u64 size) {
-  u64 aligned = (size + EK_GPU_TRANSIENT_ALIGN - 1) & ~(u64)(EK_GPU_TRANSIENT_ALIGN - 1);
-  u64 offset = sp_atomic_u64_add(&cmd->transient_used, aligned, SP_ATOMIC_RELAXED);
-  if (aligned == 0 || offset + aligned > EK_GPU_TRANSIENT_BYTES) {
+  // A size past the frame's memory fails before it is rounded (near 2^64 the rounding wraps, and so would the sum).
+  u64 aligned = size <= EK_GPU_TRANSIENT_BYTES ? (size + EK_GPU_TRANSIENT_ALIGN - 1) & ~(u64)(EK_GPU_TRANSIENT_ALIGN - 1) : 0;
+  u64 offset = aligned ? sp_atomic_u64_add(&cmd->transient_used, aligned, SP_ATOMIC_RELAXED) : 0;
+  if (aligned == 0 || offset > EK_GPU_TRANSIENT_BYTES - aligned) {
     EK_LOG(EK_LOG_ERROR, "gpu", "transient memory full: {} bytes asked, {} per frame", sp_fmt_uint(size),
            sp_fmt_uint(EK_GPU_TRANSIENT_BYTES));
     return (ek_gpu_transient_t){0};
@@ -717,7 +870,6 @@ ek_gpu_transient_t ek_gpu_transient_alloc(ek_gpu_cmd_t *cmd, u64 size) {
 }
 
 void ek_gpu_bind(ek_gpu_cmd_t *cmd, ek_gpu_transient_t uniform, ek_gpu_transient_t storage) {
-  EK_ASSERT(cmd->in_pass);
   EK_ASSERT(uniform.size <= EK_GPU_UNIFORM_RANGE && storage.size <= EK_GPU_STORAGE_RANGE);
   ek_wg_emit(cmd, EK_WG_OP_BIND);
   ek_wg_emit(cmd, (u32)uniform.offset);
@@ -761,6 +913,18 @@ bool ek_gpu_buffer_upload(ek_gpu_cmd_t *cmd, ek_gpu_buffer_h buffer, u64 offset,
   return true;
 }
 
+bool ek_gpu_buffer_upload_regions(ek_gpu_cmd_t *cmd, ek_gpu_buffer_h buffer, const ek_gpu_buffer_region_t *regions,
+                                  u32 count) {
+  EK_ASSERT(ek_pool_alive(&cmd->gpu->buffer_pool, buffer.v));
+  u64 size = cmd->gpu->buffer_sizes[ek_handle_index(buffer.v)];
+  for (u32 i = 0; i < count; i++) {
+    u64 bytes = regions[i].src.size, offset = regions[i].offset;
+    if (!regions[i].src.data || !bytes || bytes % 4u || offset % 4u || offset > size || bytes > size - offset) return false;
+  }
+  for (u32 i = 0; i < count; i++) ek_gpu_buffer_upload(cmd, buffer, regions[i].offset, regions[i].src);
+  return true;
+}
+
 void ek_gpu_pass_begin(ek_gpu_cmd_t *cmd, const ek_gpu_pass_desc_t *desc) {
   EK_ASSERT(!cmd->in_pass);
   EK_ASSERT(desc->color_count <= EK_GPU_MAX_COLOR_TARGETS && (desc->color_count > 0 || desc->depth.texture.v));
@@ -794,10 +958,44 @@ void ek_gpu_pass_end(ek_gpu_cmd_t *cmd) {
 }
 
 void ek_gpu_set_pipeline(ek_gpu_cmd_t *cmd, ek_gpu_pipeline_h pipeline) {
-  EK_ASSERT(cmd->in_pass);
   EK_ASSERT(ek_pool_alive(&cmd->gpu->pipeline_pool, pipeline.v));
+  EK_ASSERT(cmd->gpu->pipeline_compute[ek_handle_index(pipeline.v)] == !cmd->in_pass &&
+            "render pipelines inside passes, compute pipelines outside");
   ek_wg_emit(cmd, EK_WG_OP_SET_PIPELINE);
   ek_wg_emit(cmd, ek_handle_index(pipeline.v));
+}
+
+void ek_gpu_bind_buffers(ek_gpu_cmd_t *cmd, const ek_gpu_buffer_h buffers[EK_GPU_BOUND_BUFFERS]) {
+  ek_wg_emit(cmd, EK_WG_OP_BIND_BUFFERS);
+  for (u32 i = 0; i < EK_GPU_BOUND_BUFFERS; i++) {
+    EK_ASSERT(!buffers[i].v || ek_pool_alive(&cmd->gpu->buffer_pool, buffers[i].v));
+    ek_wg_emit(cmd, buffers[i].v ? ek_handle_index(buffers[i].v) + 1u : 0u);
+  }
+}
+
+void ek_gpu_dispatch(ek_gpu_cmd_t *cmd, u32 x, u32 y, u32 z) {
+  EK_ASSERT(!cmd->in_pass && cmd->gpu->in_frame);
+  if (!x || !y || !z) return;
+  ek_wg_emit(cmd, EK_WG_OP_DISPATCH);
+  ek_wg_emit(cmd, x);
+  ek_wg_emit(cmd, y);
+  ek_wg_emit(cmd, z);
+  ek_wg_emit(cmd, cmd->zone);
+}
+
+void ek_gpu_dispatch_indirect(ek_gpu_cmd_t *cmd, ek_gpu_buffer_h buffer, u64 offset) {
+  EK_ASSERT(!cmd->in_pass && cmd->gpu->in_frame);
+  EK_ASSERT(ek_pool_alive(&cmd->gpu->buffer_pool, buffer.v) && !(offset & 3u));
+  ek_wg_emit(cmd, EK_WG_OP_DISPATCH);
+  ek_wg_emit(cmd, 0); // no x: y is the buffer, z the offset
+  ek_wg_emit(cmd, ek_handle_index(buffer.v));
+  ek_wg_emit(cmd, (u32)offset);
+  ek_wg_emit(cmd, cmd->zone);
+}
+
+void ek_gpu_zone(ek_gpu_cmd_t *cmd, u32 zone) {
+  EK_ASSERT(zone < EK_GPU_ZONES);
+  cmd->zone = zone < EK_GPU_ZONES ? zone : 0u;
 }
 
 void ek_gpu_bind_textures(ek_gpu_cmd_t *cmd, const ek_gpu_texture_h textures[EK_GPU_TEXTURE_SLOTS],
@@ -830,6 +1028,11 @@ void ek_gpu_bind_textures_pro(ek_gpu_cmd_t *cmd, const ek_gpu_texture_bindings_t
   EK_ASSERT(!bindings->depth_sampler.v || ek_pool_alive(&gpu->sampler_pool, bindings->depth_sampler.v));
   ek_wg_emit(cmd, depth.v ? ek_handle_index(depth.v) + 1u : 0u);
   ek_wg_emit(cmd, bindings->depth_sampler.v ? ek_handle_index(bindings->depth_sampler.v) + 1u : 0u);
+  for (u32 i = 0; i < EK_GPU_RAW_SLOTS; i++) {
+    ek_gpu_texture_h raw = bindings->raw[i];
+    EK_ASSERT(!raw.v || (ek_pool_alive(&gpu->texture_pool, raw.v) && gpu->textures[ek_handle_index(raw.v)].samples <= 1));
+    ek_wg_emit(cmd, raw.v ? ek_handle_index(raw.v) + 1u : 0u);
+  }
 }
 
 // JS clamps it to the pass's targets: WebGPU rejects a viewport outside them.

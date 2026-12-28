@@ -20,5 +20,6 @@ ek_arena_t    *ek_hot_host_arena(ek_t *e);
 bool           ek_hot_host_is_headless(ek_t *e);
 bool           ek_hot_host_is_replaying(ek_t *e);
 void           ek_hot_host_fail(ek_t *e);
+void           ek_hot_host_stop_loop(ek_t *e); // the live loop (F9), if it runs
 
 #endif

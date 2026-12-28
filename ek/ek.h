@@ -13,15 +13,22 @@
 #include "base/ek_base64.h"
 #include "base/ek_deflate.h"
 #include "base/ek_path.h"
+#include "base/ek_number.h"
+#include "base/ek_reflect.h"
 #include "base/ek_sort.h"
 #include "input/ek_input.h"
+#include "input/ek_action.h"
 #include "audio/ek_audio.h"
+#include "net/ek_net.h"
 #include "audio/ek_dsp.h"
 #include "image/ek_image.h"
 #include "render/ek_mesh.h"
 #include "vector/ek_vector.h"
 #include "text/latex/ek_latex.h"
 #include "anim/ek_anim.h"
+#include "anim/ek_sprite_anim.h"
+#include "anim/ek_particles.h"
+#include "tile/ek_tilemap.h"
 
 typedef struct ek ek_t;
 
@@ -36,6 +43,15 @@ typedef struct ek ek_t;
 // In desktop hot-reload builds (-hot), a game may also export two optional
 // hooks: ek_game_before_reload(ek_t *e, void *state) and
 // ek_game_after_reload(ek_t *e, void *state).
+//
+// With EK_GAME_STATE(game_t) at the end of main.c, game_t being the struct init returns, described with EK_REFLECT, a
+// hot reload also survives changes to it: fields keep their values by name, new ones are zero (or what
+// ek_game_after_reload sets). The state moves then: a pointer kept to it, or into it, is stale. What the state only
+// points to isn't converted.
+#define EK_GAME_STATE(T)                                                                            \
+  const ek_type_t *ek_game_state_type(void);                                                         \
+  const ek_type_t *ek_game_state_type(void) { return EK_TYPE(T); }                                   \
+  struct ek_game_state_##T
 void *ek_game_init(ek_t *e);
 void  ek_game_frame(ek_t *e, void *state);
 void  ek_game_shutdown(ek_t *e, void *state);
@@ -117,6 +133,13 @@ u32  ek_hot_reload_count(ek_t *e); // number of code reloads since launch
 void ek_frame_set_target(ek_t *e, f32 hz);
 f32  ek_frame_target(ek_t *e); // the current target in hz; 0: none
 
+// Evens out ek_frame_dt (off by default). A display shows frames at even times but the program is woken a little early
+// or late, so measured times jitter by a millisecond or two; on, a time near a whole number of refreshes counts as
+// that many, and what it was off by is paid back slowly, so game time doesn't drift. For motion that must look steady
+// at a fixed refresh rate with vsync. Leave it off with a variable refresh rate or without vsync, where frames really
+// are uneven: there it adds jitter. Replays keep the recording's times either way.
+void ek_frame_set_smoothing(ek_t *e, bool on);
+
 // A fixed timestep, for simulations that must not depend on the frame rate.
 // Keep the clock in game state; each frame it says how many steps of 1/hz
 // to run, and alpha (0..1) how far the frame is into the next step, for
@@ -159,9 +182,14 @@ typedef struct {
   u64 meshes;     // 3D mesh draws recorded, and drawn after culling
   u64 meshes_drawn;
   u32 draws3d;    // 3D draw calls, shadow passes included
+  u64 splats;     // splats drawn (ek_draw_splats)
   f32 render_ms;  // the renderer after the game: placing, sorting, recording, submitting (no waits)
   f32 prepare3d_ms; // part of it: sorting 3D draws into instanced runs (wide past 8192 meshes)
+  f32 acquire_ms; // waiting for the window's next image
+  f32 ran_ms;     // how long lane 0 ran on a core during the frame; the rest it waited (0: unknown)
   u32 lanes;
+  f32 gpu_ms;     // the GPU's time in a recent frame's passes and compute (two or three frames back); 0 where it can't be timed
+  f32 scale3d;    // the last 3D scene's render scale this frame (dynamic resolution moves it; 0 without 3D)
 } ek_stats_t;
 ek_stats_t ek_stats(ek_t *e);
 
@@ -265,6 +293,15 @@ void ek_frame_wait_events(ek_t *e, f32 timeout_seconds);
 // mailto only. False when refused or when nothing could open it. Lane 0.
 bool ek_open_url(ek_t *e, const char *url);
 
+// The command line after the program name (none on the web), and environment
+// variables (on the web, the page's URL query: ?NAME=value). Empty past the
+// end or when unset; the strings last as long as the program. For tools and
+// editors (a file to open, a script to run): read them at start, not every
+// frame (on the web each ek_env call copies). ek_env: lane 0.
+u32      ek_arg_count(ek_t *e);
+sp_str_t ek_arg(ek_t *e, u32 index);
+sp_str_t ek_env(ek_t *e, const char *name);
+
 // Saves this frame as a PNG once it has rendered (desktop; logs where it
 // can't). path is relative to the working directory. Lane 0 only. Automated
 // runs can ask with EK_SCREENSHOT=frame:path instead (api/ek_automation.c).
@@ -323,6 +360,11 @@ sp_str_t ek_text_input(ek_t *e);
 void ek_text_input_start(ek_t *e, ek_rect_t field);
 void ek_text_input_stop(ek_t *e);
 bool ek_text_input_active(ek_t *e);
+// The system clipboard's text, copied into arena (empty when it holds none), and setting it. Lane 0. A replay
+// has its own, empty at first: what the program copies pastes back, what came from elsewhere when it was recorded
+// doesn't (the UI's text fields go through the same calls).
+sp_str_t ek_clipboard_get(ek_t *e, ek_arena_t *arena);
+void     ek_clipboard_set(ek_t *e, sp_str_t text);
 // What a key types in the current layout, for prompts ("press Z to jump"
 // shows "W" on AZERTY): upper-cased, or the key's name ("Space", "F1") for
 // keys that type nothing. Lane 0; the string lives until the next call for
@@ -332,10 +374,12 @@ const char *ek_key_label(ek_t *e, ek_key_t key);
 // Files dropped on the window this frame: their paths (desktop) or names (the
 // web, which never shows paths), where they landed (draw coordinates, like
 // the mouse), and their
-// bytes (in arena; the web hands over what the browser gave the page).
+// bytes (in arena; the web hands over what the browser gave the page). Files of any size can
+// be dropped: check ek_dropped_size (0: unknown) first. Web pages don't read files over 256 MB.
 u32       ek_dropped_count(ek_t *e);
 sp_str_t  ek_dropped_path(ek_t *e, u32 index);
 ek_vec2_t ek_dropped_pos(ek_t *e, u32 index);
+u64       ek_dropped_size(ek_t *e, u32 index);
 bool      ek_dropped_read(ek_t *e, u32 index, ek_arena_t *arena, sp_mem_slice_t *out);
 
 // ---------------------------------------------------------------------------
@@ -384,6 +428,11 @@ typedef enum {
 void         ek_save_set_app(ek_t *e, const char *org, const char *app);
 ek_request_t ek_save_write(ek_t *e, const char *name, const void *data, u64 size); // copies data now
 ek_request_t ek_save_read(ek_t *e, const char *name);   // EK_ERR_NOT_FOUND: no such save
+// The same for a struct described with EK_REFLECT (base/ek_reflect.h): newer builds read the save whatever fields came,
+// went, moved or changed size since. version is yours, for changes of meaning. Taking it leaves value alone unless it
+// gives EK_OK, and keeps the fields the save hasn't got (so set the defaults first). version may be NULL there.
+ek_request_t ek_save_write_value(ek_t *e, const char *name, const ek_type_t *type, const void *value, u32 version);
+ek_err_t     ek_request_take_value(ek_t *e, ek_request_t r, const ek_type_t *type, void *value, u32 *version);
 ek_request_t ek_save_delete(ek_t *e, const char *name);
 ek_request_t ek_save_list(ek_t *e);                      // take it with ek_request_take_list
 ek_request_t ek_data_request(ek_t *e, const char *path); // packaged data, like ek_data_read
@@ -414,6 +463,55 @@ ek_err_t ek_fs_working_dir(ek_t *e, ek_arena_t *arena, sp_str_t *out);
 // The user's folders (EK_DIR_HOME, _DESKTOP, _DOCUMENTS, _DOWNLOADS, _MUSIC, _PICTURES, _VIDEOS): where the
 // desktop keeps them (XDG user directories, Windows' known folders). Not created: ek_fs_make_dir before writing.
 ek_err_t ek_fs_known_dir(ek_t *e, ek_arena_t *arena, ek_known_dir_t dir, sp_str_t *out);
+// Opens a local file or folder in the OS's default program (desktop only). Lane 0.
+bool     ek_fs_open(ek_t *e, const char *path);
+// Opens a desktop terminal emulator in the given directory (desktop only). Lane 0.
+bool     ek_fs_open_terminal(ek_t *e, const char *dir);
+// Moves a file or directory to the OS trash (XDG Trash on Linux, Recycle Bin on Windows).
+ek_err_t ek_fs_trash(ek_t *e, const char *path);
+// Mounted user volumes with mount path, label, total and available bytes.
+ek_err_t ek_fs_volumes(ek_t *e, ek_arena_t *arena, ek_volume_info_t **out, u32 *count);
+
+// Networking (desktop: Linux and Windows; ek_net_supported is false on the web): connections between copies of a
+// game, carrying whole messages (1 to EK_NET_MESSAGE_MAX bytes) in order, over TCP. One copy hosts, the others join
+// with its code (ek_net_code_t: its addresses, port and a secret; ek_net_code_write and ek_net_code_read turn it
+// into text a player pastes, ek/net/ek_net.h). The host lets in only those who hold the secret. Lane 0; nothing
+// blocks, the engine does the socket work once a frame and in these calls. Sample 30_network.
+typedef struct { u32 v; } ek_connection_h;
+typedef enum {
+  EK_CONNECTION_NONE,       // the null handle, or one that was closed
+  EK_CONNECTION_CONNECTING, // joining: reaching the host, then showing it the secret
+  EK_CONNECTION_OPEN,
+  EK_CONNECTION_CLOSED,     // the other end left, the host turned us away, or the network broke: close the handle
+} ek_connection_state_t;
+bool ek_net_supported(ek_t *e);
+// Listens on port (0: one the system picks) on every address of this machine, with a new secret (from the OS's
+// secure generator); returns the port, 0 when it can't.
+u16  ek_net_host(ek_t *e, u16 port);
+void ek_net_host_stop(ek_t *e); // connections already made stay open
+// The code that leads others here: this machine's network addresses (home network first), the port, the secret.
+ek_net_code_t ek_net_host_code(ek_t *e);
+// The next player let in, or the null handle.
+ek_connection_h ek_net_accept(ek_t *e);
+// Starts joining: every address in the code at once, the first to answer wins.
+ek_connection_h ek_net_join(ek_t *e, const ek_net_code_t *code);
+ek_connection_state_t ek_net_state(ek_t *e, ek_connection_h c);
+// Queues a message (copied); false when the connection isn't open or its queue (64 KB) is full.
+bool ek_net_send(ek_t *e, ek_connection_h c, const void *msg, u32 len);
+// The next whole message into out: its length, 0 when none has come. A message over cap closes the connection.
+u32  ek_net_receive(ek_t *e, ek_connection_h c, void *out, u32 cap);
+ek_net_addr_t ek_net_peer(ek_t *e, ek_connection_h c);
+// What this build speaks (ek_type_hash of its messages' types, a version number): a joiner with another one is turned
+// away. Both ends set it before hosting or joining; the default is 0.
+void ek_net_set_protocol(ek_t *e, u64 protocol);
+bool ek_net_wrong_protocol(ek_t *e, ek_connection_h c); // why a join ended CLOSED: the host is another version
+// Structs described with EK_REFLECT as messages: a byte (kind, yours) and the value packed (ek_reflect_pack).
+// sent NULL sends all of it. Otherwise sent is this connection's copy of what the other end has (zero at first): only
+// what changed goes, nothing when nothing did, and sent becomes value. False when the queue is full or it is too long.
+// The other end reads it with ek_net_read_value into a value it keeps (zero at first, or zeroed for whole ones).
+bool ek_net_send_value(ek_t *e, ek_connection_h c, u8 kind, const ek_type_t *type, const void *value, void *sent);
+bool ek_net_read_value(const void *msg, u32 len, const ek_type_t *type, void *value); // false: not such a message
+void ek_net_close(ek_t *e, ek_connection_h c); // also frees the handle; what's queued goes if the socket takes it now
 
 bool      ek_mouse_down(ek_t *e, ek_mouse_button_t button);
 bool      ek_mouse_pressed(ek_t *e, ek_mouse_button_t button);
@@ -456,6 +554,12 @@ void          ek_pad_light(ek_t *e, u32 slot, ek_color_t color);
 // the next frame.
 const ek_input_t *ek_input(ek_t *e);
 ek_events_t       ek_events(ek_t *e);
+
+// Actions (input/ek_action.h): keys, buttons and sticks bound to what the player means. Update a map once a frame,
+// before asking it. A binding's name for prompts and settings screens, in the player's keyboard layout and pad
+// ("Space", "Cross", "Left mouse"), in arena; lane 0.
+void     ek_actions_update(ek_t *e, ek_actions_t *map);
+sp_str_t ek_bind_label(ek_t *e, ek_arena_t *arena, ek_bind_t bind);
 
 // Cursor. Relative mode hides the cursor and keeps it in the window while it
 // is focused; ek_mouse_delta then reports unaccelerated motion (mouse look).
@@ -528,12 +632,21 @@ typedef struct {
   u64 at;              // the ek_audio_clock frame to start on, exactly; 0 (or past): as soon as it can
   s32 priority;        // when too many play, this one may stop one whose priority isn't higher (the lowest, then
                        // the oldest; it fades out over a few milliseconds)
+  const ek_spatial_t *spatial; // where it is in the world (copied); NULL: nowhere, heard as it is
 } ek_play_t;
 
 // A voice, or 0 (and a log) when too many play and all of them matter more.
 // Fire and forget is fine: a voice that ends gives its slot back.
 ek_voice_t ek_sound_play(ek_t *e, ek_sound_t sound);
 ek_voice_t ek_sound_play_pro(ek_t *e, ek_sound_t sound, const ek_play_t *play);
+
+// Positional sound (ek_listener_t, ek_spatial_t in audio/ek_audio.h): volume, pan and pitch from where the voice and
+// the listener are, on top of the voice's own. Set the listener every frame it moves (the camera or the player);
+// voices follow it. ek_sound_play_at: metres, heard to 50 of them; ek_play_t.spatial says more (2D games: distances
+// in pixels). Moving voices: ek_voice_set_spatial each frame.
+void       ek_listener_set(ek_t *e, const ek_listener_t *listener);
+ek_voice_t ek_sound_play_at(ek_t *e, ek_sound_t sound, ek_vec3_t position);
+void       ek_voice_set_spatial(ek_t *e, ek_voice_t voice, const ek_spatial_t *spatial);
 
 // Voices. Calls on a voice that has ended do nothing. Changes ramp over a
 // few milliseconds, so none of them clicks.
@@ -679,6 +792,8 @@ ek_readback_t       ek_texture_read(ek_t *e, ek_texture_t texture);
 ek_request_status_t ek_readback_status(ek_t *e, ek_readback_t r);
 bool                ek_readback_take(ek_t *e, ek_readback_t r, ek_arena_t *arena, ek_image_t *out); // once DONE
 void                ek_readback_free(ek_t *e, ek_readback_t r);
+// A buffer's readback (ek_buffer_read): its bytes, once DONE.
+bool                ek_readback_take_bytes(ek_t *e, ek_readback_t r, ek_arena_t *arena, sp_mem_slice_t *out);
 // A file for the player to keep: a browser downloads it. False on the desktop (ek_fs_write where the player says).
 bool                ek_offer_file(ek_t *e, const char *name, const void *data, u64 size);
 
@@ -826,6 +941,23 @@ void ek_draw_texture(ek_t *e, ek_texture_t texture, ek_vec2_t position, ek_color
 void ek_draw_texture_rect(ek_t *e, ek_texture_t texture, ek_rect_t src, ek_rect_t dst, ek_color_t tint);
 void ek_draw_texture_pro(ek_t *e, ek_texture_t texture, ek_rect_t src, ek_rect_t dst, ek_vec2_t origin, f32 rotation,
                          ek_color_t tint);
+
+// Sprite sheets, tilemaps, particles and trails (anim/ek_sprite_anim.h, tile/ek_tilemap.h, anim/ek_particles.h make
+// and move them). Any lane.
+//
+// A cell of a sheet, its centre at position, scaled (0: 1; a negative width mirrors it).
+void ek_draw_sprite(ek_t *e, ek_texture_t texture, const ek_sheet_t *sheet, u32 cell, ek_vec2_t position, ek_vec2_t scale,
+                    f32 rotation, ek_color_t tint);
+// The tiles inside view (world units: ek_camera2d_bounds), or all of them when it is zero.
+void ek_draw_tilemap(ek_t *e, ek_texture_t texture, const ek_sheet_t *sheet, const ek_tilemap_t *map, ek_rect_t view, ek_color_t tint);
+// Particles at x and y (z is ignored). texture 0: discs. sheet: for emitters with frames; else NULL. On lane 0 a big
+// system draws on every lane.
+void ek_draw_particles(ek_t *e, const ek_particles_t *p, const ek_emitter_t *how, ek_texture_t texture, const ek_sheet_t *sheet);
+// The same as billboards, inside a 3D view; it needs a texture.
+void ek_draw_particles_3d(ek_t *e, const ek_particles_t *p, const ek_emitter_t *how, ek_texture_t texture, const ek_sheet_t *sheet);
+// A ribbon through the trail's points, width units wide at its head and none at its tail, color at the head to
+// color_end at the tail. life: ek_trail_update's.
+void ek_draw_trail(ek_t *e, const ek_trail_t *trail, f32 life, f32 width, ek_color_t color, ek_color_t color_end);
 // A nine-patch: a picture whose corners keep their size while its edges and middle fill dst (panels, speech bubbles).
 // margin: texture pixels from every side.
 void ek_draw_nine_patch(ek_t *e, ek_texture_t texture, f32 margin, ek_rect_t dst, ek_color_t tint);
@@ -1043,6 +1175,28 @@ typedef struct {
 void ek_view_begin(ek_t *e, const ek_view_t *view);
 void ek_view_end(ek_t *e);
 
+// Shaders: a game's own fragment program for texture draws (post effects,
+// palettes, distortions). It is a .bento beside the game's main.c with a
+// fragment entry effect_fs that imports ek_sprite_shared (its header shows the
+// input to declare and the helpers); the builder compiles it into data/. Inside
+// EK_SHADER, texture draws go through it after the engine's vertex program, so
+// cameras, layers, blends and order stay as they are; the params (at most 4 KB)
+// are copied into the frame once and the program reads them (draw only
+// textures inside: shapes and text would go through it too, without them;
+// 3D views inside are drawn without it). A post effect:
+// draw a view into a render target, then draw that texture in EK_SHADER. Load
+// and unload on lane 0 outside ek_draw_begin/end; draw on any lane.
+typedef struct { u32 v; } ek_shader_t;
+typedef struct {
+  ek_shader_t shader; // 0: the engine's
+  u32 params;         // ek_shader_params's
+} ek_shader_use_t;
+
+ek_shader_t ek_shader_load(ek_t *e, const char *name); // data/<name>.spv (or .wgsl); 0 (and a log) on failure
+void        ek_shader_unload(ek_t *e, ek_shader_t shader);
+u32         ek_shader_params(ek_t *e, const void *params, u32 size); // copied into this frame; UINT32_MAX: no room
+ek_shader_use_t ek_draw_shader(ek_t *e, ek_shader_use_t use);         // returns the one before
+
 // Scopes: EK_VIEW(e, .camera = &cam) { ...draws... } and the like; different
 // ones may share a line (EK_LAYER(e, -1) EK_CAMERA_3D(e, &cam) { ... }).
 // Leaving the block with break or return skips the restore: don't.
@@ -1070,6 +1224,11 @@ void ek_view_end(ek_t *e);
   for (ek_clip_t EK_SCOPE_VAR(ek_clip_prev_) = ek_draw_clip((e), (ek_clip_t){ true, (clip_rect) }), \
        *EK_SCOPE_VAR(ek_clip_once_) = &EK_SCOPE_VAR(ek_clip_prev_);                                       \
        EK_SCOPE_VAR(ek_clip_once_); ek_draw_clip((e), EK_SCOPE_VAR(ek_clip_prev_)), EK_SCOPE_VAR(ek_clip_once_) = NULL)
+#define EK_SHADER(e, shader, params_ptr, params_size)                                              \
+  for (ek_shader_use_t EK_SCOPE_VAR(ek_shader_prev_) = ek_draw_shader((e), (ek_shader_use_t){ (shader),               \
+         ek_shader_params((e), (params_ptr), (params_size)) }),                                                     \
+       *EK_SCOPE_VAR(ek_shader_once_) = &EK_SCOPE_VAR(ek_shader_prev_);                                             \
+       EK_SCOPE_VAR(ek_shader_once_); ek_draw_shader((e), EK_SCOPE_VAR(ek_shader_prev_)), EK_SCOPE_VAR(ek_shader_once_) = NULL)
 
 // ---------------------------------------------------------------------------
 // 3D. Right-handed with +Y up, the
@@ -1124,25 +1283,78 @@ bool      ek_camera3d_to_screen(ek_t *e, const ek_camera3d_t *camera, ek_vec3_t 
 void      ek_camera3d_orbit(ek_t *e, ek_camera3d_t *camera);
 void      ek_camera3d_fly(ek_t *e, ek_camera3d_t *camera, f32 speed);
 
+// How much a scene spends on the GPU (ek_scene3d_t.quality). Each level
+// fills the fields left at zero; fields set by the game win.
+//   high:   4x MSAA, the sun's shadows in 4 cascades of 1024 texels, full size
+//   medium: no MSAA, 3 cascades of 1024, dynamic resolution (scale 0.5 to 1)
+//   low:    no MSAA, 2 cascades of 512, dynamic resolution (scale 0.5 to 1)
+// Dynamic resolution renders the 3D image smaller when the GPU's frame time
+// (ek_stats().gpu_ms) runs past the frame's budget (the frame target, or
+// 60 Hz), and back up when there is room; render_scale set by the
+// game turns it off. Replays hold it at full size (their pixels repeat).
+// Auto: high on a discrete GPU, medium on an integrated one and on the web
+// (where an integrated GPU is the common case and the browser doesn't say).
+typedef enum {
+  EK_QUALITY_AUTO,
+  EK_QUALITY_LOW,
+  EK_QUALITY_MEDIUM,
+  EK_QUALITY_HIGH,
+} ek_quality_t;
+
 // A scene's look (ek_view_t.scene). A zeroed one: a soft sky-and-ground
-// ambient, exposure 1, the sun's shadows 40 units out in 4 cascades of 1024
-// texels, 4x MSAA. 3D views
-// don't nest; up to 8 a frame.
+// ambient, exposure 1, the sun's shadows 40 units out, and the quality the
+// GPU suits (EK_QUALITY_AUTO: above). 3D views don't nest; up to 8 a frame.
 struct ek_scene3d {
   ek_color_t ambient_sky;      // sRGB light from above, fading to ambient_ground below; both all zero: the default
   ek_color_t ambient_ground;
   f32 exposure;                // 0 counts as 1
   f32 shadow_distance;         // world units from the camera that the sun's shadows reach; 0: 40
-  u32 shadow_size;             // texels a side of each sun cascade (spot and point light faces: half); 0: 1024
-  u32 shadow_cascades;         // the sun's shadow maps, nearest sharpest: 1 to 4; 0: 4
-  bool no_msaa;
-  f32 render_scale;            // the 3D image's size against the view's, 0.25 to 1 (0: 1), stretched over the view
-                               // (filtered): a fraction of the pixels to light where the GPU can't keep up at full size
+  u32 shadow_size;             // texels a side of each sun cascade (spot and point light faces: half); 0: the quality's
+  u32 shadow_cascades;         // the sun's shadow maps, nearest sharpest: 1 to 4; 0: the quality's
+  f32 shadow_softness;         // soft sun shadows: their edges blurred over about this many world units (16 taps, a
+                               // receiver-plane bias); 0: hard (a 3x3 filter over the texels)
+  bool no_msaa;                // no MSAA whatever the quality
+  f32 render_scale;            // the 3D image's size against the view's, 0.25 to 1, stretched over the view (filtered):
+                               // a fraction of the pixels to light. 0: the quality's (dynamic for low and medium)
+  ek_quality_t quality;        // EK_QUALITY_AUTO: the GPU's (above)
   ek_environment_t environment; // image-based lighting from a sky or an HDR photo, in place of the ambient pair
   f32 environment_intensity;   // 0 counts as 1
   bool sky;                    // draw the environment behind the scene (it is then opaque: 2D under it is hidden)
   f32 sky_blur;                // 0 sharp .. 1 as blurred as the roughest reflections
+  f32 bloom;                   // glow round what is brighter than bloom_threshold: 0 none; 0.5 to 1 a soft one, 4 at most
+  f32 bloom_threshold;         // the brightness (after exposure) where glow starts; 0 counts as 1 (white)
+  f32 vignette;                // 0 none .. 1 the corners black: darker towards the image's edges
+  ek_color_t grade;            // sRGB, multiplied into the tonemapped image (a warm or cool cast); all zero: none
+  // Ink: lines drawn where depth or the surface's direction breaks (silhouettes, creases), and short shadows found
+  // on the image itself where objects meet (contact shadows, towards the shadowing directional light). Either one
+  // costs one more pass of the opaque meshes and one full-screen pass; neither: nothing.
+  f32 outline;                 // the lines' width in pixels (1 to 4 read well; none inside EK_MESH_NO_SHADOW meshes); 0: none
+  ek_color_t outline_color;    // sRGB, alpha their opacity; all zero: a warm near-black
+  f32 contact_shadows;         // 0 none .. 1 black: how dark (needs a directional light with shadows)
+  f32 contact_length;          // how far they reach from a contact, world units; 0 counts as 0.5
+  // Ambient occlusion: corners, creases and the ground under things darken, found on the image at half its size and
+  // multiplied into it (see-through meshes too). The pass of the opaque meshes above, shared with it, and two
+  // full-screen passes. Scene programs (ek_draw_shader3d) neither cast nor get it.
+  f32 occlusion;               // 0 none; 1 what the geometry says; up to 4, darker
+  f32 occlusion_radius;        // how far away things shade, world units; 0 counts as 0.5
+  bool depth;                  // keep the scene's depth and normals for ek_scene_depth (that pass of the meshes)
+  // Fog: haze that thickens with distance and thins out with height (exponential height fog), over meshes, scene
+  // programs and the sky, in the colour of the sky near the horizon (or fog_color), glowing towards the sun (the
+  // first directional light). Applied as each pixel is lit: no extra pass.
+  f32 fog;                     // how thick at fog_base, per world unit: 0 none; 0.002 a hazy distance, 0.05 a mist
+  f32 fog_height;              // it thins by e every this many units up; 0: 30
+  f32 fog_base;                // the height where it is fog thick (lower down it is thicker still)
+  ek_color_t fog_color;        // sRGB; all zero: the environment's sky near the horizon (or the ambient pair)
+  f32 fog_sun;                 // the glow towards the sun, 0 none .. 1
+  f32 fog_max;                 // the most it hides, 0..1 (distant hills stay faintly seen); 0 counts as 1
 };
+
+// The depth and normals of the frame's last 3D view that asked (ek_scene3d_t.depth), for a game's own 2D shaders
+// (EK_SHADER): soft fog, scans, outlines, water edges. Call it after that view ends and draw it in the same frame, over
+// the view; next frame, ask again. RGBA16F, the size of the 3D image (ek_texture_width): xyz the surface's normal in the
+// world, w its distance along the camera's forward, 0 where nothing is (negative on EK_MESH_NO_SHADOW meshes). Opaque
+// meshes only. Read it at texel centres: blended, its edges lie between two surfaces. 0: no view asked. Lane 0.
+ek_texture_t ek_scene_depth(ek_t *e);
 
 // Environments: the light all around a scene, for reflections and ambient
 // light (image-based lighting), and its background (ek_scene3d_t.sky). Baked
@@ -1214,7 +1426,7 @@ ek_mesh_t ek_mesh_capsule(ek_t *e, f32 radius, f32 height, u32 rings, u32 slices
 ek_mesh_t ek_mesh_disk(ek_t *e, f32 radius, u32 sides);                             // XZ, facing +Y
 ek_mesh_t ek_mesh_triangle(ek_t *e, ek_vec3_t a, ek_vec3_t b, ek_vec3_t c);          // counter-clockwise faces you
 ek_aabb_t ek_mesh_bounds(ek_t *e, ek_mesh_t mesh);
-bool      ek_mesh_update(ek_t *e, ek_mesh_t mesh, const ek_mesh_data_t *data);
+bool      ek_mesh_update(ek_t *e, ek_mesh_t mesh, const ek_mesh_data_t *data); // same vertex count; in ek_game_frame it never waits
 void      ek_mesh_unload(ek_t *e, ek_mesh_t mesh);
 // 2D <-> 3D geometry & morph helpers: project a 3D mesh into a 2D ek_shape_t
 // (for 3D -> 2D shape/text/math morphs), or triangulate/extrude any 2D shape
@@ -1307,6 +1519,138 @@ void       ek_model_unload(ek_t *e, ek_model_t model);
 ek_aabb_t  ek_model_bounds(ek_t *e, ek_model_t model); // model space, every node in place
 void       ek_draw_model(ek_t *e, ek_model_t model, ek_mat4_t transform);
 void       ek_draw_model_pro(ek_t *e, ek_model_t model, ek_mat4_t transform, ek_color_t tint, u32 flags); // EK_MESH_* flags
+
+// Splats: clouds of small discs (surfels) drawn in a 3D view after its opaque
+// meshes, back to front among themselves and blended, each a flat Gaussian
+// projected to the screen, cut to a crisp disc or faded softly, and lit by the
+// view's ambient light and its first 16 lights (no shadows). ek_splats_load
+// turns a cooked model into one: a disc for each cell of a grid `spacing` wide
+// that its surfaces pass through (each side apart), with the surface's mean
+// colour (base colour, texture and vertex colour) and normal; the same cloud
+// on any lane count. The GPU projects and sorts them (EK_SPLAT_SORT=cpu: the
+// lanes sort). Pixel-art looks: draw the view small and scale it up through a
+// shader (ek_shader_load). Make and destroy on lane 0 outside
+// ek_draw_begin/end; draw inside a 3D view, on lane 0. 2^21 splats in every
+// cloud together.
+typedef struct { u32 v; } ek_splats_t;
+
+typedef struct {
+  ek_vec3_t position;
+  f32 radius;
+  ek_vec3_t normal;  // zero: +Y
+  ek_color_t color;  // straight alpha
+} ek_splat_t;
+
+typedef struct {
+  f32 scale;     // the discs' radius times this; 0 counts as 1
+  f32 opacity;   // 0 counts as 1
+  f32 thickness; // a disc's depth against its radius; 0 counts as 0.45
+  u32 bands;     // the light in this many steps (a toon look); 0: smooth
+  bool soft;     // a Gaussian's falloff, not a crisp edge
+  bool unlit;    // the colours as they are
+} ek_splat_style_t;
+
+ek_splats_t ek_splats_create(ek_t *e, const ek_splat_t *splats, u32 count); // 0 (and a log) when they don't fit
+// A cooked model (as ek_model_load reads), every node in place, as splats in
+// arena (to look at or change before ek_splats_create). A disc's radius is
+// spacing * 0.7. 0 (and a log) on failure, or when the spacing would take
+// more than 2^24 samples.
+u32         ek_splats_from_model(ek_t *e, const char *path, f32 spacing, ek_arena_t *arena, ek_splat_t **out);
+ek_splats_t ek_splats_load(ek_t *e, const char *path, f32 spacing); // ek_splats_from_model, then ek_splats_create
+void        ek_splats_destroy(ek_t *e, ek_splats_t splats);
+u32         ek_splats_count(ek_t *e, ek_splats_t splats);
+void        ek_draw_splats(ek_t *e, ek_splats_t splats, ek_mat4_t transform);
+void        ek_draw_splats_pro(ek_t *e, ek_splats_t splats, ek_mat4_t transform, const ek_splat_style_t *style);
+
+// Scene programs: a game's own geometry in a 3D scene, made by its vertex
+// program from nothing but an index (grass, foliage, water, terrain), lit
+// like the meshes. A .bento beside the game's main.c with entries scene_vs
+// and scene_fs (and shadow_vs to cast shadows) that imports ek_scene_shared
+// (ek/shaders/ek_scene_shared.bento: the bindings to declare, the scene's uniform,
+// ek_scene_shared::shade for the scene's lights, shadows and environment,
+// ek_scene_shared::fog). Drawn after the opaque meshes, depth tested and written,
+// MSAA as the scene; each draw is vertices x instances with its params
+// (copied into the frame: at most 64 KB, after the draw's header in the
+// program's storage(0)), up to 4 game buffers (storage(4) to (7)) and 4
+// textures. bounds (world; all zero: none) culls it against the camera and
+// each shadow view. Load and unload on lane 0 outside ek_draw_begin/end;
+// draw inside a 3D view on lane 0, 64 a scene. Not in the ink pass yet.
+typedef struct { u32 v; } ek_shader3d_t;
+// Game buffers: data on the GPU the game's programs read every frame
+// (heights, instance data). Lane 0; ek_buffer_update inside a frame goes
+// through the frame's memory (no wait) and lands before the frame's draws.
+typedef struct { u32 v; } ek_buffer_t;
+
+enum {
+  EK_SHADER3D_CULL_BACK = 1u << 1, // back faces (clockwise) aren't drawn; default: both
+};
+
+typedef struct {
+  u32 vertices;              // per instance (with indices: indices per instance)
+  u32 instances;             // 0 counts as 1
+  ek_buffer_t indices;       // u32 vertex indices from the buffer's start, the same for each instance; 0: none
+  const void *params;
+  u32 params_size;
+  ek_buffer_t buffers[4];
+  ek_texture_t textures[4];  // 0: white
+  ek_aabb_t bounds;
+  u32 flags;                 // EK_MESH_NO_SHADOW, EK_SHADER3D_CULL_BACK
+  // Casts only into the sun's shadow cascades that start nearer the camera than this; 0: all. Small things
+  // (blades, pebbles) are lost in far cascades' big texels and only cost their vertices there again.
+  f32 shadow_distance;
+} ek_shader3d_draw_t;
+
+ek_shader3d_t ek_shader3d_load(ek_t *e, const char *name); // data/<name>.spv (or .wgsl); 0 (and a log) on failure
+void          ek_shader3d_unload(ek_t *e, ek_shader3d_t shader);
+void          ek_draw_shader3d(ek_t *e, ek_shader3d_t shader, const ek_shader3d_draw_t *draw);
+ek_buffer_t   ek_buffer_create(ek_t *e, const void *data, u64 size); // data NULL: zeros; 0 (and a log) on failure
+bool          ek_buffer_update(ek_t *e, ek_buffer_t buffer, u64 offset, const void *data, u64 size);
+void          ek_buffer_unload(ek_t *e, ek_buffer_t buffer);
+// size bytes of a buffer from offset (multiples of 4) back from the GPU, as this
+// frame's dispatches and draws leave them: ek_readback_status, then
+// ek_readback_take_bytes (a few frames later), or ek_readback_free. Lane 0; {0}
+// when all 8 readbacks are in use or the range is outside the buffer.
+ek_readback_t ek_buffer_read(ek_t *e, ek_buffer_t buffer, u64 offset, u64 size);
+// The game buffers a 2D shader (ek_shader_load) reads at storage(4) to (7)
+// in every draw it makes, from the next ek_draw_end on (what a compute
+// program wrote this frame, below); NULL: none. Lane 0; they hold until set again.
+void          ek_shader_set_buffers(ek_t *e, ek_shader_t shader, const ek_buffer_t buffers[4]);
+
+// Compute programs: a game's own work on the GPU (simulations, particles,
+// culling) over game buffers. A .bento beside the game's main.c with
+// [[stage(.Compute)]] entries; each dispatch sees its params as constant(0)
+// (a std140 struct, at most 4 KB; zeros past what was given) and its buffers
+// at storage(4) to (7), read and written. ek_compute_load makes one entry
+// point (load a module's entries one by one). Dispatches go into the frame's
+// GPU commands as they are made and run before its draws, in order, each
+// seeing what the ones before it wrote; draws (ek_shader_set_buffers, scene
+// programs) see the last ones. Load and unload on lane 0 outside
+// ek_draw_begin/end; dispatch on lane 0 between them. A dispatch returns false
+// when it didn't run (no frame on the GPU this time: it skipped one; the
+// program or a buffer is gone; params too big).
+typedef struct { u32 v; } ek_compute_t;
+
+typedef struct {
+  u32 groups[3];          // workgroups along x, y and z; 0 counts as 1
+  const void *params;     // constant(0)
+  u32 params_size;        // at most 4096
+  ek_buffer_t buffers[4]; // storage(4) to (7); 0: none
+  u32 zone;               // 1 to 31: timed under that number (ek_compute_zone_ms); 0: only in gpu_ms
+  ek_buffer_t indirect;   // not 0: groups is read on the GPU, from three u32s an earlier dispatch wrote there (a
+  u32 indirect_at;        // buffer of its own, not one in buffers), starting at this word: work only where there is some
+} ek_compute_dispatch_t;
+
+ek_compute_t ek_compute_load(ek_t *e, const char *name, const char *entry); // data/<name>.spv (or .wgsl); 0 (and a log) on failure
+void         ek_compute_unload(ek_t *e, ek_compute_t program);
+bool         ek_compute_dispatch(ek_t *e, ek_compute_t program, const ek_compute_dispatch_t *dispatch);
+// Profiling: the GPU's milliseconds in one zone's dispatches, in the frame ek_stats().gpu_ms is of (a few frames
+// back); 0 where it can't be timed. Zones are the game's own numbers for its stages; a frame times 256 runs of them.
+// ek_compute_sort is timed as zone 31.
+f32          ek_compute_zone_ms(ek_t *e, u32 zone);
+// The engine's GPU sort: count u32 pairs (key, value) from the buffer's
+// start, ascending by key, then value. count is a power of two from 512 (pad
+// with 0xFFFFFFFF pairs). Like a dispatch: lane 0, in a frame, in order.
+bool         ek_compute_sort(ek_t *e, ek_buffer_t pairs, u32 count);
 
 // Debug drawing: unlit lines a fixed width in pixels, hidden by what's in
 // front (on_top: over everything). Inside a scene, any lane.

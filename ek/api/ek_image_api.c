@@ -80,6 +80,17 @@ bool ek_readback_take(ek_t *e, ek_readback_t r, ek_arena_t *arena, ek_image_t *o
   return true;
 }
 
+bool ek_readback_take_bytes(ek_t *e, ek_readback_t r, ek_arena_t *arena, sp_mem_slice_t *out) {
+  u32 w = 0, h = 0;
+  *out = (sp_mem_slice_t){0};
+  if (!e->render || !r.v || ek_render_read_poll(e->render, r.v, &w, &h) != EK_GPU_READ_READY) return false;
+  u64 size = (u64)w * h * 4u; // a buffer's: size / 4 by 1
+  u8 *bytes = size ? EK_PUSH_ARRAY_NO_ZERO(arena, u8, size) : NULL; // written in full by the take
+  if (!bytes || !ek_render_read_take(e->render, r.v, bytes)) return false;
+  *out = (sp_mem_slice_t){ bytes, size };
+  return true;
+}
+
 void ek_readback_free(ek_t *e, ek_readback_t r) {
   if (e->render && r.v) ek_render_read_free(e->render, r.v);
 }

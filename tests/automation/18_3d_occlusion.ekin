@@ -1,0 +1,19 @@
+# Sample 18 paused, without its panel and debug lines: ambient occlusion off and on, the 3D image at 0.75, then the
+# sample's own shader reading the scene's depth. Used by tests/automation/run.sh.
+0 resize 1280 720
+0 scale 1
+0 key H
+1 key 3
+8 key P
+10 screenshot "SHOT_off.png"
+11 key O
+20 screenshot "SHOT_on.png"
+21 key 7
+26 screenshot "SHOT_scale.png"
+27 key V
+28 key P
+110 key P
+114 screenshot "SHOT_scan.png"
+115 key V
+118 screenshot "SHOT_noscan.png"
+119 quit

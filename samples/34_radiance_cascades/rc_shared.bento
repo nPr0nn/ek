@@ -1,0 +1,190 @@
+// What sample 34's programs share (include-only): the params main.c writes for every dispatch (rc_params_t), the
+// objects as the GPU reads them and their signed distances.
+//
+// Units: world pixels (the world is size.x by size.y, x right, y down), radians, linear light.
+module rc_shared;
+
+import std;
+
+// Must match main.c's rc_params_t (rows of 16 bytes).
+[[layout(.Std140)]]
+export struct Params {
+	size:  u32x4, // world width, height, objects, frame
+	level: u32x4, // this level's probes across, down, rays a probe, level
+	upper: u32x4, // the level above's probes across, down, rays a probe, 1 if there is one
+	sec:   u32x4, // cascades: the section written, the one read (first f32x4s); scene: emit section; light: fluence section
+	geo:   f32x4, // this level's probe spacing (px), interval start, end, a ray's angular width
+	base:  u32x4, // level 0's probes across, down, spacing (px), the debug level's spacing (px)
+	look:  f32x4, // bounce (0 none, 1 physical), sky (0 none, 1 on), the bilinear fix (0, 1), time (s)
+	sky:   f32x4, // the zenith's radiance rgb, the sun's angular radius
+	sky2:  f32x4, // the horizon's radiance rgb, the ground's radiance (grey)
+	sun:   f32x4, // the sun's radiance rgb, its direction's angle (0 right, -pi/2 up)
+	lsec:  u32x4, // light buffer: debug section, caustic section, caustic grid across, down
+	ext:   u32x4, // 1: only the light with a direction (spots, the sky; hrc.bento has the rest), 0, 0, 0
+}
+
+// An object is 4 f32x4 (main.c's obj_gpu_t):
+//   a: centre x, y, cos(angle), sin(angle)
+//   b: size 0, 1, 2, shape
+//   c: colour rgb (a light's radiance, a wall's albedo, a filter's absorption per px, glass's tint), material
+//   d: light: cos(cone half angle) (-2: all round), cone softness; glass: IOR, dispersion;
+//      fog (c: how much of the light it scatters on): absorption per px, its own glow, how soft its edge is (px), smoke
+export const CIRCLE: u32 = 0;   // size 0: radius
+export const BOX: u32 = 1;      // half width, half height, corner radius
+export const CAPSULE: u32 = 2;  // half length (along x), radius
+export const TRIANGLE: u32 = 3; // circumradius (a corner points up when the angle is 0)
+export const LENS: u32 = 4;     // half thickness (along x), half aperture: two circles' overlap
+export const ARC: u32 = 5;      // radius, half thickness, half angle (about +x)
+
+export const LIGHT: u32 = 0;
+export const WALL: u32 = 1;
+export const GLASS: u32 = 2;
+export const MIRROR: u32 = 3;
+export const FILTER: u32 = 4;
+export const LASER: u32 = 5;
+export const FOG: u32 = 6;      // a layer of its own: things stand in it (rc_scene)
+export const SPLITTER: u32 = 7; // a half mirror: c passes, the rest is reflected (the tracer's, like mirrors)
+
+export const TAU: f32 = 6.28318530718;
+
+// p in the object's own frame (unrotated, about its centre).
+export fn to_local(a: f32x4, p: f32x2) -> f32x2 {
+	let d = p - f32x2 { a.x, a.y };
+	return f32x2 { d.x * a.z + d.y * a.w, d.y * a.z - d.x * a.w };
+}
+
+fn cross2(a: f32x2, b: f32x2) -> f32 {
+	return a.x * b.y - a.y * b.x;
+}
+
+// Inigo Quilez's triangle distance.
+fn sd_triangle(p: f32x2, p0: f32x2, p1: f32x2, p2: f32x2) -> f32 {
+	let e0 = p1 - p0;
+	let e1 = p2 - p1;
+	let e2 = p0 - p2;
+	let v0 = p - p0;
+	let v1 = p - p1;
+	let v2 = p - p2;
+	let pq0 = v0 - e0 * std::clamp(std::dot(v0, e0) / std::dot(e0, e0), 0.0, 1.0);
+	let pq1 = v1 - e1 * std::clamp(std::dot(v1, e1) / std::dot(e1, e1), 0.0, 1.0);
+	let pq2 = v2 - e2 * std::clamp(std::dot(v2, e2) / std::dot(e2, e2), 0.0, 1.0);
+	let s = std::sign(cross2(e0, e2));
+	let d0 = f32x2 { std::dot(pq0, pq0), s * cross2(v0, e0) };
+	let d1 = f32x2 { std::dot(pq1, pq1), s * cross2(v1, e1) };
+	let d2 = f32x2 { std::dot(pq2, pq2), s * cross2(v2, e2) };
+	let dmin = std::min(std::min(d0, d1), d2);
+	return -std::sqrt(dmin.x) * std::sign(dmin.y);
+}
+
+// The signed distance from p (world) to object k: negative inside.
+export fn sdf(prims: &storage [array; _]f32x4, k: u32, p: f32x2) -> f32 {
+	let a = prims[k * 4];
+	let b = prims[k * 4 + 1];
+	let q = to_local(a, p);
+	let shape = b.w as u32;
+	let d = 1e9;
+	if shape == CIRCLE {
+		d = std::length(q) - b.x;
+	} else if shape == BOX {
+		let r = std::min(b.z, std::min(b.x, b.y));
+		let e = std::abs(q) - f32x2 { b.x - r, b.y - r };
+		d = std::length(std::max(e, f32x2 { 0.0, 0.0 })) + std::min(std::max(e.x, e.y), 0.0) - r;
+	} else if shape == CAPSULE {
+		let c = f32x2 { std::clamp(q.x, -b.x, b.x), 0.0 };
+		d = std::length(q - c) - b.y;
+	} else if shape == TRIANGLE {
+		let r = b.x;
+		let p0 = f32x2 { 0.0, -r };
+		let p1 = f32x2 { 0.866025404 * r, 0.5 * r };
+		let p2 = f32x2 { -0.866025404 * r, 0.5 * r };
+		d = sd_triangle(q, p0, p1, p2);
+	} else if shape == LENS {
+		let t = std::max(b.x, 0.5);
+		let big = (t * t + b.y * b.y) / (2.0 * t);
+		let d1 = std::length(q - f32x2 { t - big, 0.0 }) - big;
+		let d2 = std::length(q - f32x2 { big - t, 0.0 }) - big;
+		d = std::max(d1, d2);
+	} else {
+		// ARC: about +x, half angle b.z.
+		let m = f32x2 { q.x, std::abs(q.y) };
+		let sc = f32x2 { std::cos(b.z), std::sin(b.z) };
+		if sc.y * m.x > sc.x * m.y {
+			d = std::abs(std::length(m) - b.x) - b.y;
+		} else {
+			d = std::length(m - sc * b.x) - b.y;
+		}
+	}
+	return d;
+}
+
+fn lattice(x: i32, y: i32) -> f32 {
+	let h = (x as u32) * 0x27D4EB2D ^ (y as u32) * 0x165667B1;
+	h = (h ^ (h >> 15)) * 0x2C1B3C6D;
+	return ((h ^ (h >> 12)) >> 8) as f32 * (1.0 / 16777216.0);
+}
+
+fn noise(p: f32x2) -> f32 {
+	let x = std::floor(p.x);
+	let y = std::floor(p.y);
+	let fx = p.x - x;
+	let fy = p.y - y;
+	fx = fx * fx * (3.0 - 2.0 * fx);
+	fy = fy * fy * (3.0 - 2.0 * fy);
+	let i = x as i32;
+	let j = y as i32;
+	return std::mix(std::mix(lattice(i, j), lattice(i + 1, j), fx), std::mix(lattice(i, j + 1), lattice(i + 1, j + 1), fx), fy);
+}
+
+// Fog object k's absorption per px at p, s its signed distance there: fading in over its edge, and with smoke (d.w)
+// broken up into billows that rise as time goes.
+export fn fog_at(prims: &storage [array; _]f32x4, k: u32, s: f32, p: f32x2, time: f32) -> f32 {
+	let e = prims[k * 4 + 3];
+	let edge = std::saturate(-s / std::max(e.z, 0.5));
+	let out = e.x * edge * edge * (3.0 - 2.0 * edge);
+	if e.w > 0.0 {
+		let q = p * (1.0 / 46.0) + f32x2 { 0.0, time * 0.9 };
+		let curl = f32x2 { noise(q + f32x2 { 7.3, time * 0.2 }), noise(q + f32x2 { 31.7, 11.1 }) } * 1.6;
+		let n = noise(q + curl) * 0.55 + noise(q * 2.3 + curl + f32x2 { 5.0, time * 0.7 }) * 0.3
+		      + noise(q * 5.1 + f32x2 { 9.0, time * 1.6 }) * 0.15;
+		out = out * std::mix(1.0, std::smoothstep(0.35, 0.7, n) * 2.2, e.w);
+	}
+	return out;
+}
+
+export fn material(prims: &storage [array; _]f32x4, k: u32) -> u32 {
+	return prims[k * 4 + 2].w as u32;
+}
+
+// What a light gives a ray leaving it the other way from dir (spots only inside their cone).
+export fn emission(prims: &storage [array; _]f32x4, k: u32, dir: f32x2) -> f32x3 {
+	let a = prims[k * 4];
+	let c = prims[k * 4 + 2];
+	let dd = prims[k * 4 + 3];
+	let rgb = f32x3 { c.x, c.y, c.z };
+	if dd.x < -1.5 {
+		return rgb;
+	}
+	let out = -std::dot(dir, f32x2 { a.z, a.w }); // the cosine between where the light points and back along the ray
+	return rgb * std::smoothstep(dd.x - dd.y, dd.x + dd.y, out);
+}
+
+// Level 0's light at p (world): bilinear between its probes (spacing px apart, the first at spacing / 2).
+export fn sample_probes(light: &storage [array; _]f32x4, sec: u32, w: u32, h: u32, spacing: f32, p: f32x2) -> f32x3 {
+	let u = p / spacing - f32x2 { 0.5, 0.5 };
+	let x = std::clamp(u.x, 0.0, (w - 1) as f32);
+	let y = std::clamp(u.y, 0.0, (h - 1) as f32);
+	let x0 = std::min(x as u32, std::max(w, 2) - 2);
+	let y0 = std::min(y as u32, std::max(h, 2) - 2);
+	let x1 = std::min(x0 + 1, w - 1);
+	let y1 = std::min(y0 + 1, h - 1);
+	let fx = std::min(x - x0 as f32, 1.0);
+	let fy = std::min(y - y0 as f32, 1.0);
+	let a = light[sec + y0 * w + x0];
+	let b = light[sec + y0 * w + x1];
+	let c = light[sec + y1 * w + x0];
+	let d = light[sec + y1 * w + x1];
+	let top = a + (b - a) * fx;
+	let bottom = c + (d - c) * fx;
+	let m = top + (bottom - top) * fy;
+	return f32x3 { m.x, m.y, m.z };
+}

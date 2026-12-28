@@ -95,7 +95,11 @@ run; check "a .bento shader compiles with ek_shaderc" "[[ -x out/tools/ek_shader
 run -web; check "and to WGSL for the web" "[[ \$? == 0 ]] && grep -q '@vertex' out/web/data/triangle.wgsl"
 cp "$REPO/samples/02_triangle/triangle.slang" game/
 run; check "a shader in both languages is Bento's" "od -A n -t x4 -N 4 out/linux/data/triangle.spv | grep -q 50534b45"
-run -slang; check "and Slang's with -slang" "[[ \$? == 0 ]] && od -A n -t x4 -N 4 out/linux/data/triangle.spv | grep -q 07230203"
+if [[ -x $REPO/tools/bin/slangc || ${SLANGC:-} ]] || command -v slangc >/dev/null 2>&1; then
+  run -slang; check "and Slang's with -slang" "[[ \$? == 0 ]] && od -A n -t x4 -N 4 out/linux/data/triangle.spv | grep -q 07230203"
+else
+  echo "skip Slang's with -slang (no slangc)"
+fi
 SLANGC=/nowhere/slangc run; check "a build with no Slang to compile needs no slangc" "[[ \$? == 0 ]]"
 SLANGC=/nowhere/slangc run -slang; check "one with Slang says slangc is missing" "[[ \$? != 0 ]] && grep -q 'needs /nowhere/slangc' $TMP/log"
 rm game/triangle.bento game/triangle.slang
@@ -108,7 +112,7 @@ if command -v gcc > /dev/null; then
   EK_HEADLESS=1 EK_LANES=2 EK_QUIT_AFTER=5 ./build run -cc gcc > "$TMP/log" 2>&1
   check "a game builds and runs with -cc gcc" "[[ \$? == 0 ]] && grep -q 'read 5 bytes' $TMP/log"
 fi
-if [[ -d /usr/include/wine/windows ]]; then
+if [[ -d /usr/include/wine/windows || -d /usr/include/wine/wine/windows ]]; then
   run -windows; check "builds for Windows" "[[ -s out/windows/mygame.exe ]]"
   if command -v llvm-readobj > /dev/null; then
     llvm-readobj --coff-resources --file-headers out/windows/mygame.exe > "$TMP/res" 2>&1

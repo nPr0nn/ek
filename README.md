@@ -159,6 +159,13 @@ Each is one `main.c` in [`samples/`](samples); its first lines list its keys. Es
 | `27_image_editor` | an image editor: layers, brushes, selections, filters, history, PNG/JPEG/GIF/QOI out; drop an image on it |
 | `28_model` | a cooked glTF model (the Flight Helmet) with all its material maps, under the sun and the sky |
 | `29_physics_2d` | 2D rigid-body physics: Box2D's samples, one per file, in a browser like Box2D's app (`[` `]` change demo) |
+| `30_network` | Networking: host a table or join one with its code; everyone's cursor on every screen, round trips measured; `--self-test` and a two-process echo for the checks |
+| `31_pixel_splats` | Pixel-art splats: a low-poly island turned into 58k surface discs, sorted on the GPU (compute) or across lanes, drawn small and scaled up through a game shader (`pixel_art.bento`: a median-cut palette, dither, ink outlines) |
+| `32_grass` | Fields of grass: rolling hills under a low sun, ~150k blades made on the GPU from their index alone (clumps, Bézier spines, gusts of wind, light through the blades) by the game's own scene programs (`grass.bento`, `terrain.bento`), lit with the scene's shadows, sky and fog |
+| `33_fluids` | 2D fluids on compute shaders, in five scenes (Tab): a cave of water two ways, a grid (Eulerian: MAC grid, pressure split into an exact hydrostatic part and a solved remainder, volume of fluid kept exactly) or particles (SPH, each bin gathering its neighbours); a harbour where crates, barrels, planks and a boat float and stones sink (`ek_phys2d` bodies, pushed by the water's pressure read back from the GPU, pushing it in turn; grab and drop them); smoke rising from vents; fire burning fuel into heat and soot; a wind tunnel shedding vortices. Dark pixel art with glowing water, flames and embers, or the fluid's density, velocity, pressure, vorticity and temperature with arrows; pour, push, build and dig with the mouse. `--bench` times the solvers' steps |
+| `34_radiance_cascades` | 2D global illumination on compute shaders, by a holographic solver and radiance cascades mixed (G switches): coloured lamps, spotlights and lasers to drag, walls to draw that cast soft shadows and bounce coloured light, sky and sun; caustics traced on the lanes through glass, lenses, prisms (a rainbow by dispersion) and mirrors (a nephroid in a ring); fog, smoke and beam splitters. Eleven scenes (Tab); GPU time a stage in the panel, `--bench` and `--check` (headless); debug views of the fluence, one cascade level, the distance field and the caustics; probes and their intervals drawn at the mouse; the bilinear fix on and off |
+| `35_game_kit` | What most 2D games write again: actions bound to keys and pads and bound again while it runs (Tab, kept in a save), an autotiled cave to run about in, sprite-sheet clips, dust, sparks, a flame, a trail, and a crystal whose hum pans and fades as you move |
+| `36_reflect` | One description of a struct and what comes with it: a panel that edits it, saves newer versions still read, JSON to copy and paste, undo; built with `-hot`, the state survives changes to its structs |
 
 Samples `01` to `04` test the layers under `ek.h` and include the engine's source themselves; the rest use `ek.h`
 only, like a game.
@@ -220,7 +227,6 @@ ek/            the engine: all a game needs
   _vendors/     third-party code and fonts
 samples/       small programs, one per feature
 HOW_TO_USE.md  the guide to the engine and its API
-apps/          bigger programs made with ek (recorder: a voice recorder floating over the desktop)
 tests/         unit tests, replays, builder checks
 tools/         asset cooker, web server, demo renderer
 build.c        what there is to build here

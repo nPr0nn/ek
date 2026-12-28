@@ -58,7 +58,7 @@ void ek_image_blur(ek_arena_t *scratch, ek_image_t image, f32 sigma) {
     ek_image_t little = ek_image_resize(scratch, image, w, h, EK_RESIZE_AREA);
     ek_image_blur(scratch, little, sigma / by);
     ek_image_t back = ek_image_resize(scratch, little, image.width, image.height, EK_RESIZE_MITCHELL);
-    EK_MEM_COPY(image.rgba, back.rgba, (u64)image.width * image.height * 4u);
+    if (back.rgba) EK_MEM_COPY(image.rgba, back.rgba, (u64)image.width * image.height * 4u); // else no memory: as it was
     ek_temp_end(t);
     return;
   }

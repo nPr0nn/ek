@@ -1,0 +1,85 @@
+// A bitonic sort of (key, value) pairs on the GPU, ascending by key then value (a total order: the result is the one
+// any sort gives, the CPU's radix sort of key << 32 | value included). The count is a power of two from 512 (pad with
+// 0xFFFFFFFF pairs). ek/render/ek_render_sort.c drives it:
+//   sort_block with k 0 once: every block of BLOCK pairs sorted in workgroup memory (the network's stages 2 .. BLOCK);
+//   then for each stage k = 2 BLOCK .. count: sort_step for each j = k / 2 .. BLOCK (one compare-swap across blocks
+//   a dispatch), and sort_block with k for j = BLOCK / 2 .. 1 in workgroup memory.
+// No atomics (the WGSL target has none yet): barriers and workgroup memory only.
+import std;
+
+// Must match ek_render_sort_params_t.
+[[layout(.Std140)]]
+struct Params {
+	k:     u32, // the network's stage: runs of k pairs, ascending where (index & k) == 0
+	j:     u32, // sort_step: the distance between the pairs compared
+	count: u32,
+	pad:   u32,
+}
+
+// Set 0 (ek_gpu.h): the bound buffer at binding 5.
+struct Data {
+	[[constant(0)]] params: Params,
+	[[storage(4)]]  items:  [array; _]u32x2,
+}
+
+const BLOCK: u32 = 512;
+const THREADS: u32 = 256;
+
+fn greater(a: u32x2, b: u32x2) -> b32 {
+	return a.x > b.x || (a.x == b.x && a.y > b.y);
+}
+
+// The lower element of compare pair t at distance j: t's bits below j stay, the rest move up one place.
+fn pair_low(t: u32, j: u32) -> u32 {
+	return ((t & ~(j - 1)) << 1) | (t & (j - 1));
+}
+
+// Stages in workgroup memory, a block of BLOCK pairs a workgroup: with params.k 0 every stage k = 2 .. BLOCK (the
+// first pass: each block sorted), else stage params.k's distances j = BLOCK / 2 .. 1 (the rest of a merge).
+[[stage(.Compute), workgroup_size(256, 1, 1)]]
+fn sort_block(d: Data) with (g: std::WorkGroup) {
+	let shared: workgroup [array; 512]u32x2;
+	let t = g.thread.index;
+	let base = g.id.x * BLOCK;
+	shared[t] = d.items[base + t];
+	shared[t + THREADS] = d.items[base + t + THREADS];
+	std::barrier(.Workgroup, .Workgroup, 0x108);
+	let k: u32 = d.params.k == 0 ? 2 : d.params.k;
+	let last: u32 = d.params.k == 0 ? BLOCK : d.params.k;
+	workgroup for ; k <= last; k = k << 1 {
+		let j: u32 = std::min(k >> 1, BLOCK >> 1);
+		workgroup for ; j > 0; j = j >> 1 {
+			let i = pair_low(t, j);
+			let l = i | j;
+			let up = ((base + i) & k) == 0;
+			let a = shared[i];
+			let b = shared[l];
+			// No branch: a barrier follows, and the uniformity check wants none before it.
+			let swap = greater(a, b) == up;
+			shared[i] = swap ? b : a;
+			shared[l] = swap ? a : b;
+			std::barrier(.Workgroup, .Workgroup, 0x108);
+		}
+	}
+	d.items[base + t] = shared[t];
+	d.items[base + t + THREADS] = shared[t + THREADS];
+}
+
+[[stage(.Compute), workgroup_size(256, 1, 1)]]
+fn sort_step(d: Data) with (dispatch: std::Dispatch) {
+	let t = dispatch.thread.id.x;
+	thread if t >= d.params.count >> 1 {
+		return;
+	}
+	let j = d.params.j;
+	let i = pair_low(t, j);
+	let l = i | j;
+	let up = (i & d.params.k) == 0;
+	let a = d.items[i];
+	let b = d.items[l];
+	let swap = greater(a, b);
+	thread if (swap && up) || (!swap && !up) {
+		d.items[i] = b;
+		d.items[l] = a;
+	}
+}

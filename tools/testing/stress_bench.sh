@@ -6,8 +6,7 @@
 #   COUNTS="125k 500k" MODES="plain depth" FRAMES=600 tools/testing/stress_bench.sh 19
 #   TINY=1 ...   2x2 sprites: the GPU's fill rate out of the way (CPU numbers)
 #
-# Counts: halvings and doublings of sample 09's start (500k): 31k 62k 125k 250k 500k 1000k (past a
-# frame's memory, ~950k: skipped). Before 2026-11-22 the sample started at 100k and so did these.
+# Counts: halvings and doublings of sample 09's start (500k): 31k 62k 125k 250k 500k 1000k. Before 2026-11-22 the sample started at 100k and so did these.
 # Modes: plain (one texture, call order), depth (y-sorted), mixed (four textures
 # interleaved), many (64 textures interleaved), rotate, text (12 px labels, ~3.9 glyphs each). Game time excludes waiting for the GPU (that is acquire).
 set -uo pipefail

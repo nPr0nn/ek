@@ -156,9 +156,11 @@ typedef enum {
 
 typedef struct {
   struct wl_output *output;
+  struct zxdg_output_v1 *xdg; // its logical size (xdg-output), where the compositor has it
   u32 name; // the registry's
   s32 x, y;
   u32 width, height; // the current mode, pixels
+  u32 logical_width, logical_height; // xdg-output's: the desktop's units, the scale applied; 0 until they come
   f32 refresh;
   s32 scale;
   c8 label[64];
@@ -214,6 +216,7 @@ struct ek_wayland {
   struct xdg_wm_base *wm_base;
   struct zxdg_decoration_manager_v1 *decoration_manager;
   struct wp_fractional_scale_manager_v1 *fractional_manager;
+  struct zxdg_output_manager_v1 *xdg_output_manager;
   struct wp_viewporter *viewporter;
   struct wp_cursor_shape_manager_v1 *cursor_shape_manager;
   struct zwp_relative_pointer_manager_v1 *relative_manager;
@@ -696,6 +699,53 @@ static const struct wl_output_listener ek_wl_output_listener = {
   .name = ek_wl_output_name,
   .description = ek_wl_output_description,
 };
+
+// xdg-output: an output's size in logical units, what a window of its size would be (the scale may be fractional,
+// which wl_output can't say).
+static ek_wl_output_t *ek_wl_find_xdg_output(ek_wayland_t *w, struct zxdg_output_v1 *xdg) {
+  for (u32 i = 0; i < EK_WL_OUTPUTS; i++) {
+    if (w->outputs[i].xdg == xdg) return &w->outputs[i];
+  }
+  return NULL;
+}
+
+static void ek_wl_xdg_output_position(void *data, struct zxdg_output_v1 *xdg, s32 x, s32 y) {
+  (void)data, (void)xdg, (void)x, (void)y;
+}
+
+static void ek_wl_xdg_output_size(void *data, struct zxdg_output_v1 *xdg, s32 width, s32 height) {
+  ek_wl_output_t *o = ek_wl_find_xdg_output(ek_wl(data), xdg);
+  if (!o) return;
+  o->logical_width = (u32)EK_MAX(width, 0);
+  o->logical_height = (u32)EK_MAX(height, 0);
+}
+
+static void ek_wl_xdg_output_done(void *data, struct zxdg_output_v1 *xdg) {
+  (void)data, (void)xdg;
+}
+
+static void ek_wl_xdg_output_text(void *data, struct zxdg_output_v1 *xdg, const c8 *text) {
+  (void)data, (void)xdg, (void)text;
+}
+
+static const struct zxdg_output_v1_listener ek_wl_xdg_output_listener = {
+  .logical_position = ek_wl_xdg_output_position,
+  .logical_size = ek_wl_xdg_output_size,
+  .done = ek_wl_xdg_output_done,
+  .name = ek_wl_xdg_output_text,
+  .description = ek_wl_xdg_output_text,
+};
+
+// Outputs may come before or after the manager: each gets its xdg-output once both are there.
+static void ek_wl_xdg_outputs(ek_platform_t *p, ek_wayland_t *w) {
+  if (!w->xdg_output_manager) return;
+  for (u32 i = 0; i < EK_WL_OUTPUTS; i++) {
+    ek_wl_output_t *o = &w->outputs[i];
+    if (!o->output || o->xdg) continue;
+    o->xdg = zxdg_output_manager_v1_get_xdg_output(&w->c, w->xdg_output_manager, o->output);
+    if (o->xdg) zxdg_output_v1_add_listener(&w->c, o->xdg, &ek_wl_xdg_output_listener, p);
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Keyboard
@@ -1957,6 +2007,9 @@ static void ek_wl_global(void *data, struct wl_registry *registry, u32 name, con
     w->decoration_manager = ek_wl_bind(w, name, &zxdg_decoration_manager_v1_interface, version, 1);
   } else if (sp_cstr_equal(interface, "wp_fractional_scale_manager_v1")) {
     w->fractional_manager = ek_wl_bind(w, name, &wp_fractional_scale_manager_v1_interface, version, 1);
+  } else if (sp_cstr_equal(interface, "zxdg_output_manager_v1")) {
+    w->xdg_output_manager = ek_wl_bind(w, name, &zxdg_output_manager_v1_interface, version, 3);
+    ek_wl_xdg_outputs(p, w);
   } else if (sp_cstr_equal(interface, "wp_viewporter")) {
     w->viewporter = ek_wl_bind(w, name, &wp_viewporter_interface, version, 1);
   } else if (sp_cstr_equal(interface, "wp_cursor_shape_manager_v1")) {
@@ -1988,6 +2041,7 @@ static void ek_wl_global(void *data, struct wl_registry *registry, u32 name, con
       *o = (ek_wl_output_t){ .name = name, .scale = 1 };
       o->output = ek_wl_bind(w, name, &wl_output_interface, version, 4);
       wl_output_add_listener(&w->c, o->output, &ek_wl_output_listener, p);
+      ek_wl_xdg_outputs(p, w);
       break;
     }
   }
@@ -2000,6 +2054,7 @@ static void ek_wl_global_remove(void *data, struct wl_registry *registry, u32 na
   for (u32 i = 0; i < EK_WL_OUTPUTS; i++) {
     ek_wl_output_t *o = &w->outputs[i];
     if (!o->output || o->name != name) continue;
+    if (o->xdg) zxdg_output_v1_destroy(&w->c, o->xdg);
     if (wl_output_get_version(&w->c, o->output) >= WL_OUTPUT_RELEASE_SINCE_VERSION) wl_output_release(&w->c, o->output);
     else wl_output_destroy(&w->c, o->output);
     *o = (ek_wl_output_t){0};
@@ -2035,6 +2090,34 @@ static void ek_wl_set_title(ek_platform_t *p, sp_str_t title) {
 }
 
 static void ek_wl_close(ek_platform_t *p);
+
+static void ek_wl_set_size(ek_platform_t *p, u32 width, u32 height);
+
+// The output the window is on (before it is on any: the largest), in logical units. A window
+// that wouldn't fit it shrinks (ek_window_fit_work_area: Wayland doesn't say where panels are).
+static void ek_wl_fit_output(ek_platform_t *p, ek_wayland_t *w) {
+  f32 scale = ek_wl_scale(w);
+  u32 out_w = 0, out_h = 0;
+  for (u32 i = 0; i < EK_WL_OUTPUTS; i++) {
+    const ek_wl_output_t *o = &w->outputs[i];
+    if (!o->output || !o->width || !o->height) continue;
+    // xdg-output's size; without it, the mode at the window's scale when the compositor has said it (before that
+    // ek_wl_scale guesses the largest integer scale, which would shrink the window too much).
+    if (!o->logical_width && !(w->viewport && w->scale120) && w->surface_scale <= 0) continue;
+    u32 lw = o->logical_width ? o->logical_width : ek_wl_logical(o->width, scale);
+    u32 lh = o->logical_height ? o->logical_height : ek_wl_logical(o->height, scale);
+    if (o->entered) {
+      out_w = lw, out_h = lh;
+      break;
+    }
+    if ((u64)lw * lh > (u64)out_w * out_h) out_w = lw, out_h = lh;
+  }
+  u32 lw = w->logical_width, lh = w->logical_height;
+  if (!ek_window_fit_work_area(&lw, &lh, out_w, out_h)) return;
+  EK_LOG(EK_LOG_DEBUG, "wayland", "window shrunk to {}x{} to fit its output ({}x{})", sp_fmt_uint(lw), sp_fmt_uint(lh),
+         sp_fmt_uint(out_w), sp_fmt_uint(out_h));
+  ek_wl_set_size(p, ek_wl_pixels(lw, scale), ek_wl_pixels(lh, scale));
+}
 
 static bool ek_wl_open(ek_platform_t *p, const ek_window_desc_t *desc) {
   ek_wayland_t *w = EK_PUSH(p->arena, ek_wayland_t);
@@ -2210,6 +2293,14 @@ static bool ek_wl_open(ek_platform_t *p, const ek_window_desc_t *desc) {
   }
   w->wl_display_roundtrip(w->display); // the scale, which may come once the window has a place
   ek_wl_update_size(p, w);
+  // Still the size asked for (the compositor didn't tile or maximize it), before anything is drawn: smaller where
+  // it wouldn't fit the screen.
+  bool ours = w->logical_width == EK_CLAMP(desc->width, 1u, EK_WL_MAX_SIDE) &&
+              w->logical_height == EK_CLAMP(desc->height, 1u, EK_WL_MAX_SIDE);
+  if (ours && desc->mode == EK_WINDOW_WINDOWED && !desc->maximized && !desc->hidden && !p->window.maximized &&
+      !p->window.fullscreen) {
+    ek_wl_fit_output(p, w);
+  }
   w->wl_display_flush(w->display);
   return true;
 }
@@ -2251,8 +2342,10 @@ static void ek_wl_close(ek_platform_t *p) {
     if (w->surface) wl_surface_destroy(c, w->surface);
     if (w->decor) w->libdecor_unref(w->decor);
     for (u32 i = 0; i < EK_WL_OUTPUTS; i++) {
+      if (w->outputs[i].xdg) zxdg_output_v1_destroy(c, w->outputs[i].xdg);
       if (w->outputs[i].output) wl_output_destroy(c, w->outputs[i].output);
     }
+    if (w->xdg_output_manager) zxdg_output_manager_v1_destroy(c, w->xdg_output_manager);
     if (w->seat) wl_seat_destroy(c, w->seat);
     if (w->constraints) zwp_pointer_constraints_v1_destroy(c, w->constraints);
     if (w->icon_manager) xdg_toplevel_icon_manager_v1_destroy(c, w->icon_manager);

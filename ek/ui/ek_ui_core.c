@@ -36,7 +36,6 @@
 #define EK_UI_MULTILINE (1u << 25)   // a text area: Tab indents in it instead of moving on
 #define EK_UI_NO_HIT (1u << 26)      // drawn only: never under the mouse (a shade over an inactive panel)
 #define EK_UI_KEEPS_FOCUS (1u << 27) // pressing it leaves the text field its keyboard (the on-screen keyboard's keys)
-#define EK_UI_NAV_KEEPS_X (1u << 28) // left and right adjust it (sliders): navigation doesn't leave sideways
 #define EK_UI_HIT_SCROLL_X (1u << 30)
 #define EK_UI_HIT_SCROLL_Y (1u << 31)
 
@@ -102,6 +101,8 @@ typedef struct {
   ek_ui_key_t key;
   ek_rect_t rect;
   ek_ui_key_t group; // the nearest NAV_GROUP ancestor's key (popups, modals); 0: none
+  ek_ui_key_t list;  // the box that scrolls it up and down; 0: none
+  bool unseen;       // scrolled out of that one's sight
   u32 flags;
 } ek_ui_nav_t;
 
@@ -241,16 +242,21 @@ struct ek_ui {
   f64 last_click_time;
   ek_vec2_t press_pos;
   bool hover_ui;
+  bool animating;
   ek_ui_hit_t *hits[2];
   u32 hit_count[2];
   u32 hit_cur;
   s32 top_raise;
   // Navigation.
   ek_ui_key_t nav;          // the navigation focus
+  bool by_pad;              // the last input was a gamepad's: text is written with the on-screen keyboard
   bool nav_visible;         // its ring shows (keys or a pad were used since the mouse)
   bool nav_activate;        // pressed from the keyboard or a pad this frame
   bool nav_moved;           // it moved this frame: scroll it into view
   bool nav_gamepad_on;
+  bool nav_keyboard_off; // ek_ui_set_keyboard_nav(false)
+  bool nav_keys_on;         // the keyboard is the UI's alone
+  bool nav_enter;           // ek_ui_nav_enter was asked for
   // The on-screen keyboard (ek_ui_keyboard.c).
   ek_ui_keyboard_mode_t osk_mode;
   bool osk_open, osk_shift, osk_symbols, osk_fresh;
@@ -305,6 +311,7 @@ struct ek_ui {
   u32 preview_box;          // the tag's box it is drawn into
   s32 drop_tab_leaf;        // the leaf whose bar shows the placeholder (-1: none)
   u64 tab_menu_window;      // the window whose tab menu is open
+  u64 tab_menu_space;       // and the dockspace it was opened in (which builds the menu)
   ek_ui_key_t press_box;    // the topmost box under this frame's press (clickable or not)
   ek_ui_dock_side_t drop_side;
   ek_rect_t drop_rect;
@@ -321,10 +328,15 @@ struct ek_ui {
   // Text editing (one field has the keyboard at a time).
   u32 caret, anchor;
   bool caret_reset;
+  bool edit_next; // ek_ui_edit_next was asked for
   f32 blink;
   ek_vec2_t caret_anim;     // where the caret's trail starts (text pixels), easing to the caret
   u64 caret_anim_key;       // the field it belongs to
   f32 caret_x_goal;          // up and down keep the column; < 0: take it from the caret
+  ek_ui_key_t drag_edit;     // the drag being typed into (double click): its text field's key
+  u64 drag_edit_frame;       // the last frame it was built (a drag gone from the UI drops its edit)
+  bool drag_edit_start;      // the field opens this frame: select all
+  c8 drag_text[48];
   bool ime_valid;
   ek_rect_t ime_rect;
   c8 *undo;                  // states of the edited text, back to back
@@ -355,6 +367,7 @@ static ek_ui_box_t *ek_ui_at(ek_ui_t *ui, u32 i) {
 
 static ek_ui_theme_t ek_ui_theme_defaults(ek_ui_theme_t t);
 static void ek_ui_keyboard_start(ek_ui_t *ui, ek_ui_key_t field, bool by_gamepad); // ek_ui_keyboard.c
+static ek_ui_key_t ek_ui_keyboard_key(const char *name);
 static void ek_ui_toasts_build(ek_ui_t *ui);                                         // ek_ui_controls.c
 
 ek_ui_t *ek_ui_create(ek_arena_t *arena, const ek_ui_host_t *host) {
@@ -400,6 +413,18 @@ bool ek_ui_cancel_used(ek_ui_t *ui) {
 
 void ek_ui_set_gamepad_nav(ek_ui_t *ui, bool on) {
   ui->nav_gamepad_on = on;
+}
+
+void ek_ui_set_keyboard_nav(ek_ui_t *ui, bool on) {
+  ui->nav_keyboard_off = !on;
+}
+
+void ek_ui_set_keyboard_exclusive(ek_ui_t *ui, bool on) {
+  ui->nav_keys_on = on;
+}
+
+void ek_ui_nav_enter(ek_ui_t *ui) {
+  ui->nav_enter = true;
 }
 
 // Zero lengths take the defaults, so a theme made field by field works.
@@ -477,15 +502,24 @@ static sp_str_t ek_ui_display(sp_str_t s) {
   return s;
 }
 
+// What a key hashes: all of it, or from "###" on (the shown part before it can change: a window whose title is
+// a file's name).
+static sp_str_t ek_ui_key_part(sp_str_t s) {
+  for (u32 i = 0; i + 2u < s.len; i++) {
+    if (s.data[i] == '#' && s.data[i + 1u] == '#' && s.data[i + 2u] == '#') return (sp_str_t){ s.data + i, s.len - i };
+  }
+  return s;
+}
+
 ek_ui_key_t ek_ui_key(ek_ui_t *ui, sp_str_t key) {
   if (!key.len) return (ek_ui_key_t){0};
   ek_ui_key_t seed = ui->depth ? ui->seeds[ui->depth - 1u] : (ek_ui_key_t){0};
-  return (ek_ui_key_t){ ek_ui_hash(seed.v, key) };
+  return (ek_ui_key_t){ ek_ui_hash(seed.v, ek_ui_key_part(key)) };
 }
 
 // Keys that don't depend on where they are built (popups, windows).
 static ek_ui_key_t ek_ui_key_global(sp_str_t key) {
-  return key.len ? (ek_ui_key_t){ ek_ui_hash(0, key) } : (ek_ui_key_t){0};
+  return key.len ? (ek_ui_key_t){ ek_ui_hash(0, ek_ui_key_part(key)) } : (ek_ui_key_t){0};
 }
 
 static ek_ui_key_t ek_ui_key_mix(ek_ui_key_t base, const char *salt) {
@@ -651,7 +685,9 @@ void ek_ui_frame_begin(ek_ui_t *ui, const ek_ui_input_t *input) {
   // The wheel scrolls the innermost scrolling box under the mouse (shift: sideways).
   ek_vec2_t wheel = ui->in.wheel;
   if (ui->in.mods & EK_MOD_SHIFT) wheel = (ek_vec2_t){ wheel.y, wheel.x };
-  f32 step = 48.0f * ui->in.scale;
+  f32 base_step = ui->themes[0].wheel_step > 0.0f ? ui->themes[0].wheel_step : 48.0f;
+  f32 step = base_step * ui->in.scale;
+  ui->animating = false;
   if (wheel.y != 0.0f && !scroll_y.v && scroll_x.v) wheel = (ek_vec2_t){ wheel.y, 0.0f }; // only sideways (a tab bar)
   if (wheel.y != 0.0f && scroll_y.v) {
     u32 i = ek_ui_find(ui, scroll_y);
@@ -780,12 +816,15 @@ static ek_ui_box_t *ek_ui_box_begin_key(ek_ui_t *ui, ek_ui_key_t key, sp_str_t n
     // release; focus is instant.
     b->hot += (hot - b->hot) * ui->rate;
     if (ek_absf(hot - b->hot) < 0.005f) b->hot = hot;
+    else ui->animating = true;
     b->active = active > 0.0f ? 1.0f : b->active * (1.0f - ui->rate);
     if (b->active < 0.005f) b->active = 0.0f;
+    else if (active == 0.0f) ui->animating = true;
     b->focus = focus;
     if (b->desc.flags & EK_UI_POP_IN) {
       b->open_t += (1.0f - b->open_t) * ui->rate_fast;
       if (b->open_t > 0.995f) b->open_t = 1.0f;
+      else ui->animating = true;
     }
     ui->last_box = i;
   } else {
@@ -872,6 +911,7 @@ f32 ek_ui_animate(ek_ui_t *ui, ek_ui_box_t *b, f32 target) {
   if (b->frames <= 1) b->anim = target; // no fade in on the first frame
   b->anim += (target - b->anim) * ui->rate;
   if (ek_absf(target - b->anim) < 1e-3f) b->anim = target;
+  else ui->animating = true;
   return b->anim;
 }
 
@@ -909,13 +949,16 @@ ek_ui_signal_t ek_ui_signal(ek_ui_t *ui, ek_ui_box_t *b) {
 
 // The stop beyond `from` in direction (dx, dy): ahead of it, scored by the gap
 // along the direction plus twice the offset across it (stops in line win).
-static s32 ek_ui_nav_pick(const ek_ui_nav_t *navs, u32 n, ek_ui_key_t group, ek_rect_t from, f32 dx, f32 dy, u64 skip) {
+// list: only stops in it, those out of sight too; else only those in sight.
+static s32 ek_ui_nav_pick(const ek_ui_nav_t *navs, u32 n, ek_ui_key_t group, ek_ui_key_t list, ek_rect_t from, f32 dx,
+                          f32 dy, u64 skip) {
   f32 cx = from.x + from.width * 0.5f, cy = from.y + from.height * 0.5f;
   s32 best = -1;
   f32 best_score = 1e30f;
   for (u32 i = 0; i < n; i++) {
     const ek_ui_nav_t *v = &navs[i];
     if (v->key.v == skip || v->group.v != group.v) continue;
+    if (list.v ? v->list.v != list.v : v->unseen) continue;
     ek_rect_t r = v->rect;
     f32 rcx = r.x + r.width * 0.5f, rcy = r.y + r.height * 0.5f;
     f32 along, across;
@@ -939,8 +982,32 @@ static s32 ek_ui_nav_pick(const ek_ui_nav_t *navs, u32 n, ek_ui_key_t group, ek_
   return best;
 }
 
+// Up and down don't pass a list by: from `from` to the stop `to`, the nearest one in a list that lies wholly between them and over
+// or under `from`. A narrow stop at the side of its row would lose against a button far below, but in line; else `to` itself.
+static s32 ek_ui_nav_enter_list(ek_ui_t *ui, const ek_ui_nav_t *navs, u32 n, ek_ui_key_t group, ek_rect_t from, f32 dy, s32 to) {
+  if (to < 0 || navs[to].list.v) return to;
+  ek_rect_t end = navs[to].rect;
+  s32 best = -1;
+  f32 best_gap = 1e30f;
+  for (u32 i = 0; i < n; i++) {
+    const ek_ui_nav_t *v = &navs[i];
+    u32 list = v->group.v == group.v && !v->unseen ? ek_ui_find(ui, v->list) : 0u;
+    if (!list) continue;
+    ek_rect_t l = ui->boxes[list].rect, r = v->rect;
+    if (l.x >= from.x + from.width || l.x + l.width <= from.x) continue;
+    f32 gap = dy > 0.0f ? r.y - (from.y + from.height) : from.y - (r.y + r.height);
+    f32 left = dy > 0.0f ? end.y - (r.y + r.height) : r.y - (end.y + end.height);
+    if (gap < 0.0f || left < 0.0f || gap >= best_gap) continue; // of one row, the first
+    best_gap = gap;
+    best = (s32)i;
+  }
+  return best >= 0 ? best : to;
+}
+
 static void ek_ui_nav_begin(ek_ui_t *ui) {
   u32 nav = ui->in.nav;
+  if (ui->in.nav_gamepad) ui->by_pad = true;
+  else if (nav || ui->in.keys || ui->in.text.len || ui->in.mouse_moved || ui->in.mouse_pressed[0]) ui->by_pad = false;
   ui->nav_activate = false;
   ui->nav_moved = false;
   ui->cancel_used = false;
@@ -957,7 +1024,7 @@ static void ek_ui_nav_begin(ek_ui_t *ui) {
   }
   // Editing text: the keys are the field's; cancel (Escape) leaves it. In a
   // one-line field Tab moves on (and edits the next field: forms fill from the
-  // keyboard); a text area keeps it (it indents).
+  // keyboard); a text area keeps it (it indents), unless the keyboard is the UI's alone.
   bool from_field = false;
   if (ui->focus.v && !ui->osk_open) {
     if (nav & EK_UI_NAV_CANCEL) {
@@ -968,8 +1035,14 @@ static void ek_ui_nav_begin(ek_ui_t *ui) {
       return;
     }
     u32 f = ek_ui_find(ui, ui->focus);
-    if (!(nav & (EK_UI_NAV_NEXT | EK_UI_NAV_PREV)) || !f || (ui->boxes[f].desc.flags & EK_UI_MULTILINE)) return;
-    nav &= EK_UI_NAV_NEXT | EK_UI_NAV_PREV;
+    bool multi = f && (ui->boxes[f].desc.flags & EK_UI_MULTILINE);
+    if (ui->in.nav_gamepad && (nav & EK_UI_NAV_ACTIVATE)) { // a pad comes to a field somebody else began
+      ek_ui_keyboard_start(ui, ui->focus, true);
+      return;
+    }
+    u32 leaves = EK_UI_NAV_NEXT | EK_UI_NAV_PREV | (ui->nav_keys_on && !multi ? EK_UI_NAV_UP | EK_UI_NAV_DOWN : 0u);
+    if (!(nav & leaves) || !f || (multi && !ui->nav_keys_on)) return;
+    nav &= leaves;
     ui->nav = ui->focus;
     ui->focus = (ek_ui_key_t){0};
     ui->nav_visible = true;
@@ -996,7 +1069,7 @@ static void ek_ui_nav_begin(ek_ui_t *ui) {
   for (u32 i = 0; i < n; i++) {
     if (navs[i].key.v == ui->nav.v) cur = (s32)i;
   }
-  ek_ui_key_t group = ui->popup_count ? ui->popups[ui->popup_count - 1u].key : (cur >= 0 ? navs[cur].group : (ek_ui_key_t){0});
+  ek_ui_key_t group = ui->osk_open ? ek_ui_keyboard_key("##panel") : ui->popup_count ? ui->popups[ui->popup_count - 1u].key : (cur >= 0 ? navs[cur].group : (ek_ui_key_t){0});
   if (cur >= 0 && navs[cur].group.v != group.v) cur = -1; // a popup opened: into it
   bool was_visible = ui->nav_visible;
   ui->nav_visible = true;
@@ -1012,7 +1085,11 @@ static void ek_ui_nav_begin(ek_ui_t *ui) {
   }
   u32 moves = EK_UI_NAV_UP | EK_UI_NAV_DOWN | EK_UI_NAV_LEFT | EK_UI_NAV_RIGHT | EK_UI_NAV_NEXT | EK_UI_NAV_PREV;
   if (!was_visible && (nav & moves)) return; // the first key shows where the focus is
-  if (nav & EK_UI_NAV_ACTIVATE) ui->nav_activate = true;
+  if (nav & EK_UI_NAV_ACTIVATE) {
+    ui->nav_activate = true;
+    ui->in.keys &= ~(u32)EK_UI_KEY_ENTER; // a field that is written in from now on doesn't get this press, too
+    ui->in.text = (sp_str_t){0};
+  }
   s32 next = -1;
   if (nav & (EK_UI_NAV_NEXT | EK_UI_NAV_PREV)) { // Tab: the list's order, wrapping inside the group
     s64 step = (nav & EK_UI_NAV_PREV) ? -1 : 1;
@@ -1024,8 +1101,12 @@ static void ek_ui_nav_begin(ek_ui_t *ui) {
     bool keeps_x = (navs[cur].flags & EK_UI_NAV_KEEPS_X) != 0;
     f32 dx = (nav & EK_UI_NAV_LEFT) && !keeps_x ? -1.0f : (nav & EK_UI_NAV_RIGHT) && !keeps_x ? 1.0f : 0.0f;
     f32 dy = (nav & EK_UI_NAV_UP) ? -1.0f : (nav & EK_UI_NAV_DOWN) ? 1.0f : 0.0f;
-    if (dy != 0.0f) next = ek_ui_nav_pick(navs, n, group, navs[cur].rect, 0.0f, dy, ui->nav.v);
-    else if (dx != 0.0f) next = ek_ui_nav_pick(navs, n, group, navs[cur].rect, dx, 0.0f, ui->nav.v);
+    ek_ui_key_t none = {0}, list = navs[cur].list;
+    if (dy != 0.0f && list.v) next = ek_ui_nav_pick(navs, n, group, list, navs[cur].rect, 0.0f, dy, ui->nav.v); // to its end first
+    if (dy != 0.0f && next < 0) {
+      next = ek_ui_nav_pick(navs, n, group, none, navs[cur].rect, 0.0f, dy, ui->nav.v);
+      if (!list.v) next = ek_ui_nav_enter_list(ui, navs, n, group, navs[cur].rect, dy, next);
+    } else if (dx != 0.0f) next = ek_ui_nav_pick(navs, n, group, none, navs[cur].rect, dx, 0.0f, ui->nav.v);
   }
   if (next >= 0) {
     ui->nav = navs[next].key;
@@ -1048,10 +1129,27 @@ static void ek_ui_nav_set(ek_ui_t *ui, ek_ui_key_t key) {
   ui->nav_moved = true;
 }
 
+// All is laid out: into the screen that has come.
+static void ek_ui_nav_enters(ek_ui_t *ui) {
+  const ek_ui_nav_t *navs = ui->navs[ui->hit_cur];
+  u32 n = ui->nav_count[ui->hit_cur];
+  if (!ui->nav_enter || !n) return;
+  ui->nav_enter = false;
+  if (ui->focus.v || ui->popup_count) return;
+  bool there = false;
+  for (u32 i = 0; i < n; i++) there = there || navs[i].key.v == ui->nav.v;
+  if (!there) ek_ui_nav_set(ui, navs[0].key);
+  ui->nav_visible = true;
+}
+
 void ek_ui_set_focus(ek_ui_t *ui, ek_ui_box_t *box) {
   if (!box || !box->key.v) return;
   ek_ui_nav_set(ui, box->key);
   ui->nav_visible = true;
+  if (box->desc.flags & EK_UI_TEXT_INPUT) {
+    ui->focus = box->key;
+    ui->caret_reset = true;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1085,6 +1183,8 @@ u32 ek_ui_draw_items(ek_ui_t *ui, const ek_ui_draw_item_t **items) {
   return ui->item_count;
 }
 
+u32 ek_ui_nav_input(ek_ui_t *ui) { return ui->focus.v ? 0u : ui->in.nav; }
+
 bool ek_ui_wants_mouse(ek_ui_t *ui) {
   return ui && (ui->hover_ui || ui->active.v || ui->drag_window.v);
 }
@@ -1093,13 +1193,23 @@ bool ek_ui_wants_keyboard(ek_ui_t *ui) {
   return ui && (ui->focus.v || ui->nav_visible || ui->popup_count);
 }
 
+bool ek_ui_popup_any(ek_ui_t *ui) { return ui && ui->popup_count; }
+
+bool ek_ui_wants_text(ek_ui_t *ui) { return ui && ui->focus.v; }
+
 bool ek_ui_wants_gamepad(ek_ui_t *ui) {
   return ui && ui->nav_gamepad_on && (ui->nav_visible || ui->popup_count);
+}
+
+bool ek_ui_animating(ek_ui_t *ui) {
+  return ui && (ui->animating || ui->toast_count > 0);
 }
 
 void ek_ui_set_clipboard_in(ek_ui_t *ui, sp_str_t text) {
   ui->clip_in = (sp_str_t){ ek_arena_cstr(ui->frame, text), text.len };
 }
+
+void ek_ui_copy_text(ek_ui_t *ui, sp_str_t text) { ui->clip_out = (sp_str_t){ ek_arena_cstr(ui->frame, text), text.len }; }
 
 sp_str_t ek_ui_clipboard_out(ek_ui_t *ui) {
   return ui->clip_out;

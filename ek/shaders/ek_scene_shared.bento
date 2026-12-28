@@ -1,0 +1,470 @@
+// What a 3D scene's programs share (include-only): the scene's uniform, and its light. mesh.bento lights meshes with
+// it, and a game's scene program (ek.h's ek_shader3d_load) imports it to light its own geometry the same way: every
+// light, the shadow cascades and atlas, the environment (or the ambient pair) and the fog.
+//
+// A scene program is a .bento beside the game's main.c with a vertex entry scene_vs and a fragment entry scene_fs (and
+// shadow_vs, to cast shadows: depth only, the shadow view's matrix in scene.view_proj). Its bindings (Bento keeps
+// structs with bindings in the file of their entry point, so each program declares its own; any subset):
+//
+//   struct Data {
+//   	[[constant(0)]] scene:   ek_scene_shared::Scene,     // the scene (a shadow view's: the header alone)
+//   	[[storage(0)]]  draw:    [array; _]u32x4,     // the draw: ek_scene_shared::DRAW_HEADER u32x4s, then its params
+//   	[[storage(1)]]  frame:   [array; _]f32x4,     // the frame's memory (lights past the first 64)
+//   	[[storage(4)]]  buffer0: [array; _]f32,       // the draw's game buffers (ek_buffer_t), storage(4) to (7),
+//   }                                                 //   any element type
+//   struct Maps {
+//   	[[texture(0)]] tex0: [texture; 2]f32,         // the draw's textures 0..3 (8-slot builds; bindless builds take
+//   	[[sampler(0)]] smp0: sampler,                 //   their words from the header: ek_shared::sampled)
+//   	[[texture(5)]] env_map: [texture; 2]f32,      // the scene's environment
+//   	[[sampler(5)]] env_smp: sampler,
+//   	[[texture(8)]] shadow_map: [texture; 2]f32,   // the shadow atlas
+//   	[[sampler(8)]] shadow_cmp: sampler,
+//   }
+//
+// and in scene_fs: env = ek_scene_shared::environment(&scene, env_map, env_smp), shadows = ek_scene_shared::shadow_atlas(&scene,
+// shadow_map, shadow_cmp), then ek_scene_shared::shade(&scene, &frame, env, shadows, surface) for the light and
+// ek_scene_shared::fog(&scene, env, color, world) for the air in front of it. Output linear HDR, alpha 1.
+module ek_scene_shared;
+
+import std;
+import ek_shared;
+
+// Must match ek_render_scene_uniform_t.
+[[layout(.Std140)]]
+export struct Scene {
+	view_proj: f32x4x4, // the camera's (a shadow view's in the shadow pass)
+	camera:    f32x4,   // xyz: position; w: exposure
+	forward:   f32x4,   // xyz: the camera's forward; w: the view depth where the sun's shadows start fading out
+	sky:       f32x4,   // rgb: ambient from above (linear); w: bindless env texture|sampler word (bits)
+	ground:    f32x4,   // rgb: ambient from below; w: bindless shadow texture|sampler word (bits)
+	viewport:  f32x4,   // width, height, 1 / width, 1 / height
+	splits:    f32x4,   // the cascades' far ends (view depth)
+	atlas:     f32x4,   // xy: shadow atlas texel in uv; z: where sun shadows end; w: bindless backdrop word (bits)
+	info:      u32x4,   // x: lights, y: overflow lights' first f32x4 (frame memory, >= 64), z: materials' first, w: flags
+	info2:     u32x4,   // x: lines' first f32x4 (frame memory); y: shadow views' first f32x4 (data); z: the sun's
+	                    // cascades; w: the environment record's first f32x4 (data) + 1 (0: none)
+	fog:       f32x4,   // x: density at height z (per unit), y: how fast it thins upwards (per unit), z: its base
+	                    // height, w: the glow's anisotropy towards the sun (0: none; Henyey-Greenstein g)
+	fog_color: f32x4,   // rgb: the air's own light (linear); w: 1 to use it, 0 for the environment's along the view
+	fog_sun:   f32x4,   // xyz: towards the sun; w: the most the fog hides (0..1)
+	fog_light: f32x4,   // rgb: the sunlight the fog scatters (linear, times its strength); w: the scene's time (seconds)
+	// What every lit pixel reads (ek_render_mesh.c's EK_R3D_DATA_*): the environment's record, the shadow views, the
+	// first 64 lights. Only the main pass's uniform has it: the shadow, copy and line passes' are the header alone.
+	data: [array; 440]f32x4,
+}
+export const SCENE_SHADOWS: u32 = 1;
+export const DATA_ENV: u32 = 0;        // EK_R3D_DATA_ENV
+export const DATA_VIEWS: u32 = 16;     // EK_R3D_DATA_VIEWS
+export const DATA_LIGHTS: u32 = 184;   // EK_R3D_DATA_LIGHTS (16 + 28 * 6)
+export const UNIFORM_LIGHTS: u32 = 64; // EK_R3D_UNIFORM_LIGHTS
+
+// A scene program's draw record (storage(0)): DRAW_HEADER u32x4s, then the game's params.
+//   [0] x..w: the bindless words of the draw's textures 0..3 (8-slot builds: 0)
+//   [1] x: vertices per instance, y: instances, z: flags (ek.h's), w: the params' size in bytes
+export const DRAW_HEADER: u32 = 2;
+
+// Light records: 4 f32x4s (ek_render_light_record_t).
+export const LIGHT_DIRECTIONAL: u32 = 0;
+export const LIGHT_POINT: u32 = 1;
+export const LIGHT_SPOT: u32 = 2;
+
+export const PI: f32 = 3.14159265358979;
+
+export fn srgb_to_linear(c: f32x3) -> f32x3 {
+	return std::select(c <= f32x3 { 0.04045, 0.04045, 0.04045 }, c / 12.92,
+		std::pow((c + 0.055) / 1.055, f32x3 { 2.4, 2.4, 2.4 }));
+}
+
+// sRGB bytes, straight alpha -> linear, straight alpha.
+export fn unpack_color(c: u32) -> f32x4 {
+	let v = std::unpack_unorm4x8(c);
+	return f32x4 { srgb_to_linear(v.xyz), v.w };
+}
+
+// ek_mesh_oct_decode.
+export fn oct_decode(packed: u32) -> f32x3 {
+	let e = std::unpack_snorm2x16(packed);
+	let n = f32x3 { e, 1.0 - std::abs(e.x) - std::abs(e.y) };
+	if n.z < 0.0 {
+		let s = std::select(n.xy >= f32x2 { 0.0, 0.0 }, f32x2 { 1.0, 1.0 }, f32x2 { -1.0, -1.0 });
+		n = f32x3 { (1.0 - std::abs(n.yx)) * s, n.z };
+	}
+	return std::normalize(n);
+}
+
+// The scene's environment and shadow atlas, ready to sample (either build).
+export fn environment(scene: &constant Scene, tex: [texture; 2]f32, smp: sampler) -> [sampled; 2]f32 {
+	return ek_shared::sampled(std::float_bits_to_uint(scene.sky.w), tex, smp);
+}
+
+export fn shadow_atlas(scene: &constant Scene, tex: [texture; 2]f32, smp: sampler) -> [sampled; 2]f32 {
+	return ek_shared::compared(std::float_bits_to_uint(scene.ground.w), tex, smp);
+}
+
+// Shadow views: 6 f32x4s each (ek_render_mesh.c): the matrix's rows (world to the tile's clip space), the tile in
+// atlas uv (offset, size), then x: a texel's world size (at distance 1 for perspective views), y: perspective,
+// z: soft shadows' radius in texels (the sun's cascades, ek_scene3d_t.shadow_softness; 0: the 3x3 filter).
+const VIEW_FLOAT4S: u32 = 6;
+const SOFT_TAPS: u32 = 16;
+
+// 1 lit, 0 in shadow, from one view: 3x3 taps of the hardware's 2x2 comparison filter, kept inside the view's tile.
+// The lookup moves along the normal by about a texel's world size there (normal offset).
+// Soft (info.z > 0, orthographic views): SOFT_TAPS taps on a spiral (Vogel's disc) of that radius, turned by a noise
+// fixed to the shadow map's texels (it doesn't swim as the camera moves), each compared at the depth the surface's
+// plane has there (receiver-plane bias: a sloped receiver doesn't shadow itself across the wide filter).
+export fn shadow_view(scene: &constant Scene, shadows: [sampled; 2]f32, view: u32, world: f32x3, n: f32x3) -> f32 {
+	let b = scene.info2.y + view * VIEW_FLOAT4S;
+	let r0 = scene.data[b];
+	let r1 = scene.data[b + 1];
+	let r2 = scene.data[b + 2];
+	let r3 = scene.data[b + 3];
+	let rect = scene.data[b + 4];
+	let info = scene.data[b + 5];
+	let w = std::dot(r3, f32x4 { world, 1.0 });
+	let offset = info.x * (info.y > 0.0 ? std::max(w, 0.0) : 1.0) * 1.5;
+	let h = f32x4 { world + n * offset, 1.0 };
+	let c = f32x4 { std::dot(r0, h), std::dot(r1, h), std::dot(r2, h), std::dot(r3, h) };
+	// One exit (no early returns): inlined inside the light loop, Shokado would wrap returns in a loop of their own.
+	let lit = 1.0;
+	if c.w > 0.0 {
+		let p = c.xyz / c.w;
+		let uv = f32x2 { p.x * 0.5 + 0.5, 0.5 - p.y * 0.5 };
+		if uv.x >= 0.0 && uv.y >= 0.0 && uv.x <= 1.0 && uv.y <= 1.0 && p.z >= 0.0 && p.z <= 1.0 { // else outside: lit
+			let texel = scene.atlas.xy;
+			let lo = rect.xy + texel * 1.5;
+			let hi = rect.xy + rect.zw - texel * 1.5;
+			let at = std::clamp(rect.xy + uv * rect.zw, lo, hi);
+			let sum = 0.0;
+			let soft = info.z;
+			if soft > 0.0 && info.y == 0.0 {
+				// The receiver's plane in the view's space: rows of an orthographic matrix are orthogonal, so the normal
+				// there is each row's dot over its length squared. Depth then changes by grad per unit of tile uv.
+				let m = f32x3 { std::dot(r0.xyz, n) / std::dot(r0.xyz, r0.xyz), std::dot(r1.xyz, n) / std::dot(r1.xyz, r1.xyz),
+				                std::dot(r2.xyz, n) / std::dot(r2.xyz, r2.xyz) };
+				let mz = std::abs(m.z) > 1e-6 ? m.z : 1e-6;
+				let grad = f32x2 { -2.0 * m.x / mz, 2.0 * m.y / mz }; // clip x = 2 u - 1, clip y = 1 - 2 v
+				// Steeper than 4:1 counts as 4:1 (grazing receivers would otherwise reach any depth).
+				let room = 4.0 * soft * info.x * std::length(r2.xyz) / std::max(soft * texel.x / rect.z, 1e-8);
+				let gl = std::length(grad);
+				if gl > room {
+					grad = grad * (room / gl);
+				}
+				let q = at / texel;
+				let turn = 6.2831853 * std::fract(52.9829189 * std::fract(0.06711056 * q.x + 0.00583715 * q.y));
+				let k: u32 = 0;
+				for k < SOFT_TAPS {
+					let a = k as f32 * 2.3999632 + turn;
+					let o = f32x2 { std::cos(a), std::sin(a) } * (std::sqrt((k as f32 + 0.5) / 16.0) * soft) * texel;
+					let tap = std::clamp(at + o, lo, hi);
+					sum += shadows.compare(tap, p.z + std::dot(grad, (tap - at) / rect.zw), std::Level { 0.0 });
+					k += 1;
+				}
+				lit = sum / 16.0;
+			} else {
+				const for y in -1..=1 { // unrolled: nine taps, no loop
+					const for x in -1..=1 {
+						sum += shadows.compare(at + f32x2 { x as f32, y as f32 } * texel, p.z, std::Level { 0.0 });
+					}
+				}
+				lit = sum / 9.0;
+			}
+		}
+	}
+	return lit;
+}
+
+// Fast 1-tap hardware 2x2 PCF comparison lookup for one orthographic shadow view (foliage, grass, dense geometry):
+// skips multi-tap loops and receiver-plane gradients so fragment shaders stay small and high-occupancy.
+export fn shadow_view_fast(scene: &constant Scene, shadows: [sampled; 2]f32, view: u32, world: f32x3, n: f32x3) -> f32 {
+	let b = scene.info2.y + view * VIEW_FLOAT4S;
+	let r0 = scene.data[b];
+	let r1 = scene.data[b + 1];
+	let r2 = scene.data[b + 2];
+	let rect = scene.data[b + 4];
+	let info = scene.data[b + 5];
+	let h = f32x4 { world + n * (info.x * 1.5), 1.0 };
+	let p = f32x3 { std::dot(r0, h), std::dot(r1, h), std::dot(r2, h) };
+	let uv = f32x2 { p.x * 0.5 + 0.5, 0.5 - p.y * 0.5 };
+	let lit = 1.0;
+	if uv.x >= 0.0 && uv.y >= 0.0 && uv.x <= 1.0 && uv.y <= 1.0 && p.z >= 0.0 && p.z <= 1.0 {
+		let texel = scene.atlas.xy;
+		let at = std::clamp(rect.xy + uv * rect.zw, rect.xy + texel, rect.xy + rect.zw - texel);
+		lit = shadows.compare(at, p.z, std::Level { 0.0 });
+	}
+	return lit;
+}
+
+// GGX distribution, height-correlated Smith visibility, Schlick Fresnel.
+export fn brdf(n: f32x3, v: f32x3, l: f32x3, albedo: f32x3, metallic: f32, roughness: f32, f0: f32x3,
+               diffuse_scale: f32) -> f32x3 {
+	// v + l is 0 only for a light straight behind what is seen (thin surfaces, normals bent away from the camera).
+	let vl = v + l;
+	let h = std::dot(vl, vl) > 1e-12 ? std::normalize(vl) : n;
+	let nl = std::saturate(std::dot(n, l));
+	let nv = std::max(std::dot(n, v), 1e-4);
+	let nh = std::saturate(std::dot(n, h));
+	let vh = std::saturate(std::dot(v, h));
+	let a = roughness * roughness;
+	let a2 = a * a;
+	let d = nh * nh * (a2 - 1.0) + 1.0;
+	let dist = a2 / (PI * d * d);
+	let vis = 0.5 / (nl * std::sqrt(nv * nv * (1.0 - a2) + a2) + nv * std::sqrt(nl * nl * (1.0 - a2) + a2) + 1e-5);
+	let omv = 1.0 - vh;
+	let omv2 = omv * omv;
+	let f = f0 + (1.0 - f0) * (omv2 * omv2 * omv);
+	let diffuse = (1.0 - f) * (1.0 - metallic) * diffuse_scale * albedo / PI;
+	return (diffuse + f * (dist * vis)) * nl;
+}
+
+// Karis's analytic fit of the split-sum environment BRDF (mobile).
+export fn env_brdf(f0: f32x3, roughness: f32, nv: f32) -> f32x3 {
+	let c0 = f32x4 { -1.0, -0.0275, -0.572, 0.022 };
+	let c1 = f32x4 { 1.0, 0.0425, 1.04, -0.04 };
+	let r = c0 * roughness + c1;
+	let a004 = std::min(r.x * r.x, std::exp2(-9.28 * nv)) * r.x + r.y;
+	let ab = f32x2 { -1.04, 1.04 } * a004 + r.zw;
+	return f0 * ab.x + ab.y;
+}
+
+export fn hemisphere(scene: &constant Scene, dir: f32x3) -> f32x3 {
+	let t = dir.y * 0.5 + 0.5;
+	return std::mix(scene.ground.xyz, scene.sky.xyz, f32x3 { t, t, t });
+}
+
+// Environments (render/ek_environment.h): the same lat-long mapping as the C bake, -Z in the middle, up at the top.
+export fn env_uv(d: f32x3) -> f32x2 {
+	return f32x2 { std::atan(d.x, -d.z) / (2.0 * PI) + 0.5, std::acos(std::clamp(d.y, -1.0, 1.0)) / PI };
+}
+
+// Irradiance / pi from the record's 9 harmonics (the basis of ek_env_sh_basis).
+export fn env_irradiance(scene: &constant Scene, b: u32, n: f32x3) -> f32x3 {
+	let c = scene.data[b].xyz * 0.282095;
+	c += scene.data[b + 1].xyz * (0.488603 * n.y) + scene.data[b + 2].xyz * (0.488603 * n.z)
+	   + scene.data[b + 3].xyz * (0.488603 * n.x);
+	c += scene.data[b + 4].xyz * (1.092548 * n.x * n.y) + scene.data[b + 5].xyz * (1.092548 * n.y * n.z);
+	c += scene.data[b + 6].xyz * (0.315392 * (3.0 * n.z * n.z - 1.0)) + scene.data[b + 7].xyz * (1.092548 * n.x * n.z);
+	c += scene.data[b + 8].xyz * (0.546274 * (n.x * n.x - n.y * n.y));
+	return std::max(c, f32x3 { 0.0, 0.0, 0.0 });
+}
+
+// The sampler repeats (longitude wraps); latitude must not: v stays half a texel of the coarser level read from the
+// poles, or a lookup straight up would blend in the bottom row (the ground). inv_h: 1 / level 0's height.
+export fn env_radiance(env: [sampled; 2]f32, d: f32x3, level: f32, inv_h: f32) -> f32x3 {
+	let uv = env_uv(d);
+	let half_texel = 0.5 * std::exp2(std::ceil(level)) * inv_h;
+	uv.y = std::clamp(uv.y, half_texel, 1.0 - half_texel);
+	return env.sample(uv, std::Level { level }).xyz;
+}
+
+// A sky's sun: level 0 leaves it out (a few texels across, it would be a blob), so it is drawn here, a
+// limb-darkened disc like ek_env_sun_disc. x: the distance from its centre in radii (big without a sun or behind).
+export fn env_sun_x(scene: &constant Scene, eb: u32, d: f32x3) -> f32 {
+	let s = scene.data[eb + 14];
+	let x = 4.0; // none, behind, or under the ground (one exit, as in shadow_view)
+	if s.w > 0.0 && std::dot(d, s.xyz) > 0.0 && d.y >= 0.0 {
+		x = std::asin(std::min(std::length(std::cross(d, s.xyz)), 1.0)) / s.w; // the sine: precise near the centre
+	}
+	return x;
+}
+
+export fn env_sun(scene: &constant Scene, eb: u32, x: f32, edge: f32) -> f32x3 {
+	let cover = std::saturate((1.0 - x) / std::max(edge, 1e-4) + 0.5);
+	let mu = std::sqrt(std::saturate(1.0 - x * x));
+	return scene.data[eb + 15].xyz * (cover * (1.0 - 0.6 * (1.0 - mu)));
+}
+
+// A surface to light (ek_scene_shared::shade). n faces the viewer (a back face's normal already flipped); gn is the
+// geometry's own, facing the same side, for shadow lookups. f0: the reflectance at normal incidence.
+export struct Surface {
+	world:         f32x3,
+	n:             f32x3,
+	gn:            f32x3,
+	base:          f32x3, // linear albedo
+	metallic:      f32,
+	roughness:     f32,   // 0.02 .. 1
+	occlusion:     f32,   // ambient light that reaches it, 0..1
+	f0:            f32x3,
+	diffuse_scale: f32,   // 1; less for see-through surfaces (the rest goes through)
+	translucency:  f32,   // thin surfaces (leaves, blades of grass): the share of light from behind that comes through
+}
+
+// A surface's reflectance at normal incidence: 4% for a dielectric of index 1.5, its colour for a metal.
+export fn reflectance(base: f32x3, metallic: f32, ior: f32) -> f32x3 {
+	let f = (ior - 1.0) / (ior + 1.0);
+	f = f * f;
+	return std::mix(f32x3 { f, f, f }, base, f32x3 { metallic, metallic, metallic });
+}
+
+// Everything the scene's lights, shadows and environment send towards the camera from s (linear HDR): no emission,
+// no fog (ek_scene_shared::fog after).
+export fn shade(scene: &constant Scene, frame: &storage [array; _]f32x4, env: [sampled; 2]f32,
+                shadows: [sampled; 2]f32, s: Surface) -> f32x3 {
+	let n = s.n;
+	let v = std::normalize(scene.camera.xyz - s.world);
+	let color = f32x3 { 0.0, 0.0, 0.0 };
+	let count = scene.info.x;
+	let l: u32 = 0;
+	for ; l < count; l += 1 {
+		let l0: f32x4;
+		let l1: f32x4;
+		let l2: f32x4;
+		let l3: f32x4;
+		if l < UNIFORM_LIGHTS {
+			let lb = DATA_LIGHTS + l * 4;
+			l0 = scene.data[lb];
+			l1 = scene.data[lb + 1];
+			l2 = scene.data[lb + 2];
+			l3 = scene.data[lb + 3];
+		} else {
+			let lb = scene.info.y + (l - UNIFORM_LIGHTS) * 4;
+			l0 = frame[lb];
+			l1 = frame[lb + 1];
+			l2 = frame[lb + 2];
+			l3 = frame[lb + 3];
+		}
+		let kind = std::float_bits_to_uint(l1.w);
+		let views = (scene.info.w & SCENE_SHADOWS) != 0 ? std::float_bits_to_uint(l3.z) : 0; // its first view + 1
+		let dir: f32x3;
+		let strength = 1.0;
+		// The shadow view to look up (+ 1; 0: none), found first so the lookup's nine taps are in the shader once
+		// (three copies spilled registers: on Intel the loop cost three times what it does now).
+		let view: u32 = 0;
+		let fade = 0.0; // the sun's shadows fading out over the last tenth of their distance
+		if kind == LIGHT_DIRECTIONAL {
+			dir = -l1.xyz;
+			let depth = std::dot(s.world - scene.camera.xyz, scene.forward.xyz);
+			if views != 0 && depth < scene.atlas.z { // the cascade the view depth falls in
+				let c: u32 = 0;
+				for c + 1 < scene.info2.z && depth > scene.splits[c] {
+					c += 1;
+				}
+				view = views + c;
+				fade = std::saturate((depth - scene.forward.w) / std::max(scene.atlas.z - scene.forward.w, 1e-4));
+			}
+		} else {
+			let to = l0.xyz - s.world;
+			let d2 = std::max(std::dot(to, to), 1e-4);
+			dir = to * std::inverse_sqrt(d2);
+			// Inverse square, windowed to reach 0 at the range (Karis 2013).
+			let w = std::saturate(1.0 - std::pow(d2 / (l0.w * l0.w), 2.0));
+			strength = w * w / (d2 + 1.0);
+			if kind == LIGHT_SPOT {
+				let cd = std::dot(-dir, l1.xyz);
+				let sp = std::saturate((cd - l3.x) * l3.y);
+				strength *= sp * sp;
+			}
+			if views != 0 {
+				view = views;
+				if kind == LIGHT_POINT { // the cube face (+X -X +Y -Y +Z -Z) the light looks through to here
+					let a = std::abs(to);
+					view += a.x >= a.y && a.x >= a.z ? (to.x <= 0.0 ? 0 : 1)
+					      : a.y >= a.z ? (to.y <= 0.0 ? 2 : 3) : (to.z <= 0.0 ? 4 : 5);
+				}
+			}
+		}
+		// Facing away (brdf would give 0) or out of reach: no light, and no taps. Thin surfaces take light from
+		// behind too.
+		let nl = std::dot(n, dir);
+		if strength <= 0.0 || (nl <= 0.0 && s.translucency <= 0.0) {
+			continue;
+		}
+		if view != 0 {
+			// A thin surface lit from behind looks its shadow up on the lit side.
+			let side = nl < 0.0 ? -s.gn : s.gn;
+			strength *= std::mix(shadow_view(scene, shadows, view - 1, s.world, side), 1.0, fade);
+		}
+		// Intensity 1 shows a white surface facing the light at full colour: pi cancels Lambert's 1 / pi. (Only from
+		// the front: from behind it is 0, and looking straight at the light through a thin surface, v + l is 0.)
+		if nl > 0.0 {
+			color += brdf(n, v, dir, s.base, s.metallic, s.roughness, s.f0, s.diffuse_scale) * l2.xyz * (strength * PI);
+		}
+		if s.translucency > 0.0 {
+			// Through the surface: diffuse from its back, and a forward lobe when the light is behind it as seen.
+			let back = std::saturate(-nl);
+			let ahead = std::pow(std::saturate(std::dot(-v, dir)), 6.0);
+			color += s.base * l2.xyz * (strength * s.translucency * (back * 0.6 + ahead * 1.6));
+		}
+	}
+	let nv = std::max(std::dot(n, v), 1e-4);
+	let r = std::reflect(-v, n);
+	let diffuse_light: f32x3;
+	let specular_light: f32x3;
+	if scene.info2.w != 0 { // image-based: the harmonics, and the level made for this roughness
+		let eb = scene.info2.w - 1;
+		let p = scene.data[eb + 13];
+		diffuse_light = env_irradiance(scene, eb, n) * p.x;
+		let level = s.roughness * p.y;
+		specular_light = env_radiance(env, r, level, p.w);
+		// The sun fades as level 0 does (between levels 0 and 1 the sampler blends them; level 1 on has it baked
+		// in). The rim: a tenth of the radius.
+		if level < 1.0 {
+			specular_light += env_sun(scene, eb, env_sun_x(scene, eb, r), 0.1) * (1.0 - level);
+		}
+		specular_light *= p.x;
+	} else {
+		diffuse_light = hemisphere(scene, n);
+		specular_light = hemisphere(scene, r);
+	}
+	let spec_env = env_brdf(s.f0, s.roughness, nv);
+	color += diffuse_light * s.base * ((1.0 - s.metallic) * s.diffuse_scale * s.occlusion);
+	color += specular_light * spec_env * s.occlusion;
+	return color;
+}
+
+// The air's own light along a ray (d: unit, from the camera): the fog colour, or the environment's blurred sky near
+// the horizon in that direction (the ambient pair without one), and the sun's glow.
+export fn fog_inscatter(scene: &constant Scene, env: [sampled; 2]f32, d: f32x3) -> f32x3 {
+	let c = scene.fog_color.xyz;
+	if scene.fog_color.w < 0.5 {
+		if scene.info2.w != 0 {
+			let eb = scene.info2.w - 1;
+			let p = scene.data[eb + 13];
+			let h = f32x3 { d.x, std::max(d.y, 0.06), d.z };
+			c = env_radiance(env, std::normalize(h), std::max(p.y - 1.0, 0.0), p.w) * p.x;
+		} else {
+			c = hemisphere(scene, f32x3 { 0.0, 0.35, 0.0 });
+		}
+	}
+	let g = scene.fog.w;
+	if g > 0.0 {
+		// Henyey-Greenstein towards the sun, times 4 pi so an even lobe would be 1.
+		let mu = std::dot(d, scene.fog_sun.xyz);
+		let k = 1.0 + g * g - 2.0 * g * mu;
+		c += scene.fog_light.xyz * ((1.0 - g * g) / std::max(k * std::sqrt(k), 1e-4));
+	}
+	return c;
+}
+
+// How much of the air between the camera and a point at distance t along d hides it (0..1): exponential height fog,
+// its density a * exp(-b (y - y0)), integrated along the ray in closed form. t < 0: the ray never ends (the sky).
+export fn fog_amount(scene: &constant Scene, d: f32x3, t: f32) -> f32 {
+	let a = scene.fog.x;
+	let amount = 0.0;
+	if a > 0.0 {
+		let b = std::max(scene.fog.y, 1e-6);
+		let start = a * std::exp(std::clamp(-b * (scene.camera.y - scene.fog.z), -80.0, 80.0));
+		let k = b * d.y;
+		let depth = 0.0;
+		if t < 0.0 {
+			depth = k > 1e-5 ? start / k : 1e9; // looking up: the fog thins out; level or down: it never ends
+		} else {
+			let x = k * t;
+			depth = start * t * (std::abs(x) > 1e-4 ? (1.0 - std::exp(std::clamp(-x, -80.0, 80.0))) / x : 1.0 - 0.5 * x);
+		}
+		amount = (1.0 - std::exp(-depth)) * scene.fog_sun.w;
+	}
+	return amount;
+}
+
+// The point at world, seen through the fog (color: its light, linear).
+export fn fog(scene: &constant Scene, env: [sampled; 2]f32, color: f32x3, world: f32x3) -> f32x3 {
+	let out = color;
+	if scene.fog.x > 0.0 {
+		let to = world - scene.camera.xyz;
+		let t = std::length(to);
+		let d = to / std::max(t, 1e-6);
+		let f = fog_amount(scene, d, t);
+		out = std::mix(color, fog_inscatter(scene, env, d), f32x3 { f, f, f });
+	}
+	return out;
+}

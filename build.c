@@ -42,6 +42,7 @@ int main(int argc, char **argv) {
   ek_build_t *b = ek_build_start(argc, argv);
 
   ek_build_game(b, &(ek_build_game_t){ .name = "ek_tests", .source = "tests/ek_tests.c", .test = true, .run = run_tests });
+  if (ek_build_target(b) == EK_BUILD_LINUX) ek_build_game(b, &(ek_build_game_t){ .name = "test_unload", .source = "tests/automation/unload.c" }); // run.sh's
   ek_build_games_in(b, "samples");
   ek_build_games_in(b, "games");
   ek_build_games_in(b, "apps");

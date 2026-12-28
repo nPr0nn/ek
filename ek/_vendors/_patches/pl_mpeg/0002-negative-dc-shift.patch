@@ -1,0 +1,11 @@
+--- ek/_vendors/pl_mpeg/pl_mpeg.h
++++ ek/_vendors/pl_mpeg/pl_mpeg.h
+@@ -3424,7 +3424,7 @@
+ 		self->dc_predictor[plane_index] = self->block_data[0];
+ 
+ 		// Dequantize + premultiply
+-		self->block_data[0] <<= (3 + 5);
++		self->block_data[0] = (int)((unsigned int)self->block_data[0] << (3 + 5)); // ek patch 0002: it may be negative
+ 
+ 		quant_matrix = self->intra_quant_matrix;
+ 		n = 1;

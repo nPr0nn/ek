@@ -1,0 +1,447 @@
+// Sample 32's grass: a scene program (ek_shader3d_load) that makes every blade from its index, after Ghost of
+// Tsushima's (Eric Wohllaib, "Procedural Grass in Ghost of Tsushima", GDC 2021). One instance a blade; its vertices
+// are a ribbon of segments up a cubic Bézier spine, closed by a point at the tip, drawn with a small index buffer.
+//
+// A draw is a set of tiles of the field at one level of detail. Blade i of a tile is the same blade at every level
+// (its hashes come from the tile and i), so a far level draws the first blades of the near one; past the full density
+// distance blades fade out from the last ones in, and widen to keep the cover.
+//
+// Each blade: a place in its tile, a clump (the nearest of one random point per clump cell) it leans towards and shares
+// its height, facing and colour with, a lean and bend, a wind that travels across the field in gusts, a width that
+// tapers to the tip, normals rounded across the blade, and, seen edge on, a little width towards the camera.
+import std;
+import ek_shared;
+import ek_scene_shared;
+import grass_shared;
+
+struct Data {
+	[[constant(0)]] scene:   ek_scene_shared::Scene,
+	[[storage(0)]]  draw:    [array; _]u32x4,
+	[[storage(1)]]  frame:   [array; _]f32x4,
+	[[storage(4)]]  heights: [array; _]f32, // the terrain's heights, n x n from its origin, a cell apart
+}
+
+struct Maps {
+	[[texture(5)]] env_map:    [texture; 2]f32,
+	[[sampler(5)]] env_smp:    sampler,
+	[[texture(8)]] shadow_map: [texture; 2]f32,
+	[[sampler(8)]] shadow_cmp: sampler,
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Helpers
+
+// Branchless unit vector; falls back when v is about zero.
+fn unit(v: f32x3, fallback: f32x3) -> f32x3 {
+	let d2 = std::dot(v, v);
+	return d2 > 1e-12 ? v * std::inverse_sqrt(d2) : fallback;
+}
+
+// Fog inscatter using the scene's SH irradiance (no texture fetch, so vertex shaders can compute it on every backend).
+fn fog_inscatter_sh(scene: &constant ek_scene_shared::Scene, d: f32x3) -> f32x3 {
+	let c = scene.fog_color.xyz;
+	if scene.fog_color.w < 0.5 {
+		if scene.info2.w != 0 {
+			let p = scene.data[ek_scene_shared::DATA_ENV + 13];
+			let h = unit(f32x3 { d.x, std::max(d.y, 0.06), d.z }, f32x3 { 0.0, 1.0, 0.0 });
+			c = ek_scene_shared::env_irradiance(scene, ek_scene_shared::DATA_ENV, h) * p.x;
+		} else {
+			c = ek_scene_shared::hemisphere(scene, f32x3 { 0.0, 0.35, 0.0 });
+		}
+	}
+	let g = scene.fog.w;
+	if g > 0.0 {
+		let mu = std::dot(d, scene.fog_sun.xyz);
+		let k = 1.0 + g * g - 2.0 * g * mu;
+		c += scene.fog_light.xyz * ((1.0 - g * g) / std::max(k * std::sqrt(k), 1e-4));
+	}
+	return c;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Entries
+
+struct Varyings {
+	[[location(0)]] world:  f32x3,
+	[[location(1)]] normal: f32x3,
+	[[location(2)]] color:  f32x4, // rgb: albedo (linear); a: root-to-tip ambient occlusion
+	[[location(3)]] fog:    f32x4, // rgb: fog_inscatter * fog_amount; a: 1 - fog_amount
+	[[location(4)]] extra:  f32x2, // x: roughness, y: translucency
+}
+
+struct SceneOut {
+	[[position]] position: f32x4,
+	...Varyings,
+}
+
+[[stage(.Vertex)]]
+fn scene_vs(b: Data) -> SceneOut with (vert: std::Vertex) {
+	let instance = vert.instance as u32;
+	let vertex = vert.index as u32;
+	let p1 = grass_shared::pf(&b.draw, 1);
+	let u1 = grass_shared::pu(&b.draw, 1);
+	let p3 = grass_shared::pf(&b.draw, 3);
+	let p4 = grass_shared::pf(&b.draw, 4);
+	let seed = grass_shared::pu(&b.draw, 4).w;
+	let per_tile = u1.y;
+	let segments = u1.z;
+	let tile_index = instance / per_tile;
+	let index = instance - tile_index * per_tile;
+	let tw = b.draw[grass_shared::H + grass_shared::P_TILES + tile_index / 4];
+	let tc = tile_index % 4;
+	let packed = tc == 0 ? tw.x : (tc == 1 ? tw.y : (tc == 2 ? tw.z : tw.w));
+	let tile = f32x2 { (packed & 0xFFFF) as f32, (packed >> 16) as f32 };
+
+	let hb = grass_shared::pcg(packed * 0x9E3779B9 ^ grass_shared::pcg(index + seed));
+	let pos = grass_shared::pf(&b.draw, 2).xy + (tile + grass_shared::rand2(hb)) * p1.x;
+
+	let cam = b.scene.camera.xyz;
+	let near = p3.z;
+	let reach = p3.w;
+	let rank = (index as f32 + 0.5) / u1.w as f32;
+	let d_xz = std::max(std::length(pos - cam.xz) - p4.x * 0.25, 0.0);
+	let max_density = std::min(1.0, (near * near) / std::max(d_xz * d_xz, 1e-3));
+
+	let clip = f32x4 { 0.0, 0.0, 2.0, 1.0 }; // clipped outside depth 0..1 when culled
+	let position = f32x3 { 0.0, 0.0, 0.0 };
+	let n = f32x3 { 0.0, 1.0, 0.0 };
+	let color = f32x3 { 0.0, 0.0, 0.0 };
+	let occlusion = 1.0;
+	let fog = f32x4 { 0.0, 0.0, 0.0, 1.0 };
+	let roughness = 0.5;
+	let translucency = 0.0;
+
+	if d_xz <= reach && rank < max_density {
+		// 2x2 clump search (jitter in 0.15..0.85 keeps the closest cell inside the 2x2 window).
+		let cs = p4.x;
+		let base_c = std::floor(pos / cs - 0.5);
+		let best = 1e9;
+		let clump = pos;
+		let clump_hash: u32 = 0;
+		const for j in 0..=1 {
+			const for i in 0..=1 {
+				let cx = base_c.x as i32 + i;
+				let cy = base_c.y as i32 + j;
+				let ch = grass_shared::hash2(cx, cy, seed ^ 0x51ED270B);
+				let cp = (f32x2 { cx as f32, cy as f32 } + grass_shared::rand2(ch) * 0.7 + 0.15) * cs;
+				let diff = cp - pos;
+				let d = std::dot(diff, diff);
+				if d < best {
+					best = d;
+					clump = cp;
+					clump_hash = ch;
+				}
+			}
+		}
+		pos += (clump - pos) * 0.18;
+		let g = grass_shared::ground(&b.draw, &b.heights, pos);
+		let root = f32x3 { pos.x, g.height, pos.y };
+
+		let dist = std::length(root - cam);
+		let density = std::min(1.0, (near * near) / std::max(dist * dist, 1e-3));
+		let keep = std::saturate((density - rank) / std::max(density * 0.25, 1e-4));
+		keep *= 1.0 - std::smoothstep(reach * 0.75, reach, dist);
+		if keep > 1e-4 {
+			let h1 = grass_shared::pcg(hb);
+			let h2 = grass_shared::pcg(h1);
+			let r1 = grass_shared::rand2(h1);
+			let r2 = grass_shared::rand2(h2);
+			let r3 = grass_shared::rand2(grass_shared::pcg(h2));
+			let rc1 = grass_shared::rand2(grass_shared::pcg(clump_hash));
+			let r_hue = grass_shared::rand(grass_shared::pcg(clump_hash ^ 0x9E3779B9));
+
+			let widen = std::clamp(std::inverse_sqrt(std::max(density, 1e-4)), 1.0, 3.5);
+			let field = grass_shared::vnoise(pos * 0.035, seed ^ 0x2545F491);
+			let height = p3.x * (0.65 + 0.6 * rc1.x) * (0.75 + 0.5 * r1.x) * (0.7 + 0.6 * field) * keep;
+			let width = p3.y * (0.75 + 0.5 * r1.y) * widen * keep;
+			let facing = std::mix(r2.x * 6.2831853, rc1.y * 6.2831853, 0.55);
+			let dir = f32x3 { std::cos(facing), 0.0, std::sin(facing) };
+			let side = f32x3 { -dir.z, 0.0, dir.x };
+			let lean = p4.y * (0.4 + 0.8 * r2.y);
+			let bend = 0.25 + 0.5 * r3.x;
+
+			let p0 = grass_shared::pf(&b.draw, 0);
+			let wind_dir = f32x2 { p0.z, p0.w };
+			let t = p0.x;
+			let gust = grass_shared::vnoise(pos * 0.045 - wind_dir * (t * 0.35), seed ^ 0x68E31DA4);
+			gust = gust * gust * (3.0 - 2.0 * gust);
+			let ripple = 0.5 + 0.5 * std::sin(std::dot(pos, wind_dir) * 0.65 - t * 3.6 + r1.x * 2.5);
+			let flutter = std::sin(t * (2.2 + 1.3 * r1.x) + r3.y * 6.2831853) * 0.06;
+			let wind = p0.y * (0.15 + 0.85 * gust) * (0.7 + 0.6 * ripple);
+			let push = f32x3 { wind_dir.x, 0.0, wind_dir.y } * (wind + flutter) + side * (flutter * 0.5);
+
+			let out_v = dir * lean + push;
+			let reach_h2 = std::dot(out_v, out_v);
+			if reach_h2 > 0.9025 {
+				out_v = out_v * (0.95 * std::inverse_sqrt(reach_h2));
+			}
+			let up = std::sqrt(std::max(1.0 - std::dot(out_v, out_v), 0.05));
+
+			// Cubic Bézier spine in the blade's 2D plane (horizontal along out_v, vertical along +Y; p0 = (0, 0)).
+			let k = vertex >> 1;
+			let is_tip = vertex >= 2 * segments;
+			let tv = is_tip ? 1.0 : k as f32 / segments as f32;
+			let s = is_tip ? 0.0 : ((vertex & 1) == 0 ? -0.5 : 0.5);
+			let tv_sqrt = std::sqrt(tv);
+			let sv = 1.0 - tv;
+			let b1 = 3.0 * sv * sv * tv;
+			let b2 = 3.0 * sv * tv * tv;
+			let b3 = tv * tv * tv;
+			let p2h = 0.35 + bend * 0.3;
+			let p2y = up * (0.9 - bend * 0.25);
+			let bh = 0.05 * b1 + p2h * b2 + b3;
+			let by = 0.45 * b1 + p2y * b2 + up * b3;
+			let spine = root + out_v * (height * bh) + f32x3 { 0.0, height * by, 0.0 };
+
+			let td = std::max(tv, 0.01);
+			let sd = 1.0 - td;
+			let d1 = 3.0 * sd * sd;
+			let d2 = 6.0 * sd * td;
+			let d3 = 3.0 * td * td;
+			let dh = 0.05 * d1 + (p2h - 0.05) * d2 + (1.0 - p2h) * d3;
+			let dy = 0.45 * d1 + (p2y - 0.45) * d2 + (up - p2y) * d3;
+			let tangent = unit(out_v * dh + f32x3 { 0.0, dy, 0.0 }, f32x3 { 0.0, 1.0, 0.0 });
+			let face = unit(std::cross(side, tangent), f32x3 { dir.x, 0.0, dir.z });
+			let w = width * (1.0 - tv * tv_sqrt * 0.85);
+			let v = unit(cam - spine, f32x3 { 0.0, 1.0, 0.0 });
+			let edge = 1.0 - std::abs(std::dot(face, v));
+			let toward = unit(std::cross(tangent, v), side);
+			let e2 = edge * edge * 0.6;
+			let across = unit(std::mix(side, toward * (std::dot(toward, side) < 0.0 ? -1.0 : 1.0), f32x3 { e2, e2, e2 }), side);
+			position = spine + across * (w * s);
+
+			n = unit(face + side * (s * 0.9), face);
+			let far = std::smoothstep(near, reach * 0.6, dist) * 0.6;
+			n = unit(std::mix(n, g.normal, f32x3 { far, far, far }), g.normal);
+
+			let p6 = grass_shared::pf(&b.draw, 6);
+			let p7 = grass_shared::pf(&b.draw, 7);
+			let c_root = grass_shared::pf(&b.draw, 5).xyz;
+			let dry = std::saturate(field * 1.8 - 0.95 + r_hue * 0.3);
+			let tip_color = std::mix(p6.xyz, p7.xyz, f32x3 { dry, dry, dry }) * (0.8 + 0.4 * r1.y);
+			let mid = std::mix(tv, tv_sqrt, 0.6);
+			color = std::mix(c_root, tip_color, f32x3 { mid, mid, mid }) * (1.0 + 0.25 * gust * p0.y);
+
+			occlusion = std::mix(0.3, 1.0, std::mix(tv, tv_sqrt, 0.75));
+			roughness = std::mix(p7.w, 0.85, std::smoothstep(10.0, 60.0, dist));
+			translucency = p6.w * (0.4 + 0.6 * tv);
+
+			if b.scene.fog.x > 0.0 {
+				let to = position - cam;
+				let dist_v = std::length(to);
+				let ray = to / std::max(dist_v, 1e-6);
+				let fog_f = ek_scene_shared::fog_amount(&b.scene, ray, dist_v);
+				fog = f32x4 { fog_inscatter_sh(&b.scene, ray) * fog_f, 1.0 - fog_f };
+			}
+			clip = b.scene.view_proj * f32x4 { position, 1.0 };
+		}
+	}
+	return { clip, position, n, f32x4 { color, occlusion }, fog, f32x2 { roughness, translucency } };
+}
+
+struct ShadowOut {
+	[[position]] position: f32x4,
+}
+
+[[stage(.Vertex)]]
+fn shadow_vs(b: Data) -> ShadowOut with (vert: std::Vertex) {
+	let instance = vert.instance as u32;
+	let vertex = vert.index as u32;
+	let p1 = grass_shared::pf(&b.draw, 1);
+	let u1 = grass_shared::pu(&b.draw, 1);
+	let p3 = grass_shared::pf(&b.draw, 3);
+	let p4 = grass_shared::pf(&b.draw, 4);
+	let seed = grass_shared::pu(&b.draw, 4).w;
+	let per_tile = u1.y;
+	let segments = u1.z;
+	let tile_index = instance / per_tile;
+	let index = instance - tile_index * per_tile;
+	let tw = b.draw[grass_shared::H + grass_shared::P_TILES + tile_index / 4];
+	let tc = tile_index % 4;
+	let packed = tc == 0 ? tw.x : (tc == 1 ? tw.y : (tc == 2 ? tw.z : tw.w));
+	let tile = f32x2 { (packed & 0xFFFF) as f32, (packed >> 16) as f32 };
+
+	let hb = grass_shared::pcg(packed * 0x9E3779B9 ^ grass_shared::pcg(index + seed));
+	let pos = grass_shared::pf(&b.draw, 2).xy + (tile + grass_shared::rand2(hb)) * p1.x;
+
+	let cam = b.scene.camera.xyz;
+	let near = p3.z;
+	let reach = p3.w;
+	let rank = (index as f32 + 0.5) / u1.w as f32;
+	let d_xz = std::max(std::length(pos - cam.xz) - p4.x * 0.25, 0.0);
+	let max_density = std::min(1.0, (near * near) / std::max(d_xz * d_xz, 1e-3));
+
+	let clip = f32x4 { 0.0, 0.0, 2.0, 1.0 };
+	if d_xz <= reach && rank < max_density {
+		let cs = p4.x;
+		let base_c = std::floor(pos / cs - 0.5);
+		let best = 1e9;
+		let clump = pos;
+		let clump_hash: u32 = 0;
+		const for j in 0..=1 {
+			const for i in 0..=1 {
+				let cx = base_c.x as i32 + i;
+				let cy = base_c.y as i32 + j;
+				let ch = grass_shared::hash2(cx, cy, seed ^ 0x51ED270B);
+				let cp = (f32x2 { cx as f32, cy as f32 } + grass_shared::rand2(ch) * 0.7 + 0.15) * cs;
+				let diff = cp - pos;
+				let d = std::dot(diff, diff);
+				if d < best {
+					best = d;
+					clump = cp;
+					clump_hash = ch;
+				}
+			}
+		}
+		pos += (clump - pos) * 0.18;
+		let root = f32x3 { pos.x, grass_shared::ground_height(&b.draw, &b.heights, pos), pos.y };
+		let dist = std::length(root - cam);
+		let density = std::min(1.0, (near * near) / std::max(dist * dist, 1e-3));
+		let keep = std::saturate((density - rank) / std::max(density * 0.25, 1e-4));
+		keep *= 1.0 - std::smoothstep(reach * 0.75, reach, dist);
+		if keep > 1e-4 {
+			let h1 = grass_shared::pcg(hb);
+			let h2 = grass_shared::pcg(h1);
+			let r1 = grass_shared::rand2(h1);
+			let r2 = grass_shared::rand2(h2);
+			let r3 = grass_shared::rand2(grass_shared::pcg(h2));
+			let rc1 = grass_shared::rand2(grass_shared::pcg(clump_hash));
+			let widen = std::clamp(std::inverse_sqrt(std::max(density, 1e-4)), 1.0, 3.5);
+			let field = grass_shared::vnoise(pos * 0.035, seed ^ 0x2545F491);
+			let height = p3.x * (0.65 + 0.6 * rc1.x) * (0.75 + 0.5 * r1.x) * (0.7 + 0.6 * field) * keep;
+			let width = p3.y * (0.75 + 0.5 * r1.y) * widen * keep;
+			let facing = std::mix(r2.x * 6.2831853, rc1.y * 6.2831853, 0.55);
+			let dir = f32x3 { std::cos(facing), 0.0, std::sin(facing) };
+			let side = f32x3 { -dir.z, 0.0, dir.x };
+			let lean = p4.y * (0.4 + 0.8 * r2.y);
+			let bend = 0.25 + 0.5 * r3.x;
+
+			let p0 = grass_shared::pf(&b.draw, 0);
+			let wind_dir = f32x2 { p0.z, p0.w };
+			let t = p0.x;
+			let gust = grass_shared::vnoise(pos * 0.045 - wind_dir * (t * 0.35), seed ^ 0x68E31DA4);
+			gust = gust * gust * (3.0 - 2.0 * gust);
+			let ripple = 0.5 + 0.5 * std::sin(std::dot(pos, wind_dir) * 0.65 - t * 3.6 + r1.x * 2.5);
+			let flutter = std::sin(t * (2.2 + 1.3 * r1.x) + r3.y * 6.2831853) * 0.06;
+			let wind = p0.y * (0.15 + 0.85 * gust) * (0.7 + 0.6 * ripple);
+			let push = f32x3 { wind_dir.x, 0.0, wind_dir.y } * (wind + flutter) + side * (flutter * 0.5);
+
+			let out_v = dir * lean + push;
+			let reach_h2 = std::dot(out_v, out_v);
+			if reach_h2 > 0.9025 {
+				out_v = out_v * (0.95 * std::inverse_sqrt(reach_h2));
+			}
+			let up = std::sqrt(std::max(1.0 - std::dot(out_v, out_v), 0.05));
+
+			let k = vertex >> 1;
+			let is_tip = vertex >= 2 * segments;
+			let tv = is_tip ? 1.0 : k as f32 / segments as f32;
+			let s = is_tip ? 0.0 : ((vertex & 1) == 0 ? -0.5 : 0.5);
+			let sv = 1.0 - tv;
+			let b1 = 3.0 * sv * sv * tv;
+			let b2 = 3.0 * sv * tv * tv;
+			let b3 = tv * tv * tv;
+			let bh = 0.05 * b1 + (0.35 + bend * 0.3) * b2 + b3;
+			let by = 0.45 * b1 + up * (0.9 - bend * 0.25) * b2 + up * b3;
+			let spine = root + out_v * (height * bh) + f32x3 { 0.0, height * by, 0.0 };
+			let w = width * (1.0 - tv * std::sqrt(tv) * 0.85);
+			let position = spine + side * (w * s);
+			clip = b.scene.view_proj * f32x4 { position, 1.0 };
+		}
+	}
+	return { clip };
+}
+
+struct SceneIn {
+	...Data,
+	...Maps,
+	...Varyings,
+}
+
+struct Painted {
+	[[color(0)]] color: f32x4,
+}
+
+// Lean fragment shader for dense thin blades: sun with 1-tap hardware 2x2 PCF shadow (zero loops), SH environment
+// diffuse + specular (roughness >= 0.42 is already blurry, avoiding bindless env-map fetches and atan2/acos per
+// pixel), translucency, and vertex-evaluated fog. Compiles at SIMD16+ with minimal register pressure.
+[[stage(.Fragment)]]
+fn scene_fs(i: SceneIn) -> Painted with (frag: std::Fragment) {
+	let shadows = ek_scene_shared::shadow_atlas(&i.scene, i.shadow_map, i.shadow_cmp);
+	let n = unit(i.normal, f32x3 { 0.0, 1.0, 0.0 });
+	if !frag.front_facing {
+		n = -n;
+	}
+	let to_cam = i.scene.camera.xyz - i.world;
+	let v = unit(to_cam, n);
+	let nv = std::dot(n, v);
+	if nv < 0.05 {
+		n = unit(n + v * (0.05 - nv), v);
+		nv = std::max(std::dot(n, v), 1e-4);
+	}
+	let base = std::max(i.color.xyz, f32x3 { 0.0, 0.0, 0.0 });
+	let occlusion = std::saturate(i.color.w);
+	let roughness = std::clamp(i.extra.x, 0.04, 1.0);
+	let translucency = std::saturate(i.extra.y);
+
+	let color = f32x3 { 0.0, 0.0, 0.0 };
+	if i.scene.info.x > 0 {
+		let lb = ek_scene_shared::DATA_LIGHTS;
+		let l1 = i.scene.data[lb + 1];
+		let l2 = i.scene.data[lb + 2];
+		let l3 = i.scene.data[lb + 3];
+		let dir = -l1.xyz;
+		let nl = std::dot(n, dir);
+		let strength = 1.0;
+		let views = (i.scene.info.w & ek_scene_shared::SCENE_SHADOWS) != 0 ? std::float_bits_to_uint(l3.z) : 0;
+		if views != 0 {
+			let depth = std::dot(i.world - i.scene.camera.xyz, i.scene.forward.xyz);
+			if depth < i.scene.atlas.z {
+				let c: u32 = (depth > i.scene.splits.x ? 1 : 0) + (depth > i.scene.splits.y ? 1 : 0)
+				           + (depth > i.scene.splits.z ? 1 : 0);
+				c = std::min(c, i.scene.info2.z - 1);
+				let fade = std::saturate((depth - i.scene.forward.w) / std::max(i.scene.atlas.z - i.scene.forward.w, 1e-4));
+				let side = nl < 0.0 ? -n : n;
+				strength = std::mix(ek_scene_shared::shadow_view_fast(&i.scene, shadows, views - 1 + c, i.world, side), 1.0, fade);
+			}
+		}
+		if nl > 0.0 {
+			// Fast GGX + Kelemen visibility for dielectric grass (f0 = 0.034): avoids two sqrts per fragment while
+			// matching the GGX highlight and Fresnel sheen.
+			let vl = v + dir;
+			let h = unit(vl, n);
+			let nh = std::saturate(std::dot(n, h));
+			let vh = std::saturate(std::dot(v, h));
+			let a = roughness * roughness;
+			let a2 = a * a;
+			let d = nh * nh * (a2 - 1.0) + 1.0;
+			let omv = 1.0 - vh;
+			let omv2 = omv * omv;
+			let fres = 0.033736 + (1.0 - 0.033736) * (omv2 * omv2 * omv);
+			let spec = fres * (a2 / (d * d)) * (0.25 / std::max(vh * vh, 0.1));
+			let diff = (1.0 - fres) * base;
+			color += (diff + f32x3 { spec, spec, spec }) * l2.xyz * (strength * nl);
+		}
+		if translucency > 0.0 {
+			let back = std::saturate(-nl);
+			let a1 = std::saturate(std::dot(-v, dir));
+			let a2 = a1 * a1;
+			let ahead = a2 * a2 * a2;
+			color += base * l2.xyz * (strength * translucency * (back * 0.6 + ahead * 1.6));
+		}
+	}
+
+	let diffuse_light: f32x3;
+	if i.scene.info2.w != 0 {
+		let p = i.scene.data[ek_scene_shared::DATA_ENV + 13];
+		diffuse_light = ek_scene_shared::env_irradiance(&i.scene, ek_scene_shared::DATA_ENV, n) * p.x;
+	} else {
+		diffuse_light = ek_scene_shared::hemisphere(&i.scene, n);
+	}
+	// Ambient grazing sky sheen (dielectric f0 = 0.034 at roughness 0.42..0.85): avoids a second 9-band SH evaluation.
+	let omnv = 1.0 - nv;
+	let sheen = (0.034 + 0.045 * (1.0 - roughness) * omnv * omnv) * occlusion;
+	color += diffuse_light * (base * occlusion + f32x3 { sheen, sheen, sheen });
+	color = color * i.fog.w + i.fog.xyz;
+	return { f32x4 { color, 1.0 } };
+}

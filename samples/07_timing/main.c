@@ -39,6 +39,7 @@ typedef struct {
   f32 title_timer;
   u32 present; // ek_present_t
   bool fullscreen;
+  bool smoothing;
   f32 step_hz; // the simulation's fixed step rate
   u32 target;  // the panel's choice: 30, 60, 144, none, or the slider's
   f32 target_hz;
@@ -191,6 +192,9 @@ void ek_game_frame(ek_t *e, void *state) {
       ek_ui_slider(ui, sp_str_lit("Step rate (Hz)"), &t->step_hz, 5.0f, 120.0f);
       EK_UI_FORM_ROW(ui, "Fullscreen (F)") {
         if (ek_ui_checkbox(ui, sp_str_lit("##fullscreen"), &t->fullscreen).changed) ek_window_set_fullscreen(e, t->fullscreen);
+      }
+      EK_UI_FORM_ROW(ui, "Even out frame times") {
+        if (ek_ui_checkbox(ui, sp_str_lit("##smoothing"), &t->smoothing).changed) ek_frame_set_smoothing(e, t->smoothing);
       }
     }
     if (ek_ui_button(ui, sp_str_lit("Sparks (Space)")).clicked) timing_burst(e, t, (ek_vec2_t){ w * 0.5f, h * 0.4f });

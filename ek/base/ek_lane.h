@@ -74,7 +74,8 @@ u64 ek_lane_take(u64 *counter);
 // One lane posts count items; lanes waiting at a barrier (ek_lane_sync) help
 // run them, and the poster runs its share too. Returns when every item is
 // done. For narrow code that has parallel work (physics task callbacks, game
-// code on lane 0). One assist at a time per group; fn must not sync.
+// code on lane 0). One assist at a time per group; fn must not sync. count is
+// below 2^32: ek_lane_order keeps the item index in its low 32 bits.
 typedef void ek_lane_task_fn_t(void *ctx, u64 index);
 void ek_lane_assist(ek_lane_task_fn_t *fn, void *ctx, u64 count);
 // True on lane 0 outside an assist's items: where one may be posted (in narrow code).

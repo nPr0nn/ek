@@ -81,7 +81,7 @@ void ek_ui_file_dialog_open(ek_ui_t *ui, sp_str_t title, ek_ui_file_dialog_t *fd
 }
 
 bool ek_ui_file_dialog(ek_t *e, ek_ui_t *ui, sp_str_t title, ek_ui_file_dialog_t *fd) {
-  if (!ek_ui_modal_begin(ui, title, 620)) return false;
+  if (!ek_ui_modal_begin(ui, title, EK_MIN(620.0f, ui->in.size.x / ui->in.scale - 16.0f))) return false;
   const ek_ui_theme_t *t = ek_ui_theme(ui);
   bool done = false;
   if (!ek_fs_available(e)) {

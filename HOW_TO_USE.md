@@ -286,8 +286,10 @@ size), `EK_CANVAS_FIT`, `EK_CANVAS_STRETCH`.
 | `bool ek_quit_requested(e)` | Call it every frame to take over the close button: true when the user asked to quit; then call `ek_quit` when ready. |
 | `bool ek_hot_reloaded(e)` | True on the first frame after a code reload (`-hot`). |
 | `u32 ek_hot_reload_count(e)` | Code reloads since launch. |
+| `EK_GAME_STATE(game_t);` | At the end of `main.c`, `game_t` being what `ek_game_init` returns, described with `EK_REFLECT`: a hot reload then survives changes to the struct (fields keep their values by name; the state moves, so keep no pointers to it). |
 | `void ek_frame_set_target(e, hz)` | At most `hz` frames a second (0: no limit). |
 | `f32 ek_frame_target(e)` | The current target; 0: none. |
+| `void ek_frame_set_smoothing(e, bool)` | Evens out `ek_frame_dt` (off by default): for steady motion at a fixed refresh rate with vsync. Leave it off with a variable refresh rate or without vsync, where it adds jitter. |
 | `u32 ek_fixed_steps(e, ek_fixed_clock_t *, hz)` | Fixed-timestep simulation: how many steps of `1/hz` to run this frame; `clock->alpha` says how far into the next one the frame is (for interpolated drawing). Runs at most 8 steps after a stall. |
 | `void ek_frame_wait_events(e, timeout_seconds)` | Above 0: each frame first sleeps until input arrives or the timeout passes (tools that use no CPU while idle). Desktop. |
 | `ek_rng_t *ek_rng(e)` | The engine's random generator, seeded from `EK_SEED` (0 when unset). Lane 0. |
@@ -301,7 +303,7 @@ Outside game time: replays see today's values. Show them, don't simulate with th
 | ----------- | ------------ |
 | `ek_date_t ek_date_now(e)` | Local date and time: year, month, day, weekday, hour, minute, second, `utc_offset`, `unix_ms`. Any lane. |
 | `bool ek_system(e, ek_system_t *out)` | Host, OS, cores, uptime, memory, swap, CPU times (total and per core), this process's memory and CPU. Linux and Windows; elsewhere false with only cores set. A few times a second at most. |
-| `ek_stats_t ek_stats(e)` | The engine's numbers for the last frame: `game_ms`, `ui_ms`, `ui_boxes`, `sprites`, `batches`, `meshes`, `meshes_drawn`, `draws3d`, `render_ms`, `prepare3d_ms`, `lanes`. |
+| `ek_stats_t ek_stats(e)` | The engine's numbers for the last frame: `game_ms`, `ui_ms`, `ui_boxes`, `sprites`, `batches`, `meshes`, `meshes_drawn`, `draws3d`, `render_ms`, `prepare3d_ms`, `lanes`, `gpu_ms` (the GPU's time in a recent frame's passes and compute dispatches; 0 where it can't be timed), `scale3d` (the 3D render scale this frame), `splats` (drawn), `acquire_ms` (waiting for the window's next image), `ran_ms` (how long lane 0 ran on a core; 0: unknown). |
 
 ### The canvas and the window
 
@@ -335,6 +337,9 @@ Outside game time: replays see today's values. Show them, don't simulate with th
 | `bool ek_monitors_changed(e)` | This frame: plugged, unplugged or rearranged. |
 | `u32 ek_window_monitor(e)` | The monitor holding most of the window. Lane 0. |
 | `bool ek_open_url(e, url)` | Opens http, https or mailto links in the default program. Lane 0. |
+| `u32 ek_arg_count(e)` | Command-line arguments after the program name (0 on the web). |
+| `sp_str_t ek_arg(e, index)` | One of them; empty past the end. |
+| `sp_str_t ek_env(e, name)` | An environment variable (the web: the URL query's); empty when unset. Read at start. Lane 0. |
 | `bool ek_offer_file(e, name, data, size)` | Web: the browser downloads the file. False on desktop (write it with `ek_fs_write`). |
 
 ### Screenshots and video capture
@@ -367,6 +372,8 @@ a tap inside one frame reads as both. Keys are physical positions named after th
 | `void ek_text_input_start(e, ek_rect_t field)` | Turns text input on (it starts on), with the field's rect for the IME's candidate window. |
 | `void ek_text_input_stop(e)` | Off where nothing takes text: no IME latency, phones hide their keyboard. |
 | `bool ek_text_input_active(e)` | |
+| `sp_str_t ek_clipboard_get(e, arena)` | The system clipboard's text, copied into arena (empty: none). A replay has its own, empty at first. |
+| `void ek_clipboard_set(e, sp_str_t text)` | Puts text on the clipboard. |
 
 ### Mouse and cursor
 
@@ -398,6 +405,22 @@ and Cross on PlayStation.
 | `void ek_pad_rumble(e, slot, low, high, seconds)` | Heavy and buzzy motors 0..1, for seconds of game time (0: until the next call). Lane 0. |
 | `void ek_pad_light(e, slot, color)` | The pad's light bar, where it has one. |
 
+### Actions (bindings)
+
+What the player means instead of which button does it. An `ek_actions_t` is a value in your state (zeroed is fine): up to
+64 numbered actions, 6 bindings each. `pad` 0 hears every gamepad, n only slot n - 1: two maps make two players.
+
+| Declaration | Notes |
+| ----------- | ----- |
+| `void ek_actions_update(e, ek_actions_t *map)` | Once a frame, before asking. |
+| `sp_str_t ek_bind_label(e, arena, ek_bind_t bind)` | "Space", "Cross", "Left mouse": for prompts and settings, in the player's layout and pad. Lane 0. |
+| `ek_bind_key(key)` / `ek_bind_mouse` / `ek_bind_pad` / `ek_bind_axis(axis, sign)` / `ek_bind_wheel(horizontal, sign)` | What can be bound. |
+| `bool ek_action_bind(map, action, bind)` / `ek_action_unbind` / `ek_action_clear(map, action)` / `u32 ek_action_find(map, bind)` | `find`: who has it already, or `EK_ACTIONS_MAX`. |
+| `bool ek_action_down(map, action)` / `ek_action_pressed` / `ek_action_released` | |
+| `f32 ek_action_value(map, action)` / `ek_vec2_t ek_action_vec2(map, left, right, up, down)` | 0..1; a direction of length up to 1, +y down. |
+| `bool ek_bind_capture(ek_input(e), &bind)` | Rebinding: what the player just pressed. |
+| `sp_str_t ek_actions_write(arena, map, names, count)` / `u32 ek_actions_read(map, text, names, count)` | Bindings as text, for a save. |
+
 ### Dropped files
 
 | Declaration | What it does |
@@ -405,7 +428,8 @@ and Cross on PlayStation.
 | `u32 ek_dropped_count(e)` | Files dropped on the window this frame. |
 | `sp_str_t ek_dropped_path(e, index)` | Its path (desktop) or name (web). |
 | `ek_vec2_t ek_dropped_pos(e, index)` | Where it landed, draw coordinates. |
-| `bool ek_dropped_read(e, index, arena, sp_mem_slice_t *out)` | Its bytes, into the arena. |
+| `u64 ek_dropped_size(e, index)` | Its size in bytes (0: unknown): check it before reading. |
+| `bool ek_dropped_read(e, index, arena, sp_mem_slice_t *out)` | Its bytes, into the arena. Web pages don't read files over 256 MB. |
 
 ### Raw input
 
@@ -426,6 +450,8 @@ everywhere; `ek_path_*` (`base/ek_path.h`) splits and joins them.
 | `void ek_save_set_app(e, org, app)` | Saves go to `<org>/<app>` under the OS's data folder. Before the first save request. |
 | `ek_request_t ek_save_write(e, name, data, size)` | Writes a save in the background, atomically (a crash leaves the old or the new one). Copies `data` now. |
 | `ek_request_t ek_save_read(e, name)` | `EK_ERR_NOT_FOUND` when there is none. |
+| `ek_request_t ek_save_write_value(e, name, type, value, version)` | Saves a struct described with `EK_REFLECT`: `ek_save_write_value(e, "progress", EK_TYPE(progress_t), &p, 1)`. Newer builds read it whatever fields changed since. |
+| `ek_err_t ek_request_take_value(e, r, type, value, u32 *version)` | Takes a read of such a save. `value` changes only on `EK_OK`; fields the save hasn't got keep what they had. `version` may be `NULL`. |
 | `ek_request_t ek_save_delete(e, name)` | |
 | `ek_request_t ek_save_list(e)` | Take the result with `ek_request_take_list`. |
 | `ek_request_t ek_data_request(e, path)` | Packaged data, read in the background. |
@@ -440,13 +466,47 @@ everywhere; `ek_path_*` (`base/ek_path.h`) splits and joins them.
 | `ek_err_t ek_fs_delete(e, path)` | A file or an empty directory. |
 | `ek_err_t ek_fs_rename(e, from, to)` / `ek_fs_copy(e, from, to)` | |
 | `ek_err_t ek_fs_make_dir(e, path)` | And its parents. |
-| `ek_err_t ek_fs_info(e, path, ek_file_info_t *out)` | Size, time, whether it is a directory. |
+| `ek_err_t ek_fs_info(e, path, ek_file_info_t *out)` | Size, time, whether it is a directory, symlink or hidden, and POSIX mode. |
 | `ek_err_t ek_fs_list(e, arena, dir, ek_file_info_t **out, u32 *count)` | |
 | `ek_err_t ek_fs_working_dir(e, arena, sp_str_t *out)` | |
 | `ek_err_t ek_fs_known_dir(e, arena, dir, sp_str_t *out)` | The user's folders: `EK_DIR_HOME`, `_DESKTOP`, `_DOCUMENTS`, `_DOWNLOADS`, `_MUSIC`, `_PICTURES`, `_VIDEOS` (not created: `ek_fs_make_dir` before writing). |
+| `bool ek_fs_open(e, path)` | Opens a local file or folder in the OS's default program. Lane 0. |
+| `bool ek_fs_open_terminal(e, dir)` | Opens a desktop terminal emulator in `dir`. Lane 0. |
+| `ek_err_t ek_fs_trash(e, path)` | Moves a file or directory to the OS trash (XDG Trash on Linux, Recycle Bin on Windows). |
+| `ek_err_t ek_fs_volumes(e, arena, ek_volume_info_t **out, u32 *count)` | Mounted user volumes with mount path, label, total and available bytes. |
 
 Save names are plain file names (no folders, no leading dot). Up to 64 requests run at once; a request that can't
 start returns the null request with status `FAILED`.
+
+### Networking
+
+Connections between copies of a game, carrying whole messages (1 to `EK_NET_MESSAGE_MAX`, 16 KB) in order over TCP.
+One copy hosts; the others join with its code, which carries its addresses, port and a secret: the host lets in only
+those who hold it. Desktop (Linux, Windows); on the web `ek_net_supported` is false. Lane 0, nothing blocks.
+Sample `30_network`.
+
+| Call | What it does |
+| ---- | ------------ |
+| `bool ek_net_supported(e)` | Whether this platform can open sockets. |
+| `u16 ek_net_host(e, port)` | Listens on every address of this machine (port 0: the system picks), with a new secret from the OS's secure generator. Returns the port, 0 when it can't. |
+| `void ek_net_host_stop(e)` | Stops listening; connections already made stay open. |
+| `ek_net_code_t ek_net_host_code(e)` | The code that leads others here: this machine's addresses (home network first), the port, the secret. |
+| `ek_connection_h ek_net_accept(e)` | The next player let in (they showed the secret), or the null handle. |
+| `ek_connection_h ek_net_join(e, const ek_net_code_t *code)` | Starts joining: every address in the code at once, the first to answer wins. |
+| `ek_connection_state_t ek_net_state(e, c)` | `EK_CONNECTION_NONE`, `_CONNECTING`, `_OPEN`, `_CLOSED` (the other end left or was unreachable: close the handle). |
+| `bool ek_net_send(e, c, msg, len)` | Queues a message (copied); false when not open or its 64 KB queue is full. |
+| `u32 ek_net_receive(e, c, out, cap)` | The next whole message's length, 0 when none has come. |
+| `ek_net_addr_t ek_net_peer(e, c)` | The other end's address. |
+| `void ek_net_set_protocol(e, u64)` | What this build speaks: `ek_type_hash` of its messages' types, or a version number. A joiner with another one is turned away. Before hosting or joining. |
+| `bool ek_net_wrong_protocol(e, c)` | Why a join ended closed: the host is another version. |
+| `bool ek_net_send_value(e, c, kind, type, value, sent)` | A struct described with `EK_REFLECT` as a message: the byte `kind`, then the value. `sent` is your copy of what the other end has (zero at first): only the changes go, nothing when there are none. `NULL` sends all of it. |
+| `bool ek_net_read_value(msg, len, type, value)` | Reads one into the value you keep; false for anything else, and `value` is untouched. |
+| `void ek_net_close(e, c)` | Closes and frees the handle. |
+
+From `ek/net/ek_net.h` (pure, any lane): `ek_net_code_write(code, text)` and `ek_net_code_read(text, &code)` (Crockford
+base32 in groups of four with a check character; reading forgives case, spaces, and o/i/l for 0/1, and tells a typo
+from text that isn't a code), `ek_net_addr_parse`, `ek_net_addr_format`, `ek_net_addr_kind` (private, shared CGNAT,
+global...), and `ek_net_stream_t` (the framing, for tests and other transports).
 
 ### Audio
 
@@ -466,6 +526,9 @@ Formats: WAV, QOA, Ogg Vorbis and MP3. Loading decodes the whole sound; streamed
 | `sp_mem_slice_t ek_audio_encode(e, arena, frames, count, channels, rate, how)` | The same from your own samples. |
 | `ek_voice_t ek_sound_play(e, sound)` | Fire and forget is fine. 0 when too many play. |
 | `ek_voice_t ek_sound_play_pro(e, sound, const ek_play_t *)` | `volume`, `pan`, `pitch`, `loop`, `paused`, `bus`, `start`, `fade_in`, `loop_start`/`loop_end`, `at` (an exact `ek_audio_clock` frame), `priority`. |
+| `void ek_listener_set(e, const ek_listener_t *)` | Where the player hears from (`position`, `forward`, `up`, `velocity`): every frame it moves. |
+| `ek_voice_t ek_sound_play_at(e, sound, position)` | A sound in the world, heard to 50 units. |
+| `void ek_voice_set_spatial(e, voice, const ek_spatial_t *)` | Moving sounds: every frame. `ek_play_t.spatial` starts one (`full_distance`, `range`, `falloff`: in 2D, pixels). |
 | `void ek_voice_stop(e, voice)` / `ek_voice_pause` / `ek_voice_resume` | Changes ramp over a few milliseconds: no clicks. |
 | `void ek_voice_set_volume(e, voice, volume)` | |
 | `void ek_voice_fade(e, voice, volume, seconds)` | |
@@ -520,6 +583,7 @@ Textures load from packaged data: PNG, JPEG, BMP, TGA, GIF (first frame), PSD, P
 | `ek_request_status_t ek_readback_status(e, r)` | |
 | `bool ek_readback_take(e, r, arena, ek_image_t *out)` | Once `DONE`. |
 | `void ek_readback_free(e, r)` | |
+| `bool ek_readback_take_bytes(e, r, arena, sp_mem_slice_t *out)` | A buffer's readback (`ek_buffer_read`): its bytes, once `DONE`. |
 | `void ek_image_fill_shape(scratch, target, shape, position, paint)` | A vector shape filled into an image. |
 | `void ek_image_stroke_shape(scratch, target, shape, position, width, paint)` | Its outline. |
 | `bool ek_image_draw_text(e, scratch, target, text, position, style, paint)` | Text drawn into an image. |
@@ -589,6 +653,10 @@ Tinted (`EK_WHITE`: as they are). `src` is in texture pixels; a negative width o
 | `void ek_draw_texture(e, texture, position, tint)` | At its own size. |
 | `void ek_draw_texture_rect(e, texture, src, dst, tint)` | Part of it into a rect: sprite sheets. |
 | `void ek_draw_texture_pro(e, texture, src, dst, origin, rotation, tint)` | `dst.x, dst.y` place `origin` (a point in dst's pixels); turns about it. |
+| `void ek_draw_sprite(e, texture, const ek_sheet_t *, cell, position, scale, rotation, tint)` | A cell of a sprite sheet, centred; a negative width mirrors it. |
+| `void ek_draw_tilemap(e, texture, const ek_sheet_t *, const ek_tilemap_t *, view, tint)` | The tiles in `view` (`ek_camera2d_bounds`); zero: all. |
+| `void ek_draw_particles(e, particles, emitter, texture, sheet)` / `ek_draw_particles_3d` | Texture 0: discs (2D only). `_3d`: billboards, inside a 3D view. |
+| `void ek_draw_trail(e, const ek_trail_t *, life, width, color, color_end)` | A ribbon through its points, narrowing to the tail. |
 | `void ek_draw_nine_patch(e, texture, margin, dst, tint)` | Corners keep their size while edges and middle stretch: panels, speech bubbles. |
 | `void ek_draw_nine_patch_pro(e, texture, const ek_nine_patch_t *, dst, tint)` | Per-side margins, `src`, `scale`, `tile`, `hollow`. |
 
@@ -666,6 +734,24 @@ A view says where the following draws go and through which camera, until `ek_vie
 | `EK_CAMERA(e, &camera2d) { }` | Draws through a 2D camera (`ek_camera2d_t`: `target`, `offset`, `rotation`, `zoom`). |
 | `EK_CAMERA_3D(e, &camera3d) { }` | A 3D scene through this camera. |
 
+### Shaders (post effects)
+
+A game's own fragment program for texture draws: palettes, outlines, distortions, CRT looks. Write a `.bento` file
+beside your `main.c` with a fragment entry `effect_fs` that imports `ek_sprite_shared`; the builder compiles it into
+your data (`ek/shaders/ek_sprite_shared.bento` shows the input struct to declare and its helpers: the draw's texture,
+its size, your params). Inside `EK_SHADER`, texture draws go through it after the engine's vertex program, so
+cameras, layers, blends and order work as usual. A post effect: draw a view into a render target, then draw that
+target over the screen inside `EK_SHADER` (sample 31 does pixel art this way). Load and unload on lane 0 outside
+`ek_draw_begin`/`end`.
+
+| Declaration | What it does |
+| ----------- | ------------ |
+| `ek_shader_t ek_shader_load(e, name)` | `data/<name>.spv` (Vulkan; its bindless build where textures are bindless) or `.wgsl`. 0 and a log on failure. |
+| `void ek_shader_unload(e, shader)` | |
+| `u32 ek_shader_params(e, params, size)` | Copies up to 4 KB into this frame's memory for the program to read; `UINT32_MAX` when there's no room. |
+| `ek_shader_use_t ek_draw_shader(e, use)` | Texture draws through `use.shader` with `use.params`; returns the one before. Any lane. |
+| `EK_SHADER(e, shader, &params, size) { }` | The two above around a block. |
+
 ### 3D
 
 Right-handed, +Y up, cameras look down -Z (glTF's convention); angles in degrees. A view with a 3D camera is a
@@ -686,11 +772,38 @@ after it (a HUD) goes over it. Meshes draw lit (metallic-roughness materials), w
 #### Scenes and environments
 
 `ek_scene3d_t` (in `ek_view_t.scene`; zeroed is fine): `ambient_sky`, `ambient_ground`, `exposure`,
-`shadow_distance`, `shadow_size`, `shadow_cascades`, `no_msaa`, `render_scale`, `environment`,
-`environment_intensity`, `sky` (draw the environment as the background), `sky_blur`. Up to 8 3D views a frame.
+`shadow_distance`, `shadow_size`, `shadow_cascades`, `shadow_softness` (soft sun shadows: their edges blurred over
+about this many world units, 16 taps; 0: hard), `no_msaa`, `render_scale`, `quality`, `environment`,
+`environment_intensity`, `sky` (draw the environment as the background), `sky_blur`, `bloom` (glow round what is
+brighter than `bloom_threshold`, 0 counting as 1: 0 none, 0.5 to 1 soft, 4 at most), `vignette` (0 to 1: the
+image darker towards its edges), `grade` (an sRGB colour multiplied into the tonemapped image; zero: none),
+`outline` (ink lines on silhouettes and creases, in pixels; 0 none) with `outline_color` (sRGB, alpha the opacity;
+zero: a warm near-black), `contact_shadows` (0 to 1: short shadows found on the image where objects meet, towards
+the shadowing directional light) with `contact_length` (world units, 0 counting as 0.5). Ink costs one more pass of
+the opaque meshes and a full-screen pass when either is on. `occlusion` (corners and the ground under things darken: 0
+none, 1 what the geometry says, up to 4) with `occlusion_radius` (world units, 0 counting as 0.5) shares that pass and
+adds two full-screen ones; scene programs are left out. `depth` keeps the normals and depth for `ek_scene_depth`. `fog` (haze thickening with distance and thinning with
+height, over meshes, scene programs and the sky: how thick at `fog_base` per world unit, 0.002 a hazy distance, 0.05
+a mist) with `fog_height` (it thins by e every this many units up; 0 counting as 30), `fog_base`, `fog_color` (sRGB;
+zero: the sky near the horizon), `fog_sun` (0 to 1: the haze glows towards the sun) and `fog_max` (the most it hides;
+0 counting as 1). Up to 8 3D views a frame.
+
+`ek_quality_t quality` fills the fields left at zero; fields the game sets win (`no_msaa` turns MSAA off whatever
+the quality, a `render_scale` fixes the scale):
+
+| Quality | MSAA | Sun shadows | Render scale |
+| ------- | ---- | ----------- | ------------ |
+| `EK_QUALITY_HIGH` | 4x | 4 cascades of 1024 | 1 |
+| `EK_QUALITY_MEDIUM` | off | 3 cascades of 1024 | dynamic, 0.5 to 1 |
+| `EK_QUALITY_LOW` | off | 2 cascades of 512 | dynamic, 0.5 to 1 |
+| `EK_QUALITY_AUTO` (zero) | high on a discrete GPU, medium on an integrated one and on the web | | |
+
+Dynamic resolution renders the 3D image smaller when the GPU's frame time (`ek_stats().gpu_ms`) runs past the
+frame's budget (the frame target, else 60 Hz) and back up when there is room, in sixteenths. Replays hold it at 1.
 
 | Declaration | What it does |
 | ----------- | ------------ |
+| `ek_texture_t ek_scene_depth(e)` | Normals (xyz) and view depth (w) of the last 3D view that asked (`ek_scene3d_t.depth`), for your own 2D shaders: after the view, in the same frame (sample 18's `scan.bento`). |
 | `ek_environment_t ek_environment_sky(e, const ek_sky_t *)` | Image-based lighting from a procedural sky (`sun_direction`, colours, intensity, size). Baked once. Lane 0. |
 | `ek_environment_t ek_environment_load(e, path)` | From an equirect `.hdr` photo (Poly Haven's HDRIs). |
 | `void ek_environment_unload(e, environment)` | |
@@ -717,7 +830,7 @@ every frame). Detail arguments of 0 take a default.
 | `ek_mesh_t ek_mesh_create(e, const ek_mesh_data_t *)` | Positions, optional normals (else smooth ones), uvs, colours, indices (`render/ek_mesh.h`). |
 | `ek_mesh_cube(e, w, h, d)`, `ek_mesh_plane(e, w, d, xdiv, zdiv)`, `ek_mesh_sphere(e, radius, rings, slices)`, `ek_mesh_cylinder(e, radius, height, slices)`, `ek_mesh_cone(e, radius, height, slices)`, `ek_mesh_torus(e, radius, tube, rings, sides)`, `ek_mesh_capsule(e, radius, height, rings, slices)`, `ek_mesh_disk(e, radius, sides)`, `ek_mesh_triangle(e, a, b, c)` | Procedural shapes, centred on the origin. |
 | `ek_aabb_t ek_mesh_bounds(e, mesh)` | |
-| `bool ek_mesh_update(e, mesh, data)` | |
+| `bool ek_mesh_update(e, mesh, data)` | new vertices, same count; every frame is fine (in `ek_game_frame` it uploads through the frame and never waits) |
 | `void ek_mesh_unload(e, mesh)` | |
 | `ek_shape_t ek_shape_from_mesh(arena, mesh_data, mvp, viewport)` | A mesh's silhouette as a 2D shape (3D-to-2D morphs). |
 | `ek_mesh_data_t ek_mesh_data_from_shape(arena, shape, world_scale, depth)` | A 2D shape (text and formulas too) triangulated and extruded. |
@@ -758,6 +871,69 @@ skins or animations yet.
 | `void ek_draw_model(e, model, transform)` | |
 | `void ek_draw_model_pro(e, model, transform, tint, flags)` | |
 
+#### Splats
+
+Clouds of small discs (surfels) drawn after a scene's opaque meshes, back to front among themselves and blended, lit
+by its ambient light and first 16 lights (no shadows). Crisp discs or soft Gaussians; light in steps for a toon look.
+The GPU projects and sorts them with compute shaders (`EK_SPLAT_SORT=cpu`: the lanes sort them). Make on lane 0
+outside `ek_draw_begin`/`end`; draw on lane 0 inside a 3D view. 2^21 splats across all clouds.
+
+| Declaration | What it does |
+| ----------- | ------------ |
+| `ek_splat_t` | `position`, `radius`, `normal`, `color` (straight alpha). |
+| `ek_splat_style_t` | `scale` (radius times), `opacity`, `thickness` (depth against radius, 0.45), `bands` (light steps; 0 smooth), `soft`, `unlit`. Zeroed: crisp, lit, as made. |
+| `ek_splats_t ek_splats_create(e, splats, count)` | |
+| `u32 ek_splats_from_model(e, path, spacing, arena, &out)` | A cooked model as splats in `arena`: a disc per grid cell its surfaces pass through, with their mean colour and normal; the same on any lane count. |
+| `ek_splats_t ek_splats_load(e, path, spacing)` | The two above. |
+| `void ek_splats_destroy(e, splats)` / `u32 ek_splats_count(e, splats)` | |
+| `void ek_draw_splats(e, splats, transform)` / `ek_draw_splats_pro(e, splats, transform, &style)` | |
+
+#### Scene programs
+
+A game's own geometry in a 3D scene, made by its vertex program from nothing but an index (grass, foliage, water,
+terrain) and lit like the meshes. Write a `.bento` beside your `main.c` with entry points `scene_vs` and `scene_fs`
+(and `shadow_vs` to cast shadows) that imports `ek_scene_shared` (`ek/shaders/ek_scene_shared.bento`: the bindings
+to declare, the scene's uniform, `ek_scene_shared::shade` for the scene's lights, shadows and environment,
+`ek_scene_shared::fog`). Drawn after the opaque meshes, depth tested and written, with the scene's MSAA. Each draw is
+`vertices` x `instances` with its params (copied into the frame, at most 64 KB, after the draw's header in the
+program's `storage(0)`), up to 4 game buffers (`storage(4)` to `(7)`) and 4 textures. Load and unload on lane 0
+outside `ek_draw_begin`/`end`; draw on lane 0 inside a 3D view, 64 draws a scene. Not in the ink pass yet. Sample
+32 draws a field of grass and its ground this way.
+
+| Declaration | What it does |
+| ----------- | ------------ |
+| `ek_shader3d_t` | A scene program. |
+| `ek_buffer_t` | Data on the GPU your programs read (heights, instance data). |
+| `EK_SHADER3D_CULL_BACK` | Back faces (clockwise) aren't drawn; by default both are. |
+| `ek_shader3d_draw_t` | `vertices` (a draw's, or its indices' count), `instances` (0 counts as 1), `indices` (a buffer of u32 indices, the same for each instance; 0: none), `params`, `params_size`, `buffers[4]`, `textures[4]` (0: white), `bounds` (world; culls against the camera and each shadow view; all zero: never culled), `flags` (`EK_MESH_NO_SHADOW`, `EK_SHADER3D_CULL_BACK`), `shadow_distance` (casts only into the sun's cascades that start nearer than this; 0: all: small things are lost in far cascades' big texels). |
+| `ek_shader3d_t ek_shader3d_load(e, name)` | `data/<name>.spv` (its bindless build where textures are bindless) or `.wgsl`. 0 and a log on failure. |
+| `void ek_shader3d_unload(e, shader)` | |
+| `void ek_draw_shader3d(e, shader, &draw)` | |
+| `ek_buffer_t ek_buffer_create(e, data, size)` | `data` NULL: zeros. 0 and a log on failure. |
+| `bool ek_buffer_update(e, buffer, offset, data, size)` | Inside a frame it goes through the frame's memory (no wait) and lands before the frame's draws. |
+| `void ek_buffer_unload(e, buffer)` | |
+| `ek_readback_t ek_buffer_read(e, buffer, offset, size)` | Bytes of a buffer (offset and size multiples of 4) as this frame's dispatches and draws leave them: `ek_readback_status`, then `ek_readback_take_bytes` a few frames later. Lane 0; `{0}` when all 8 readbacks are in use or the range is outside the buffer. |
+| `void ek_shader_set_buffers(e, shader, buffers[4])` | The game buffers a 2D shader (`ek_shader_load`) reads at `storage(4)` to `(7)` in every draw it makes, from the next `ek_draw_end` on (NULL: none). Lane 0; they hold until set again. |
+
+#### Compute programs
+
+A game's own work on the GPU (simulations, particles, culling) over game buffers: a `.bento` beside the game's
+`main.c` with `[[stage(.Compute)]]` entries. Each dispatch sees its params as `constant(0)` (a std140 struct, at
+most 4 KB, zeros past what was given) and its buffers at `storage(4)` to `(7)`, read and written. Dispatches go into
+the frame's GPU commands as they are made and run before its draws, in order, each seeing what the ones before it
+wrote; draws (`ek_shader_set_buffers`, scene programs) see the last ones. Load and unload on lane 0 outside
+`ek_draw_begin`/`end`; dispatch on lane 0 between them. Sample 33.
+
+| Declaration | What it does |
+| ----------- | ------------ |
+| `ek_compute_t` | One compute entry point. |
+| `ek_compute_dispatch_t` | `groups[3]` (workgroups along x, y and z; 0 counts as 1), `params`, `params_size` (at most 4096), `buffers[4]` (0: none), `zone` (1 to 31: timed under that number; 0: only in `gpu_ms`), `indirect` and `indirect_at` (a buffer, not one of `buffers`, whose three u32s from that word an earlier dispatch wrote: the GPU reads `groups` there). |
+| `ek_compute_t ek_compute_load(e, name, entry)` | Entry `entry` of `data/<name>.spv` or `.wgsl` (load a module's entries one by one). 0 and a log on failure. |
+| `void ek_compute_unload(e, program)` | |
+| `bool ek_compute_dispatch(e, program, &dispatch)` | False when it didn't run: no frame on the GPU this time (it skipped one), the program or a buffer is gone, params too big. |
+| `f32 ek_compute_zone_ms(e, zone)` | Profiling: the GPU's milliseconds in one zone's dispatches, in the frame `ek_stats().gpu_ms` is of (a few frames back); 0 where it can't be timed. Zones are the game's own numbers for its stages; a frame times 256 runs of them. `ek_compute_sort` is timed as zone 31. Samples 33's and 34's profilers. |
+| `bool ek_compute_sort(e, pairs, count)` | The engine's GPU sort: `count` u32 pairs (key, value) from the buffer's start, ascending by key then value; `count` a power of two from 512 (pad with `0xFFFFFFFF` pairs). Like a dispatch: lane 0, in a frame, in order. |
+
 #### Debug lines
 
 Unlit lines a fixed number of pixels wide, inside a scene, any lane.
@@ -797,17 +973,18 @@ copied: temporaries are fine. Samples 16, 17, 20 and 21 show nearly all of it.
 
 | Area | Functions |
 | ---- | --------- |
-| Start | `ek_ui(e)` (this frame's UI), `ek_ui_set_scale`, `ek_ui_scale`, `ek_ui_wants_mouse` / `_keyboard` / `_gamepad` (the UI took this input: don't act on it in the game), `ek_ui_set_gamepad_nav`, `ek_ui_cancel_used` |
+| Start | `ek_ui(e)` (this frame's UI), `ek_ui_set_scale`, `ek_ui_scale`, `ek_ui_wants_mouse` / `_keyboard` / `_gamepad` / `_text` (the UI took this input: don't act on it in the game), `ek_ui_set_gamepad_nav`, `ek_ui_set_keyboard_nav` (off: Tab and the arrows stay the game's), `ek_ui_set_keyboard_exclusive` (menus with no game under them), `ek_ui_nav_enter` (a screen opened: focus its first stop), `ek_ui_nav_input`, `ek_ui_cancel_used` |
 | Look | `ek_ui_theme_dark`, `ek_ui_theme_light`, `ek_ui_set_theme`, `ek_ui_theme`, `ek_ui_theme_push` / `_pop` (`EK_UI_THEME(ui, &theme) { }`), the theme's `skin` (an `ek_ui_skin_fn` that may draw any box kind itself), `ek_ui_draw_default`, `ek_ui_mix`, `ek_ui_tone_color` |
 | Boxes and layout | `ek_ui_box_begin` / `_end` (`EK_UI_BOX`, `EK_UI_ROW`, `EK_UI_COLUMN`), sizes `EK_UI_FIT`, `EK_UI_GROW`, `EK_UI_FIXED(px)`, `EK_UI_PERCENT(p)`, padding `EK_UI_PAD`, `EK_UI_PAD_XY`; `ek_ui_text_box`, `ek_ui_signal`, `ek_ui_box_state`, `ek_ui_box_desc`, `ek_ui_key`, `ek_ui_last`, `ek_ui_animate`, `ek_ui_scroll_to`, `ek_ui_parent_push` / `_pop` (`EK_UI_PARENT`), `ek_ui_disabled_push` / `_pop` (`EK_UI_DISABLED_IF`), `ek_ui_spacer`, `ek_ui_space`, `ek_ui_separator` |
 | Text | `ek_ui_label`, `ek_ui_labelf`, `ek_ui_label_pro`, `ek_ui_text_weak`, `ek_ui_text_colored`, `ek_ui_heading`, `ek_ui_title`, `ek_ui_latex` |
-| Widgets | `ek_ui_button`, `ek_ui_button_accent`, `ek_ui_button_icon`, `ek_ui_checkbox`, `ek_ui_toggle`, `ek_ui_radio`, `ek_ui_slider`, `ek_ui_drag_f32`, `ek_ui_drag_s32`, `ek_ui_stepper`, `ek_ui_text_field`, `ek_ui_text_area`, `ek_ui_dropdown`, `ek_ui_color`, `ek_ui_segmented` (`_pro`), `ek_ui_chip`, `ek_ui_rating`, `ek_ui_calendar`, `ek_ui_selectable` (`_icon`), `ek_ui_progress`, `ek_ui_progress_ring`, `ek_ui_spinner`, `ek_ui_image`, `ek_ui_icon`, `ek_ui_tooltip` |
+| Widgets | `ek_ui_button`, `ek_ui_button_accent`, `ek_ui_button_icon`, `ek_ui_checkbox`, `ek_ui_toggle`, `ek_ui_radio`, `ek_ui_slider` (`_pro`: the value written your way; `ek_ui_slider_box`: on a box you draw), `ek_ui_drag_f32`, `ek_ui_drag_s32`, `ek_ui_stepper`, `ek_ui_text_field` (its signal's `submitted`: Enter ended the editing), `ek_ui_text_area`, `ek_ui_edit_next`, `ek_ui_copy_text`, `ek_ui_dropdown`, `ek_ui_color`, `ek_ui_segmented` (`_pro`), `ek_ui_chip`, `ek_ui_rating`, `ek_ui_calendar`, `ek_ui_selectable` (`_icon`), `ek_ui_progress`, `ek_ui_progress_ring`, `ek_ui_spinner`, `ek_ui_image`, `ek_ui_icon`, `ek_ui_tooltip` |
 | App controls | `ek_ui_card_begin` / `_end` (`EK_UI_CARD`), `ek_ui_metric`, `ek_ui_badge` (`_pro`), `ek_ui_avatar`, `ek_ui_nav_item`, `ek_ui_alert`, `ek_ui_toast`, `ek_ui_palette_open` + `ek_ui_palette` (a command palette) |
 | Charts | `ek_ui_line_chart`, `ek_ui_bar_chart`, `ek_ui_sparkline`, `ek_ui_donut`, `ek_ui_chart_color` |
 | Structure | `ek_ui_collapsing`, `ek_ui_tree_node` + `ek_ui_tree_signal` + `ek_ui_tree_pop`, `ek_ui_list_begin` / `_end`, `ek_ui_scroll_begin` / `_end`, `ek_ui_tab_bar_begin`, `ek_ui_tab`, `ek_ui_tab_end`, `ek_ui_tab_bar_end`, `ek_ui_form_begin` / `_end` and `ek_ui_form_row_begin` / `_end` (`EK_UI_FORM`, `EK_UI_FORM_ROW`: labels in one column, controls in another) |
+| Inspector | `ek_ui_inspect(ui, key, EK_TYPE(T), &value)`: a form for any struct described with `EK_REFLECT`; true when something changed |
 | Tables | `ek_ui_table_begin` (columns, sorting), `ek_ui_table_sort`, `ek_ui_table_rows` (only the rows in view are built: a million rows is fine), `ek_ui_table_row`, `ek_ui_table_cell`, `ek_ui_table_show_row`, `ek_ui_table_end` |
-| Popups and menus | `ek_ui_popup_open`, `ek_ui_popup_is_open`, `ek_ui_popup_begin` / `_end`, `ek_ui_popup_close`, `ek_ui_context_begin` / `_end` (right-click menus), `ek_ui_modal_begin` / `_end`, `ek_ui_menu_bar_begin` / `_end` (`EK_UI_MENU_BAR`), `ek_ui_menu_begin` / `_end`, `ek_ui_menu_item` |
-| Windows and docking | `ek_ui_window_begin` / `_end` (`EK_UI_WINDOW(ui, "Title", .pos, .width, .height, .resizable, .open, .icon) { }`), `ek_ui_dockspace`, `ek_ui_dockspace_empty`, `ek_ui_dock_window`, `ek_ui_window_show`, `ek_ui_windows_save` / `_load` (the arrangement as text, for a save) |
+| Popups and menus | `ek_ui_popup_open`, `ek_ui_popup_is_open`, `ek_ui_popup_any`, `ek_ui_popup_begin` / `_end`, `ek_ui_popup_close`, `ek_ui_context_begin` / `_end` (right-click menus), `ek_ui_modal_begin` / `_end`, `ek_ui_menu_bar_begin` / `_end` (`EK_UI_MENU_BAR`), `ek_ui_menu_begin` / `_end`, `ek_ui_menu_item` |
+| Windows and docking | `ek_ui_window_begin` / `_end` (`EK_UI_WINDOW(ui, "Title", .pos, .width, .height, .resizable, .no_scroll, .no_padding, .open, .icon) { }`; "name.png###doc3" keys by what follows "###", so the shown title may change), `ek_ui_dockspace`, `ek_ui_dockspace_empty`, `ek_ui_dock_window`, `ek_ui_window_show`, `ek_ui_window_focused`, `ek_ui_windows_save` / `_load` (the arrangement as text, for a save) |
 | Keyboard and focus | `ek_ui_set_keyboard` (the on-screen keyboard for touch and gamepads), `ek_ui_keyboard_open`, `ek_ui_set_focus` |
 | Files | `ek_ui_file_dialog_open`, `ek_ui_file_dialog` (desktop) |
 
@@ -822,11 +999,16 @@ values, and work from any lane.
 | Header | What is in it |
 | ------ | ------------- |
 | `base/ek_base.h` | Integer and float types (`u8`..`u64`, `s32`, `f32`, `f64`, `c8`), `ek_err_t`, `EK_ASSERT`, `EK_LOG`, `EK_MEM_COPY/SET/ZERO`, `ek_mul_ok`, arenas: `ek_arena_create`, `ek_arena_clear`, `EK_PUSH`, `EK_PUSH_ARRAY`, `ek_temp_t`; sp.h's strings (`sp_str_t`, `sp_str_lit`) and formatting (`sp_fmt_*`) |
-| `base/ek_math.h` | Vectors (`ek_vec2_t`, `ek_vec3_t`, `ek_vec4_t`), `ek_rect_t`, `ek_color_t` and colour constants, matrices (`ek_mat4_translate`, `_rotate`, `_scale`, `_mul`, `_look_at`, `_perspective`, `_invert`...), quaternions, transforms, AABBs and rays (`ek_ray_*` hit tests), 2D cameras (`ek_camera2d_t`), splines (`ek_spline_t`), curves, affine transforms, `ek_sinf`/`ek_cosf` and other math that is the same on every platform |
+| `base/ek_math.h` | Vectors (`ek_vec2_t`, `ek_vec3_t`, `ek_vec4_t`), `ek_rect_t`, `ek_color_t` and colour constants, matrices (`ek_mat4_translate`, `_rotate`, `_scale`, `_mul`, `_look_at`, `_perspective`, `_invert`...), quaternions, transforms, AABBs and rays (`ek_ray_*` hit tests), 2D cameras (`ek_camera2d_t`; `ek_camera2d_fit` shows a page laid out at one size whole in any window), splines (`ek_spline_t`), curves, affine transforms, `ek_sinf`/`ek_cosf` and other math that is the same on every platform |
+| `anim/ek_sprite_anim.h` | Sprite sheets (`ek_sheet_cell`), clips and the player that runs them (`ek_sprite_player_play`, `_update`, `_entered` for footsteps and hits). |
+| `anim/ek_particles.h` | Emitters and particle systems (`ek_particles_make`, `_emit`, `_stream`, `_update`), trails (`ek_trail_update`). |
+| `tile/ek_tilemap.h` | Tilemaps: Tiled's words and CSV, `ek_tilemap_move` (a box against solid and one-way tiles), `ek_tilemap_raycast`, autotiling (`ek_autotile_edges`, `ek_autotile_blob`). |
 | `base/ek_lane.h` | `ek_lane_assist(fn, ctx, count)` (spread work over every core), `ek_lane_idx`, `ek_lane_count`, `ek_lane_range`, `ek_lane_sync`, `ek_lane_can_assist`, `ek_scratch_begin`/`ek_temp_end` |
 | `base/ek_random.h` | `ek_rng_t` (PCG32): `ek_rng_seed`, `ek_rng_u32`, `ek_rng_f32`, `ek_rng_range`, `ek_rng_range_f32`, `ek_rng_chance`, `ek_rng_shuffle`, `ek_rng_sample`; stateless `ek_hash_rand(seed, index)`, `ek_hash_rand_f32` for wide code |
 | `base/ek_hash.h`, `base/ek_base64.h`, `base/ek_deflate.h` | `ek_crc32`, `ek_adler32`, `ek_md5`, `ek_sha1`, `ek_sha256` (and streaming `_begin`/`_update`/`_end`), `ek_hex`; base64; DEFLATE, zlib and gzip |
 | `base/ek_path.h` | Pure path helpers: `ek_path_join`, `_parent`, `_name`, `_stem`, `_ext`, `_has_ext`, `_normalize`, `_is_absolute`, `_is_portable_name` |
+| `base/ek_reflect.h` | What a struct is made of, as data. `EK_REFLECT(T, EK_FIELD(type, name, .min, .max, .step, .len, .was, .label, .help, .flags), EK_FIELD_RAW(name))`, `EK_REFLECT_ENUM(T, EK_VALUE(X))`, `EK_TYPE(T)`; `ek_reflect_to_json` / `_from_json`, `_save` / `_load` (bytes any later version reads), `_pack` / `_unpack` (what changed against a base, in few bits), `_convert`; `ek_type_hash`, `ek_type_field`, `ek_type_value_name`. Sample `36_reflect`. |
+| `base/ek_number.h` | `ek_f32_to_text`, `ek_f64_to_text`, `ek_f32_from_text`, `ek_f64_from_text`: decimals that come back bit for bit |
 | `base/ek_sort.h` | Stable radix sorts of 64-bit keys (`ek_sort_bits`), with an optional value moved along |
 | `input/ek_input.h` | `ek_key_t`, `ek_mouse_button_t`, `ek_pad_button_t`, `ek_pad_axis_t`, the input snapshot and event types |
 | `audio/ek_audio.h`, `audio/ek_dsp.h` | `ek_audio_fn_t`, `ek_audio_encode_t`; the DSP kit: oscillators (`ek_osc_next`), noise, envelopes (`ek_adsr_*`), filters (`ek_biquad_*`, `ek_svf_*`), delay lines, `ek_note_hz`, `ek_db_gain`, effect chains (`ek_fx_create`, `ek_fx_set`), the synthesizer (`ek_synth_create`, `ek_synth_set`, `ek_synth_note_on`/`_off`, `ek_synth_bend`, `ek_synth_preset`), `ek_fft`, `ek_spectrum` |
@@ -836,6 +1018,13 @@ values, and work from any lane.
 | `text/latex/ek_latex.h` | The LaTeX parser and layout types (`ek_latex_layout_t`) |
 | `anim/ek_anim.h` | Easings (`ek_ease(EK_EASE_OUT_BACK, t)`, 23 curves), tweens (`ek_tween`, `ek_tween2`, `ek_tween_color`, `ek_tween_arc`) and timelines rebuilt every frame from the time (`ek_timeline`, `_play`, `_wait`, `_together`, `_then`, `_lagged`, `_end`): animations that scrub, replay and capture exactly |
 | `physics/2d/ek_phys2d.h` | 2D rigid-body physics, a port of Box2D, deterministic on any lane count: worlds (`ek_phys2d_world_create`, `_step`), bodies (`ek_phys2d_body_create`, static, kinematic, dynamic; position, rotation, velocity, forces, impulses), shapes (circles, capsules, segments, polygons `ek_phys2d_poly_box`, chains; friction, restitution, density, filters, sensors), joints (distance, revolute, prismatic, wheel, weld, motor, mover, filter, motion lock...), events (contacts, sensors, hits) and queries (ray casts, shape casts, overlaps). Sample 29 has a demo of each |
+
+`ek/ek_extend.h` is not part of `ek.h`: code that records its own GPU passes (a voxel renderer, say) includes it for the
+engine's `ek_gpu_t`, the frame's commands (`ek_extend_cmd`), passes run every frame (`ek_extend_passes_add`) and shaders
+from packaged data. Its shader folders go in the build's `.shaders` list.
+
+Fonts drawn as text (`assets/*.grid`, format in `ek/text/ek_grid_font.h`) are cooked to TrueType: load
+`data/<game>/<name>.ttf`, or `<name>-3.ttf` and `<name>-5.ttf`, the cuts for one and a half and two and a half times the size.
 
 ## Environment variables
 
@@ -851,9 +1040,12 @@ They change how any ek program runs, without rebuilding. On the web, pass them a
 | `EK_QUIT_AFTER` | frame count | quit after that many frames |
 | `EK_PERF` | any value | log fps and per-phase times every 2 seconds |
 | `EK_FPS` | frames per second | a frame target (pacing headless runs, or a slow machine) |
+| `EK_GPU_MOST` | megabytes | refuse buffers and textures past this much GPU memory: what a program does on a small GPU |
 | `EK_VSYNC` | `0` | present immediately (may tear) |
 | `EK_BINDLESS` | `0` | Vulkan: bind textures 8 at a time, as on WebGPU |
-| `EK_PRESENT_WAIT` | `0` | let frames queue as deep as the driver likes |
+| `EK_PRESENT_WAIT` | `0` | let frames queue as deep as the driver (on the web, the browser) likes |
+| `EK_SPLAT_SORT` | `cpu` | splats sorted on the lanes, not by compute shaders (same pixels) |
+| `EK_SPLAT_CHECK` | `1` | sort hashed pairs on the GPU once and compare with the CPU (logs the result) |
 | `EK_SHADER_STATS` | `1` | Vulkan: log the driver's statistics for every pipeline |
 | `EK_SEED` | number | the seed of `ek_rng` / `ek_random` (replays need the recording's) |
 | `EK_RECORD` | path | write every frame's input and dt as an input script |

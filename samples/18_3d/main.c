@@ -14,9 +14,12 @@
 //   left drag   turn round (orbit)    right drag   pan    wheel   zoom
 //   F           fly camera instead (hold right to look, WASD QE, shift faster)
 //   1           shadows on/off        2   the spiral       3   debug lines
-//   4           MSAA on/off           5   the sky (image-based lighting)
+//   4           MSAA allowed / off    5   the sky (image-based lighting)
 //   6           the spiral's size: 2k, 10k, 100k cubes
-//   7           render scale: 1, 0.75, 0.5 of the window (a slow GPU at fullscreen)
+//   7           render scale: the quality's (dynamic on low and medium), 1, 0.75, 0.5
+//   0           quality: auto, low, medium, high (ek_quality_t)
+//   O           ambient occlusion on/off
+//   V           a scan over the scene: our own 2D shader (scan.bento) reading the scene's depth (ek_scene_depth)
 //   P           pause the animation   H   the panel        Esc quit
 //
 // Draws through ek.h only.
@@ -26,8 +29,9 @@
 #define SCENE_SPIRAL_MATS 16u
 static const u32 scene_spiral_sizes[] = { 2000u, 10000u, 100000u };
 static const char *const scene_spiral_names[] = { "2k", "10k", "100k" };
-static const u32 scene_shadow_sizes[] = { 512u, 1024u, 2048u, 4096u };
-static const char *const scene_shadow_names[] = { "512", "1024", "2048", "4096" };
+static const u32 scene_shadow_sizes[] = { 0u, 512u, 1024u, 2048u, 4096u };
+static const char *const scene_shadow_names[] = { "Quality's", "512", "1024", "2048", "4096" };
+static const char *const scene_quality_names[] = { "Auto", "Low", "Medium", "High" };
 static const char *const scene_camera_names[] = { "Orbit", "Fly" };
 static const u32 scene_light_counts[] = { 3u, 16u, 64u, 96u, 192u };
 static const char *const scene_light_names[] = { "3", "16", "64", "96", "192" };
@@ -44,16 +48,19 @@ typedef struct {
 typedef struct {
   ek_camera3d_t camera;
   u32 fly; // 0 orbit, 1 fly
-  bool shadows, spiral, debug, msaa, sky, mipmaps, multi_mat;
+  bool shadows, spiral, debug, msaa, sky, mipmaps, multi_mat, scan;
+  f32 occlusion, occlusion_radius;
+  ek_shader_t scan_shader;
   u32 spiral_size; // index into scene_spiral_sizes
   u32 light_preset; // index into scene_light_counts
   // The panel's knobs.
   bool panel, paused, points, spot;
   f64 time;                 // the animation's clock (stops while paused)
   f32 exposure, env_intensity, sky_blur, shadow_distance, point_intensity;
-  f32 render_scale; // the 3D image against the window: below 1 on a GPU that can't keep up
+  f32 render_scale; // the 3D image against the window: below 1 on a GPU that can't keep up; 0: the quality's
+  u32 quality;      // ek_quality_t
   f32 glass_roughness, glass_ior, glass_transmission;
-  s32 cascades;
+  s32 cascades;     // 0: the quality's
   u32 shadow_size;          // index into scene_shadow_sizes
   f32 sun_azimuth, sun_elevation, sun_intensity; // degrees: round from +X towards +Z, up from the horizon
   ek_color_t sun_color, zenith, horizon, ground;
@@ -94,15 +101,17 @@ void *ek_game_init(ek_t *e) {
   scene_t *s = EK_PUSH(ek_arena(e), scene_t);
   s->camera = (ek_camera3d_t){ .position = { 7.5f, 5.5f, 9.5f }, .target = { 0, 0.8f, 0 }, .fov = 50.0f };
   s->shadows = s->spiral = s->debug = s->msaa = s->sky = s->mipmaps = true;
-  s->render_scale = 1.0f;
+  s->render_scale = 0.0f; // the quality's
   s->panel = s->points = s->spot = true;
   s->exposure = s->env_intensity = 1.0f;
+  s->occlusion_radius = 0.6f;
+  s->scan_shader = ek_shader_load(e, "scan");
   s->glass_roughness = 0.04f;
   s->glass_ior = 1.5f;
   s->glass_transmission = 0.95f;
   s->shadow_distance = 40.0f;
-  s->cascades = 4;
-  s->shadow_size = 1; // 1024
+  s->cascades = 0;    // the quality's
+  s->shadow_size = 0; // the quality's
   s->point_intensity = 3.0f;
   s->sun_azimuth = 38.0f;
   s->sun_elevation = 60.0f;
@@ -228,14 +237,23 @@ static void scene_panel(ek_t *e, ek_ui_t *ui, scene_t *s) {
                sp_fmt_float((f64)st.render_ms));
   ek_ui_labelf(ui, "{} meshes, {} drawn, {} draw calls", sp_fmt_uint(st.meshes), sp_fmt_uint(st.meshes_drawn), sp_fmt_uint(st.draws3d));
   ek_ui_labelf(ui, "3D prepare {:.2} ms on {} lanes", sp_fmt_float((f64)st.prepare3d_ms), sp_fmt_uint(st.lanes));
+  ek_ui_labelf(ui, "GPU {:.2} ms   3D at {:.0}%", sp_fmt_float((f64)st.gpu_ms), sp_fmt_float((f64)st.scale3d * 100.0));
   if (ek_ui_collapsing(ui, sp_str_lit("View"), true)) {
     EK_UI_FORM(ui, "view") {
       ek_ui_dropdown(ui, sp_str_lit("Camera"), scene_camera_names, 2, &s->fly);
       ek_ui_slider(ui, sp_str_lit("Field of view"), &s->camera.fov, 20.0f, 100.0f);
       ek_ui_slider(ui, sp_str_lit("Exposure"), &s->exposure, 0.25f, 4.0f);
-      EK_UI_FORM_ROW(ui, "MSAA 4x") ek_ui_checkbox(ui, sp_str_lit("##msaa"), &s->msaa);
+      ek_ui_dropdown(ui, sp_str_lit("Quality"), scene_quality_names, (u32)EK_ARRAY_COUNT(scene_quality_names), &s->quality);
+      EK_UI_FORM_ROW(ui, "MSAA (quality's)") ek_ui_checkbox(ui, sp_str_lit("##msaa"), &s->msaa);
+      ek_ui_slider(ui, sp_str_lit("Occlusion"), &s->occlusion, 0.0f, 4.0f);
+      ek_ui_slider(ui, sp_str_lit("Its radius"), &s->occlusion_radius, 0.1f, 3.0f);
+      EK_UI_FORM_ROW(ui, "Depth scan") ek_ui_checkbox(ui, sp_str_lit("##scan"), &s->scan);
       EK_UI_FORM_ROW(ui, "Floor mipmaps") ek_ui_checkbox(ui, sp_str_lit("##mipmaps"), &s->mipmaps);
-      ek_ui_slider(ui, sp_str_lit("Render scale"), &s->render_scale, 0.25f, 1.0f);
+      bool dynamic = s->render_scale <= 0.0f;
+      EK_UI_FORM_ROW(ui, "Quality's scale") {
+        if (ek_ui_checkbox(ui, sp_str_lit("##dynamic"), &dynamic).changed) s->render_scale = dynamic ? 0.0f : 1.0f;
+      }
+      if (!dynamic) ek_ui_slider(ui, sp_str_lit("Render scale"), &s->render_scale, 0.25f, 1.0f);
       EK_UI_FORM_ROW(ui, "Debug lines") ek_ui_checkbox(ui, sp_str_lit("##debug"), &s->debug);
       EK_UI_FORM_ROW(ui, "Pause") ek_ui_checkbox(ui, sp_str_lit("##paused"), &s->paused);
       EK_UI_FORM_ROW(ui, "Spiral") {
@@ -253,7 +271,7 @@ static void scene_panel(ek_t *e, ek_ui_t *ui, scene_t *s) {
       s->sky_dirty = s->sky_dirty || moved;
       ek_ui_slider(ui, sp_str_lit("Intensity"), &s->sun_intensity, 0.0f, 5.0f);
       EK_UI_FORM_ROW(ui, "Shadows") ek_ui_checkbox(ui, sp_str_lit("##shadows"), &s->shadows);
-      ek_ui_drag_s32(ui, sp_str_lit("Cascades"), &s->cascades, 0.05f, 1, 4);
+      ek_ui_drag_s32(ui, sp_str_lit("Cascades (0: quality's)"), &s->cascades, 0.05f, 0, 4);
       ek_ui_slider(ui, sp_str_lit("Distance"), &s->shadow_distance, 10.0f, 120.0f);
       ek_ui_dropdown(ui, sp_str_lit("Map size"), scene_shadow_names, (u32)EK_ARRAY_COUNT(scene_shadow_names), &s->shadow_size);
     }
@@ -309,9 +327,14 @@ void ek_game_frame(ek_t *e, void *state) {
     if (ek_key_pressed(e, EK_KEY_4)) s->msaa = !s->msaa;
     if (ek_key_pressed(e, EK_KEY_5)) s->sky = !s->sky;
     if (ek_key_pressed(e, EK_KEY_6)) s->spiral_size = (s->spiral_size + 1u) % (u32)EK_ARRAY_COUNT(scene_spiral_sizes);
-    if (ek_key_pressed(e, EK_KEY_7)) s->render_scale = s->render_scale > 0.8f ? 0.75f : s->render_scale > 0.6f ? 0.5f : 1.0f;
+    if (ek_key_pressed(e, EK_KEY_7)) {
+      s->render_scale = s->render_scale <= 0.0f ? 1.0f : s->render_scale > 0.8f ? 0.75f : s->render_scale > 0.6f ? 0.5f : 0.0f;
+    }
+    if (ek_key_pressed(e, EK_KEY_0)) s->quality = (s->quality + 1u) % (u32)EK_ARRAY_COUNT(scene_quality_names);
     if (ek_key_pressed(e, EK_KEY_8)) s->multi_mat = !s->multi_mat;
     if (ek_key_pressed(e, EK_KEY_9)) s->light_preset = (s->light_preset + 1u) % (u32)EK_ARRAY_COUNT(scene_light_counts);
+    if (ek_key_pressed(e, EK_KEY_O)) s->occlusion = s->occlusion > 0.0f ? 0.0f : 1.0f;
+    if (ek_key_pressed(e, EK_KEY_V)) s->scan = !s->scan;
     if (ek_key_pressed(e, EK_KEY_P)) s->paused = !s->paused;
     if (ek_key_pressed(e, EK_KEY_H)) s->panel = !s->panel;
   }
@@ -338,10 +361,11 @@ void ek_game_frame(ek_t *e, void *state) {
 
   ek_clear(e, EK_COLOR(24, 26, 32, 255));
   ek_scene3d_t look = {
-    .no_msaa = !s->msaa, .render_scale = s->render_scale, .exposure = s->exposure, .shadow_distance = s->shadow_distance, .shadow_cascades = (u32)s->cascades,
+    .quality = (ek_quality_t)s->quality, .no_msaa = !s->msaa, .render_scale = s->render_scale, .exposure = s->exposure, .shadow_distance = s->shadow_distance, .shadow_cascades = (u32)s->cascades,
     .shadow_size = scene_shadow_sizes[s->shadow_size],
     .environment = s->sky ? s->environment : (ek_environment_t){0}, .environment_intensity = EK_MAX(s->env_intensity, 1e-3f),
     .sky = s->sky, .sky_blur = s->sky_blur,
+    .occlusion = s->occlusion, .occlusion_radius = s->occlusion_radius, .depth = s->scan,
   };
   EK_VIEW(e, .camera3d = &s->camera, .scene = &look) {
     ek_light_directional(e, scene_sun_direction(s), s->sun_color, s->sun_intensity, s->shadows);
@@ -401,6 +425,17 @@ void ek_game_frame(ek_t *e, void *state) {
       ek_debug_box(e, b, EK_YELLOW);
       ek_debug_line_pro(e, (ek_vec3_t){ ek_aabb_center(b).x, b.max.y, ek_aabb_center(b).z },
                         (ek_vec3_t){ ek_aabb_center(b).x, b.max.y + 0.8f, ek_aabb_center(b).z }, EK_YELLOW, 3.0f, true);
+    }
+  }
+
+  // The scene's depth in a 2D shader: a ring that sweeps outwards.
+  if (s->scan) {
+    f32 reach = (f32)(time * 0.25 - (f64)(s64)(time * 0.25)) * 30.0f;
+    EK_SHADER(e, s->scan_shader, &reach, sizeof(reach)) {
+      ek_window_t w = ek_window(e);
+      ek_texture_t depth = ek_scene_depth(e); // the 3D image's size, which the render scale changes
+      ek_draw_texture_rect(e, depth, (ek_rect_t){ 0, 0, (f32)ek_texture_width(e, depth), (f32)ek_texture_height(e, depth) },
+                           (ek_rect_t){ 0, 0, (f32)w.width, (f32)w.height }, EK_WHITE);
     }
   }
 

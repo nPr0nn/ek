@@ -197,6 +197,7 @@ static bool ek_build_hot_link_win_dll(ek_build_t *b, ek_build_engine_t *e, const
   ek_build_push_words(b, &args, EK_S("/export:ek_game_init /export:ek_game_frame /export:ek_game_shutdown"));
   if (ek_build_hot_source_has(b, hg->game, EK_S("ek_game_before_reload"))) sp_da_push(args, EK_S("/export:ek_game_before_reload"));
   if (ek_build_hot_source_has(b, hg->game, EK_S("ek_game_after_reload"))) sp_da_push(args, EK_S("/export:ek_game_after_reload"));
+  if (ek_build_hot_source_has(b, hg->game, EK_S("EK_GAME_STATE("))) sp_da_push(args, EK_S("/export:ek_game_state_type"));
   ek_build_push_all(&args, hg->objects);
   sp_da_push(args, e->hot_dll_stub);
   sp_da_push(args, e->host_lib);

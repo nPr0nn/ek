@@ -117,6 +117,7 @@ enum {
   EK_UI_ANIMATE_Y = 1u << 11,
   EK_UI_POP_IN = 1u << 12,        // opens growing from 90% and fading in, with its children (popups, menus, tooltips)
   EK_UI_ELLIPSIS = 1u << 13,      // text: one line that may shrink to nothing, cut with "…" when it doesn't fit
+  EK_UI_NAV_KEEPS_X = 1u << 28,   // left and right adjust it (sliders): navigation doesn't leave sideways
 };
 
 // What a box is, for skins: a skin draws a TAB its own way and leaves the rest.
@@ -198,7 +199,7 @@ typedef struct {
   ek_ui_image_t image;
   ek_ui_kind_t kind;
   ek_cursor_t cursor;             // the mouse's shape over it (EK_CURSOR_ARROW, the default, is 0)
-  ek_ui_draw_fn *draw;            // drawn over the background, under the children (any lane)
+  ek_ui_draw_fn *draw;            // drawn over the background, under the children (any lane); cut to the box with clip
   void *user;
 } ek_ui_box_desc_t;
 
@@ -222,6 +223,7 @@ typedef struct {
   bool right_clicked;
   bool focused;      // has the keyboard (text input) or the navigation focus
   bool changed;      // value widgets: the value changed this frame
+  bool submitted;    // text fields: Enter ended the editing
   ek_vec2_t drag;    // mouse movement this frame while held (pixels)
   ek_vec2_t mouse;   // the mouse relative to the box's top left
 } ek_ui_signal_t;
@@ -243,6 +245,7 @@ typedef struct {
   ek_color_t text, text_weak, text_good, text_bad, text_link, text_warn;
   ek_color_t accent;        // checks, fills, the focused tab's line
   ek_color_t accent_text;   // text on the accent
+  ek_color_t chosen_text;   // the label of what is chosen in a segmented control; all zero: text
   ek_color_t hover;         // the light that hot boxes take (alpha is scaled down)
   ek_color_t focus_border, focus_overlay;
   ek_color_t selection, cursor;
@@ -263,6 +266,7 @@ typedef struct {
   f32 shadow_size;          // windows and popups
   f32 blur;                 // floating panels blur what's under them this many pixels (10); 0: none
   f32 scrollbar_width;
+  f32 wheel_step;           // logical pixels per mouse wheel notch; 0: 48
   f32 animation;            // k in 1 - 2^(-k dt): hover settles in 6.6 / k s (60: 110 ms); 0: instant
   f32 tooltip_delay;        // seconds over a widget before its tooltip opens (0)
   bool no_hot_effects, no_active_effects;
@@ -288,9 +292,25 @@ f32      ek_ui_scale(ek_ui_t *ui); // this frame's: window pixels per logical pi
 bool     ek_ui_wants_mouse(ek_ui_t *ui);
 bool     ek_ui_wants_keyboard(ek_ui_t *ui);
 bool     ek_ui_wants_gamepad(ek_ui_t *ui);
+// True while any box's scroll, hover, press, slide, pop-in or animate value is still moving (don't idle-sleep).
+bool     ek_ui_animating(ek_ui_t *ui);
+bool     ek_ui_wants_text(ek_ui_t *ui); // a text field is being edited (part of ek_ui_wants_keyboard)
+// This frame's EK_UI_NAV_* bits, repeats included and none while text is edited: for screens that move the focus by a
+// rule of their own (ek_ui_set_focus).
+u32      ek_ui_nav_input(ek_ui_t *ui);
 // Gamepad navigation (on by default): the d-pad and left stick move the
 // focus, south presses, east backs out, the shoulders switch tabs.
 void     ek_ui_set_gamepad_nav(ek_ui_t *ui, bool on);
+// Keyboard navigation (on by default): Tab shows the focus ring, then the
+// arrows move it and Enter or Space presses. Off, Tab and the arrows are the
+// game's (popups still take the arrows while open).
+void     ek_ui_set_keyboard_nav(ek_ui_t *ui, bool on);
+// The keyboard is the UI's alone (off by default), for menus with no game under them: the arrows move the focus from the
+// first press on, without Tab before them, Tab leaves text areas, and up and down leave one-line fields.
+void     ek_ui_set_keyboard_exclusive(ek_ui_t *ui, bool on);
+// Call it when a screen opens: once laid out, the focus is on its first stop, or where it was when the screen was last
+// open. A field being edited keeps the focus.
+void     ek_ui_nav_enter(ek_ui_t *ui);
 // Escape (or the pad's east) closed something of the UI's this frame (a popup,
 // the on-screen keyboard, a text field's editing): don't also take it as the game's "back".
 bool     ek_ui_cancel_used(ek_ui_t *ui);
@@ -332,7 +352,8 @@ void           ek_ui_box_end(ek_ui_t *ui);
 #define EK_UI_ROW(ui, ...)    EK_UI_BOX((ui), "", .direction = EK_UI_ROW, .gap = ek_ui_theme(ui)->gap, .align_y = EK_UI_ALIGN_CENTER, __VA_ARGS__)
 #define EK_UI_COLUMN(ui, ...) EK_UI_BOX((ui), "", .direction = EK_UI_COLUMN, .gap = ek_ui_theme(ui)->gap, __VA_ARGS__)
 
-// A box of text (a leaf). key "": unkeyed. Text after "##" in a key isn't shown.
+// A box of text (a leaf). key "": unkeyed. Text after "##" in a key isn't shown; with "###", only what follows is the
+// key, so the shown part may change (a window titled "name.png###doc3").
 ek_ui_box_t   *ek_ui_text_box(ek_ui_t *ui, sp_str_t key, sp_str_t text, const ek_ui_text_style_t *style,
                               const ek_ui_box_desc_t *desc);
 ek_ui_signal_t ek_ui_signal(ek_ui_t *ui, ek_ui_box_t *box);
@@ -371,13 +392,21 @@ ek_ui_signal_t ek_ui_checkbox(ek_ui_t *ui, sp_str_t label, bool *value);
 ek_ui_signal_t ek_ui_toggle(ek_ui_t *ui, sp_str_t label, bool *value);   // a switch
 ek_ui_signal_t ek_ui_radio(ek_ui_t *ui, sp_str_t label, u32 *value, u32 option);
 ek_ui_signal_t ek_ui_slider(ek_ui_t *ui, sp_str_t label, f32 *value, f32 min, f32 max);
-// A number dragged sideways (speed per pixel; min == max: no limits), shift slower.
+// A slider whose value reads as text writes it ("17:14") into out, returning what it wrote; about five letters fit.
+typedef sp_str_t ek_ui_value_text_fn(f32 value, c8 *out, u32 size);
+ek_ui_signal_t ek_ui_slider_pro(ek_ui_t *ui, sp_str_t label, f32 *value, f32 min, f32 max, ek_ui_value_text_fn *says);
+// A slider's input on a box you draw yourself (EK_UI_CLICKABLE, EK_UI_NAV, EK_UI_NAV_KEEPS_X): min at its left edge, max
+// at its right one; keys go by step. Returns the box's signal, `changed` included.
+ek_ui_signal_t ek_ui_slider_box(ek_ui_t *ui, ek_ui_box_t *area, f32 *value, f32 min, f32 max, f32 step);
+// A number dragged sideways (speed per pixel; min == max: no limits), shift slower; a double click types it
+// (Enter or a click away applies, Escape keeps the old value).
 ek_ui_signal_t ek_ui_drag_f32(ek_ui_t *ui, sp_str_t label, f32 *value, f32 speed, f32 min, f32 max);
 ek_ui_signal_t ek_ui_drag_s32(ek_ui_t *ui, sp_str_t label, s32 *value, f32 speed, s32 min, s32 max);
 // One line of editable text in buf (UTF-8, null-terminated, cap bytes with the null).
 ek_ui_signal_t ek_ui_text_field(ek_ui_t *ui, sp_str_t label, c8 *buf, u32 cap);
 // Lines of text that wrap, height logical pixels tall (0: grows with the text).
 ek_ui_signal_t ek_ui_text_area(ek_ui_t *ui, sp_str_t label, c8 *buf, u32 cap, f32 height);
+void           ek_ui_edit_next(ek_ui_t *ui); // the next field or area starts being edited: for a window that opens on it
 void           ek_ui_progress(ek_ui_t *ui, f32 fraction);
 void           ek_ui_separator(ek_ui_t *ui);
 void           ek_ui_spacer(ek_ui_t *ui); // takes the leftover space in its row or column
@@ -471,7 +500,10 @@ void           ek_ui_avatar(ek_ui_t *ui, sp_str_t name, f32 size, ek_ui_tone_t s
 typedef struct {
   bool fill;                  // as wide as its parent, the choices sharing it
   const ek_ui_icon_t *icons;  // one per item, or NULL
+  f32 icon_size;              // 0: the text size
+  bool focus;                 // move the focus to the chosen one: the game changed it itself (a shoulder button, Page Down)
 } ek_ui_segmented_t;
+// *selected past the last one: none is chosen.
 ek_ui_signal_t ek_ui_segmented(ek_ui_t *ui, sp_str_t key, const char *const *items, u32 count, u32 *selected);
 ek_ui_signal_t ek_ui_segmented_pro(ek_ui_t *ui, sp_str_t key, const char *const *items, u32 count, u32 *selected,
                                    const ek_ui_segmented_t *opts);
@@ -545,6 +577,7 @@ typedef struct {
 } ek_ui_popup_t;
 void ek_ui_popup_open(ek_ui_t *ui, sp_str_t key, const ek_ui_popup_t *at);
 bool ek_ui_popup_is_open(ek_ui_t *ui, sp_str_t key);
+bool ek_ui_popup_any(ek_ui_t *ui); // any popup is open
 bool ek_ui_popup_begin(ek_ui_t *ui, sp_str_t key);
 void ek_ui_popup_end(ek_ui_t *ui);
 void ek_ui_popup_close(ek_ui_t *ui); // the innermost open popup (from inside it: itself)
@@ -580,6 +613,12 @@ void ek_ui_form_row_end(ek_ui_t *ui);
 #define EK_UI_FORM(ui, key) for (int EK_SCOPE_VAR(ek_ui_once_) = (ek_ui_form_begin((ui), sp_str_lit(key)), 0); !EK_SCOPE_VAR(ek_ui_once_); EK_SCOPE_VAR(ek_ui_once_) = 1, ek_ui_form_end(ui))
 #define EK_UI_FORM_ROW(ui, label) for (int EK_SCOPE_VAR(ek_ui_once_) = (ek_ui_form_row_begin((ui), sp_str_lit(label)), 0); !EK_SCOPE_VAR(ek_ui_once_); EK_SCOPE_VAR(ek_ui_once_) = 1, ek_ui_form_row_end(ui))
 
+// A form for any struct described with EK_REFLECT (base/ek_reflect.h): sliders between limits, drags, checkboxes,
+// dropdowns for enums, text fields, colours; structs and arrays inside fold. True when something changed value.
+//   ek_ui_inspect(ui, sp_str_lit("player"), EK_TYPE(player_t), &player);
+#define EK_UI_INSPECT_MOST 256u // of an array's elements shown
+bool ek_ui_inspect(ek_ui_t *ui, sp_str_t key, const ek_type_t *type, void *value);
+
 // Tabs: a bar, then the selected tab's content (tab returns true for it).
 typedef struct {
   ek_ui_icon_t icon;
@@ -602,6 +641,7 @@ typedef struct {
   bool resizable;
   bool no_title;
   bool no_scroll;     // content past its height is cut, not scrolled
+  bool no_padding;    // content to its edges, without a gap between children (a canvas, a 3D view)
   bool *open;         // a close button that sets it false (and false: not drawn)
   ek_ui_icon_t icon;  // on its title and its tab when docked
   s32 z;
@@ -629,6 +669,9 @@ void ek_ui_dock_window(ek_ui_t *ui, sp_str_t space, sp_str_t window, sp_str_t be
 // A docked window's tab to the front of its panel, with the focus (it shows from the next frame). False when it isn't
 // docked.
 bool ek_ui_window_show(ek_ui_t *ui, sp_str_t title);
+// Whether the window has the focus: docked, its panel does (a press inside it or its tab); floating, it is the one
+// last pressed.
+bool ek_ui_window_focused(ek_ui_t *ui, sp_str_t title);
 
 // The windows' arrangement as text (docked splits, ratios and tabs; floating
 // places, sizes, collapsed), to keep between runs: save it, write it with
@@ -640,7 +683,8 @@ bool     ek_ui_windows_load(ek_ui_t *ui, sp_str_t text);
 // An on-screen keyboard for text fields: opened when a field is started from
 // a gamepad (or whenever one starts editing: touch screens). The d-pad moves
 // over its keys, south types, west deletes, the shoulders move the caret,
-// east closes it; the mouse and touch press keys too.
+// east closes it; the mouse and touch press keys too. It lies at the lower
+// edge, or at the upper one where the field would be under it.
 typedef enum { EK_UI_KEYBOARD_GAMEPAD = 0, EK_UI_KEYBOARD_ALWAYS, EK_UI_KEYBOARD_NEVER } ek_ui_keyboard_mode_t;
 void ek_ui_set_keyboard(ek_ui_t *ui, ek_ui_keyboard_mode_t mode);
 bool ek_ui_keyboard_open(ek_ui_t *ui);
@@ -761,7 +805,7 @@ void     ek_ui_frame_end(ek_ui_t *ui); // layout; boxes not built this frame are
 struct ek_ui_draw_item {
   ek_ui_box_t *box;
   ek_ui_kind_t kind;
-  ek_rect_t rect, clip;          // pixels; clip: the visible part of the screen for it
+  ek_rect_t rect, clip;          // pixels; clip: the visible part of the screen for it (a clip box's draw: inside it)
   const ek_ui_box_desc_t *desc;  // lengths in pixels
   sp_str_t text;                 // its text, if a text box
   ek_ui_text_style_t text_style; // resolved: font, pixel size, colour
@@ -779,6 +823,7 @@ u32 ek_ui_draw_items(ek_ui_t *ui, const ek_ui_draw_item_t **items);
 // this frame; copied) and takes from it (copy, cut).
 void     ek_ui_set_clipboard_in(ek_ui_t *ui, sp_str_t text);
 sp_str_t ek_ui_clipboard_out(ek_ui_t *ui); // empty when nothing was copied this frame
+void     ek_ui_copy_text(ek_ui_t *ui, sp_str_t text); // puts text on the clipboard, as a field's Ctrl+C does
 // Where an IME's candidate window should go: the caret of the text field
 // being edited (pixels). False when none is.
 bool     ek_ui_ime_rect(ek_ui_t *ui, ek_rect_t *out);

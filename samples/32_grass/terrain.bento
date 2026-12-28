@@ -1,0 +1,207 @@
+// Sample 32's ground: a scene program over the terrain's heights (the same buffer the blades stand on), drawn through
+// an index buffer of the grid's triangles. Under the near grass it is the dark of the field's roots; further off,
+// where blades thin out, it takes the colour of their tops, so the field seems to go on to the hills (GoT's trick).
+import std;
+import ek_shared;
+import ek_scene_shared;
+import grass_shared;
+
+struct Data {
+	[[constant(0)]] scene:   ek_scene_shared::Scene,
+	[[storage(0)]]  draw:    [array; _]u32x4,
+	[[storage(1)]]  frame:   [array; _]f32x4,
+	[[storage(4)]]  heights: [array; _]f32,
+}
+
+struct Maps {
+	[[texture(5)]] env_map:    [texture; 2]f32,
+	[[sampler(5)]] env_smp:    sampler,
+	[[texture(8)]] shadow_map: [texture; 2]f32,
+	[[sampler(8)]] shadow_cmp: sampler,
+}
+
+struct Varyings {
+	[[location(0)]] world:  f32x3,
+	[[location(1)]] normal: f32x3,
+	[[location(2)]] fog:    f32x4, // rgb: fog_inscatter * fog_amount; a: 1 - fog_amount
+}
+
+struct SceneOut {
+	[[position]] position: f32x4,
+	...Varyings,
+}
+
+struct GridVertex {
+	position: f32x3,
+	normal:   f32x3,
+}
+
+fn grid(draw: &storage [array; _]u32x4, heights: &storage [array; _]f32, id: u32) -> GridVertex {
+	let t = grass_shared::pf(draw, 2);
+	let n = grass_shared::pu(draw, 2).w;
+	let x = id % n;
+	let z = id / n;
+	let h = heights[id];
+	// Central differences (one-sided at the edges).
+	let hl = heights[z * n + (x > 0 ? x - 1 : x)];
+	let hr = heights[z * n + (x + 1 < n ? x + 1 : x)];
+	let hd = heights[(z > 0 ? z - 1 : z) * n + x];
+	let hu = heights[(z + 1 < n ? z + 1 : z) * n + x];
+	let sx = ((x > 0 ? 1 : 0) + (x + 1 < n ? 1 : 0)) as f32 * t.z;
+	let sz = ((z > 0 ? 1 : 0) + (z + 1 < n ? 1 : 0)) as f32 * t.z;
+	let normal = std::normalize(f32x3 { -(hr - hl) / sx, 1.0, -(hu - hd) / sz });
+	return { f32x3 { t.x + x as f32 * t.z, h, t.y + z as f32 * t.z }, normal };
+}
+
+fn fog_inscatter_sh(scene: &constant ek_scene_shared::Scene, d: f32x3) -> f32x3 {
+	let c = scene.fog_color.xyz;
+	if scene.fog_color.w < 0.5 {
+		if scene.info2.w != 0 {
+			let p = scene.data[ek_scene_shared::DATA_ENV + 13];
+			let h = std::normalize(f32x3 { d.x, std::max(d.y, 0.06), d.z });
+			c = ek_scene_shared::env_irradiance(scene, ek_scene_shared::DATA_ENV, h) * p.x;
+		} else {
+			c = ek_scene_shared::hemisphere(scene, f32x3 { 0.0, 0.35, 0.0 });
+		}
+	}
+	let g = scene.fog.w;
+	if g > 0.0 {
+		let mu = std::dot(d, scene.fog_sun.xyz);
+		let k = 1.0 + g * g - 2.0 * g * mu;
+		c += scene.fog_light.xyz * ((1.0 - g * g) / std::max(k * std::sqrt(k), 1e-4));
+	}
+	return c;
+}
+
+[[stage(.Vertex)]]
+fn scene_vs(b: Data) -> SceneOut with (vert: std::Vertex) {
+	let v = grid(&b.draw, &b.heights, vert.index as u32);
+	let fog = f32x4 { 0.0, 0.0, 0.0, 1.0 };
+	if b.scene.fog.x > 0.0 {
+		let to = v.position - b.scene.camera.xyz;
+		let dist = std::length(to);
+		let ray = to / std::max(dist, 1e-6);
+		let f = ek_scene_shared::fog_amount(&b.scene, ray, dist);
+		fog = f32x4 { fog_inscatter_sh(&b.scene, ray) * f, 1.0 - f };
+	}
+	return { b.scene.view_proj * f32x4 { v.position, 1.0 }, v.position, v.normal, fog };
+}
+
+struct ShadowOut {
+	[[position]] position: f32x4,
+}
+
+[[stage(.Vertex)]]
+fn shadow_vs(b: Data) -> ShadowOut with (vert: std::Vertex) {
+	let t = grass_shared::pf(&b.draw, 2);
+	let n = grass_shared::pu(&b.draw, 2).w;
+	let id = vert.index as u32;
+	let x = id % n;
+	let z = id / n;
+	let pos = f32x3 { t.x + x as f32 * t.z, b.heights[id], t.y + z as f32 * t.z };
+	return { b.scene.view_proj * f32x4 { pos, 1.0 } };
+}
+
+struct SceneIn {
+	...Data,
+	...Maps,
+	...Varyings,
+}
+
+struct Painted {
+	[[color(0)]] color: f32x4,
+}
+
+// 4-tap PCF shadow lookup for the terrain's orthographic sun cascades: softer than 1-tap, without 16-tap loop bloat.
+fn shadow_terrain(scene: &constant ek_scene_shared::Scene, shadows: [sampled; 2]f32, view: u32, world: f32x3, n: f32x3) -> f32 {
+	let b = scene.info2.y + view * 6;
+	let r0 = scene.data[b];
+	let r1 = scene.data[b + 1];
+	let r2 = scene.data[b + 2];
+	let rect = scene.data[b + 4];
+	let info = scene.data[b + 5];
+	let h = f32x4 { world + n * (info.x * 1.5), 1.0 };
+	let p = f32x3 { std::dot(r0, h), std::dot(r1, h), std::dot(r2, h) };
+	let uv = f32x2 { p.x * 0.5 + 0.5, 0.5 - p.y * 0.5 };
+	let lit = 1.0;
+	if uv.x >= 0.0 && uv.y >= 0.0 && uv.x <= 1.0 && uv.y <= 1.0 && p.z >= 0.0 && p.z <= 1.0 {
+		let texel = scene.atlas.xy;
+		let at = std::clamp(rect.xy + uv * rect.zw, rect.xy + texel * 1.5, rect.xy + rect.zw - texel * 1.5);
+		let o = texel * 0.75;
+		let sum = shadows.compare(at + f32x2 { -o.x, -o.y }, p.z, std::Level { 0.0 })
+		        + shadows.compare(at + f32x2 {  o.x, -o.y }, p.z, std::Level { 0.0 })
+		        + shadows.compare(at + f32x2 { -o.x,  o.y }, p.z, std::Level { 0.0 })
+		        + shadows.compare(at + f32x2 {  o.x,  o.y }, p.z, std::Level { 0.0 });
+		lit = sum * 0.25;
+	}
+	return lit;
+}
+
+[[stage(.Fragment)]]
+fn scene_fs(i: SceneIn) -> Painted with (frag: std::Fragment) {
+	let shadows = ek_scene_shared::shadow_atlas(&i.scene, i.shadow_map, i.shadow_cmp);
+	let p3 = grass_shared::pf(&i.draw, 3);
+	let seed = grass_shared::pu(&i.draw, 4).w;
+	let c_root = grass_shared::pf(&i.draw, 5).xyz;
+	let c_tip = grass_shared::pf(&i.draw, 6).xyz;
+	let c_dry = grass_shared::pf(&i.draw, 7).xyz;
+	let p = i.world.xz;
+	let field = grass_shared::vnoise(p * 0.035, seed ^ 0x2545F491); // the blades' own patches
+	let fine = grass_shared::vnoise(p * 0.7, seed ^ 0x1B873593) * 0.6 + grass_shared::vnoise(p * 3.1, seed ^ 0xCC9E2D51) * 0.4;
+	// Under the blades: their roots' colour, in their shade.
+	let dirt = std::mix(c_root, f32x3 { 0.035, 0.028, 0.016 }, f32x3 { 0.35, 0.35, 0.35 }) * (0.55 + 0.4 * fine);
+	let dry = std::saturate(field * 1.8 - 0.8);
+	let tops = std::mix(std::mix(c_root, c_tip, f32x3 { 0.72, 0.72, 0.72 }), std::mix(c_root, c_dry, f32x3 { 0.72, 0.72, 0.72 }), f32x3 { dry, dry, dry }) * (0.9 + 0.2 * fine);
+	let to_cam = i.scene.camera.xyz - i.world;
+	let dist = std::length(to_cam);
+	let v = to_cam / std::max(dist, 1e-6);
+	let far = std::smoothstep(p3.z * 1.2, p3.w * 0.85, dist);
+	let base = std::mix(dirt, tops, f32x3 { far, far, far });
+	let n = std::normalize(i.normal);
+	let roughness = std::mix(0.95, 0.75, far);
+	let occlusion = std::mix(0.45, 1.0, far);
+	let f0 = f32x3 { 0.033736, 0.033736, 0.033736 };
+
+	let color = f32x3 { 0.0, 0.0, 0.0 };
+	if i.scene.info.x > 0 {
+		let lb = ek_scene_shared::DATA_LIGHTS;
+		let l1 = i.scene.data[lb + 1];
+		let l2 = i.scene.data[lb + 2];
+		let l3 = i.scene.data[lb + 3];
+		let dir = -l1.xyz;
+		let nl = std::dot(n, dir);
+		if nl > 0.0 {
+			let strength = 1.0;
+			let views = (i.scene.info.w & ek_scene_shared::SCENE_SHADOWS) != 0 ? std::float_bits_to_uint(l3.z) : 0;
+			if views != 0 {
+				let depth = std::dot(i.world - i.scene.camera.xyz, i.scene.forward.xyz);
+				if depth < i.scene.atlas.z {
+					let c: u32 = (depth > i.scene.splits.x ? 1 : 0) + (depth > i.scene.splits.y ? 1 : 0)
+					           + (depth > i.scene.splits.z ? 1 : 0);
+					c = std::min(c, i.scene.info2.z - 1);
+					let fade = std::saturate((depth - i.scene.forward.w) / std::max(i.scene.atlas.z - i.scene.forward.w, 1e-4));
+					strength = std::mix(shadow_terrain(&i.scene, shadows, views - 1 + c, i.world, n), 1.0, fade);
+				}
+			}
+			color += ek_scene_shared::brdf(n, v, dir, base, 0.0, roughness, f0, 1.0) * l2.xyz * (strength * ek_scene_shared::PI);
+		}
+	}
+
+	let nv = std::max(std::dot(n, v), 1e-4);
+	let r = std::reflect(-v, n);
+	let diffuse_light: f32x3;
+	let specular_light: f32x3;
+	if i.scene.info2.w != 0 {
+		let p_env = i.scene.data[ek_scene_shared::DATA_ENV + 13];
+		diffuse_light = ek_scene_shared::env_irradiance(&i.scene, ek_scene_shared::DATA_ENV, n) * p_env.x;
+		specular_light = ek_scene_shared::env_irradiance(&i.scene, ek_scene_shared::DATA_ENV, r) * p_env.x;
+	} else {
+		diffuse_light = ek_scene_shared::hemisphere(&i.scene, n);
+		specular_light = ek_scene_shared::hemisphere(&i.scene, r);
+	}
+	let spec_env = ek_scene_shared::env_brdf(f0, roughness, nv);
+	color += diffuse_light * base * occlusion;
+	color += specular_light * spec_env * occlusion;
+	color = color * i.fog.w + i.fog.xyz;
+	return { f32x4 { color, 1.0 } };
+}

@@ -352,8 +352,8 @@ static void ek_phys2d_exec_block(ek_phys2d_solve_ctx_t *ctx, ek_phys_solver_bloc
         u32 local_start = flat - ctx->joint_span_starts[ci];
         u32 span_rem = ctx->joint_span_starts[ci + 1u] - flat;
         u32 n = (end - flat) < span_rem ? (end - flat) : span_rem;
-        ek_phys2d_joint_sim_t *js = w->graph.colors[col_idx].joint_sims.data + local_start;
-        for (u32 k = 0u; k < n; k++) ek_phys2d_joint_prepare(w, &js[k], ctx->h, ctx->inv_h);
+        ek_phys2d_joint_sim_t *js = w->graph.colors[col_idx].joint_sims.data; // null when the colour has none
+        for (u32 k = local_start; k < local_start + n; k++) ek_phys2d_joint_prepare(w, &js[k], ctx->h, ctx->inv_h);
         flat += n;
         ci++;
       }

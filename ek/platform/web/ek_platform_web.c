@@ -45,8 +45,8 @@ EK_WEB_IMPORT(ek_js_key_label) s32 ek_js_key_label(const c8 *code, u32 len, c8 *
 EK_WEB_IMPORT(ek_js_text_input) void ek_js_text_input(u32 on, f32 x, f32 y, f32 width, f32 height);
 EK_WEB_IMPORT(ek_js_open_url) u32 ek_js_open_url(const c8 *url, u32 len);
 EK_WEB_IMPORT(ek_js_offer_file) void ek_js_offer_file(const c8 *name, u32 len, const u8 *data, u32 size);
-EK_WEB_IMPORT(ek_js_drop_size) s32 ek_js_drop_size(const c8 *name, u32 len);
-EK_WEB_IMPORT(ek_js_drop_copy) void ek_js_drop_copy(const c8 *name, u32 len, u8 *dst);
+EK_WEB_IMPORT(ek_js_drop_size) f64 ek_js_drop_size(const c8 *name, u32 len); // -1: there is none
+EK_WEB_IMPORT(ek_js_drop_copy) u32 ek_js_drop_copy(const c8 *name, u32 len, u8 *dst); // 0: the page couldn't read it
 // A save request on IndexedDB (database "ek-saves:<db>", the page's
 // sample when db is empty). It ends with ek_web_io_alloc (results) and
 // ek_web_io_done.
@@ -54,6 +54,8 @@ EK_WEB_IMPORT(ek_js_io) void ek_js_io(u32 slot, u32 op, const c8 *db, u32 db_len
                                       const u8 *data, u32 data_len);
 EK_WEB_IMPORT(ek_js_capture_start) u32 ek_js_capture_start(const c8 *name, u32 len, u32 with_audio, u32 quality);
 EK_WEB_IMPORT(ek_js_capture_stop) void ek_js_capture_stop(void);
+
+#define EK_WEB_DROP_MOST (256.0 * 1024.0 * 1024.0) // bytes: DROP_MOST in js/ek_platform.js, which reads no larger file
 
 // Of the window options, a canvas can only be transparent; opacity is CSS,
 // the icon the page's.
@@ -140,6 +142,7 @@ struct ek_platform {
   ek_event_queue_t events;   // this frame's
   ek_event_queue_t pending;  // arrived from JS since the last poll
   ek_window_state_t window;  // kept current by JS through the exports
+  u64 frame_ns;              // requestAnimationFrame's time of this frame
   bool window_open;
   bool held[EK_KEY_COUNT];   // released on blur: the page never sees those key-ups
   ek_cursor_t cursor;
@@ -201,6 +204,10 @@ bool ek_platform_system(ek_platform_t *p, ek_arena_t *arena, ek_system_t *out) {
 // paces its frames anyway.
 bool ek_platform_frame_driven(void) {
   return true;
+}
+
+u64 ek_platform_frame_time_ns(ek_platform_t *p) {
+  return p->frame_ns ? p->frame_ns : ek_platform_time_ns();
 }
 
 void ek_platform_sleep_ns(u64 ns) {
@@ -475,6 +482,9 @@ void ek_platform_wake_all(u32 *addr) {
 
 #endif
 
+void ek_platform_thread_yields(void) {} // a page has no say in that
+u64 ek_platform_thread_ran_ns(void) { return 0; }
+
 void ek_platform_log_write(ek_log_level_t level, sp_str_t line) {
   ek_js_log((u32)level, line.data, line.len);
 }
@@ -583,6 +593,18 @@ ek_err_t ek_platform_user_dir(ek_platform_t *p, ek_arena_t *arena, sp_str_t org,
 ek_err_t ek_platform_known_dir(ek_platform_t *p, ek_arena_t *arena, ek_known_dir_t dir, sp_str_t *out) {
   (void)p, (void)arena, (void)dir;
   *out = (sp_str_t){0};
+  return EK_ERR_UNSUPPORTED;
+}
+
+ek_err_t ek_platform_file_trash(ek_platform_t *p, ek_arena_t *arena, sp_str_t path) {
+  (void)p, (void)arena, (void)path;
+  return EK_ERR_UNSUPPORTED;
+}
+
+ek_err_t ek_platform_volumes(ek_platform_t *p, ek_arena_t *arena, ek_volume_info_t **out, u32 *count) {
+  (void)p, (void)arena;
+  *out = NULL;
+  *count = 0;
   return EK_ERR_UNSUPPORTED;
 }
 
@@ -1102,13 +1124,30 @@ bool ek_platform_open_url(ek_platform_t *p, sp_str_t url) {
   return ek_js_open_url(url.data, url.len) != 0;
 }
 
+bool ek_platform_open_path(ek_platform_t *p, sp_str_t path) {
+  (void)p, (void)path;
+  return false;
+}
+
+bool ek_platform_open_terminal(ek_platform_t *p, sp_str_t dir) {
+  (void)p, (void)dir;
+  return false;
+}
+
+u64 ek_platform_drop_size(ek_platform_t *p, sp_str_t path) {
+  (void)p;
+  f64 size = ek_js_drop_size(path.data, path.len);
+  return size > 0.0 ? (u64)size : 0u;
+}
+
 ek_err_t ek_platform_drop_read(ek_platform_t *p, sp_str_t path, ek_arena_t *arena, sp_mem_slice_t *out) {
   (void)p;
   *out = (sp_mem_slice_t){0};
-  s32 size = ek_js_drop_size(path.data, path.len);
-  if (size < 0) return EK_ERR_NOT_FOUND;
+  f64 size = ek_js_drop_size(path.data, path.len);
+  if (size < 0.0) return EK_ERR_NOT_FOUND;
+  if (size > EK_WEB_DROP_MOST) return EK_ERR_OUT_OF_MEMORY;
   u8 *data = ek_arena_push(arena, (u64)size + 1u, 16);
-  if (size) ek_js_drop_copy(path.data, path.len, data);
+  if (!ek_js_drop_copy(path.data, path.len, data)) return EK_ERR_IO;
   *out = (sp_mem_slice_t){ .data = data, .len = (u64)size };
   return EK_OK;
 }
@@ -1134,9 +1173,10 @@ ek_platform_t *ek_web_init(u32 width, u32 height, f64 scale) {
   return p;
 }
 
-// 1 while running. The frame that returns 0 has shut the engine down.
+// 1 while running. The frame that returns 0 has shut the engine down. ms: requestAnimationFrame's time.
 EK_WEB_EXPORT(ek_web_frame)
-u32 ek_web_frame(ek_platform_t *p) {
+u32 ek_web_frame(ek_platform_t *p, f64 ms) {
+  p->frame_ns = (u64)(ms * 1e6);
   if (!p->engine) return 0;
   if (ek_engine_frame(p->engine)) return 1;
   int status = ek_engine_shutdown(p->engine);
@@ -1317,3 +1357,21 @@ void ek_platform_capture_stop(ek_platform_t *p) {
 }
 
 #endif // !EK_BASE_ONLY
+
+// ---------------------------------------------------------------------------
+// Network sockets: browsers can't open them (WebSocket and WebTransport come later, through JS). Every call fails.
+
+bool ek_platform_net_supported(ek_platform_t *p) { (void)p; return false; }
+ek_platform_socket_t ek_platform_tcp_listen(ek_platform_t *p, u16 port, u16 *bound) { (void)p; (void)port; if (bound) *bound = 0; return (ek_platform_socket_t){0}; }
+ek_platform_socket_t ek_platform_tcp_accept(ek_platform_t *p, ek_platform_socket_t l, ek_net_addr_t *peer) { (void)p; (void)l; (void)peer; return (ek_platform_socket_t){0}; }
+ek_platform_socket_t ek_platform_tcp_connect(ek_platform_t *p, const ek_net_addr_t *to) { (void)p; (void)to; return (ek_platform_socket_t){0}; }
+s32 ek_platform_tcp_status(ek_platform_t *p, ek_platform_socket_t s) { (void)p; (void)s; return -1; }
+s64 ek_platform_socket_send(ek_platform_t *p, ek_platform_socket_t s, const void *d, u64 n) { (void)p; (void)s; (void)d; (void)n; return -1; }
+s64 ek_platform_socket_recv(ek_platform_t *p, ek_platform_socket_t s, void *d, u64 n) { (void)p; (void)s; (void)d; (void)n; return -1; }
+ek_platform_socket_t ek_platform_udp_open(ek_platform_t *p, u32 family, u16 port) { (void)p; (void)family; (void)port; return (ek_platform_socket_t){0}; }
+bool ek_platform_udp_send(ek_platform_t *p, ek_platform_socket_t s, const ek_net_addr_t *to, const void *d, u64 n) { (void)p; (void)s; (void)to; (void)d; (void)n; return false; }
+s64 ek_platform_udp_recv(ek_platform_t *p, ek_platform_socket_t s, ek_net_addr_t *from, void *d, u64 n) { (void)p; (void)s; (void)from; (void)d; (void)n; return -1; }
+void ek_platform_socket_close(ek_platform_t *p, ek_platform_socket_t s) { (void)p; (void)s; }
+u32 ek_platform_net_addresses(ek_platform_t *p, ek_net_addr_t *out, u32 max) { (void)p; (void)out; (void)max; return 0; }
+bool ek_platform_net_gateway(ek_platform_t *p, ek_net_addr_t *out) { (void)p; (void)out; return false; }
+bool ek_platform_random_bytes(void *out, u64 len) { (void)out; (void)len; return false; }

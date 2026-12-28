@@ -14,7 +14,9 @@
 //   and binding its slot as the SPIR-V generator numbers them for Vulkan: entry points that bind the same slot share
 //   the variable. Textures sampled with a comparison are depth textures, their samplers comparison samplers.
 // - Builtin inputs (vertex index, fragment position...) are entry parameters copied into private variables
-//   (`ek_ctx_vertex_id`), since any function may read them.
+//   (`ek_ctx_vertex_id`), since any function may read them. The entry itself reads the parameters: WGSL takes a private
+//   variable as different in each thread whatever was stored in it, so a branch on the workgroup's number made every
+//   barrier after it an error (Chromium).
 // - Structs laid out for buffers (Std140, Std430) get @size where Shokado's offsets need it; layouts WGSL can't
 //   express (std140 arrays of scalars, 2-row matrices) stop with an error, as do bindless handles (the web uses the
 //   8-slot variant: Ek.Bindless false), atomics, subgroups, 64-bit and 16-bit types.
@@ -47,13 +49,15 @@ typedef struct {
 
 #define EK_WGSL_MAX_CONTEXTS 32u
 
-// What a bound global became: one per group and binding.
+// What a bound global became: one per group and binding, and per type of a buffer: entry points may read the same slot
+// as different things.
 typedef struct {
   u64 key; // group << 32 | binding
   u32 global;
   bool compared; // a texture sampled with a comparison (a depth texture), or such a sampler
   bool written;  // a storage buffer stored to
   bool sampled;  // a texture sampled (not only loaded)
+  u32 others;    // of its group and binding before it
 } ek_wgsl_bound_t;
 
 typedef struct {
@@ -72,6 +76,8 @@ typedef struct {
   u32 entry_contexts;                            // the contexts the entry being walked reads (bits)
   bool nonfinite;                                // ek_f32_bits is needed
   bool mule;                                     // ek_umule and ek_imule are needed
+  bool compute;                                  // the module has a compute entry point
+  bool in_entry;                                 // writing an entry point's own body (its builtins are parameters)
   SKDBufferStream buffers[3];
   SKDStream *types;   // struct declarations
   SKDStream *globals; // module variables
@@ -615,10 +621,16 @@ static u64 ek_wgsl_bound_key(ek_wgsl_t *w, u32 global_id) {
 
 static ek_wgsl_bound_t *ek_wgsl_bound(ek_wgsl_t *w, u32 global_id) {
   u64 key = ek_wgsl_bound_key(w, global_id);
+  const SKDIRGlobal *g = skd_slice_load(w->base.module->globals, global_id);
+  bool buffer = g->binding.kind == SKD_IR_BIND_CONSTANT || g->binding.kind == SKD_IR_BIND_STORAGE;
+  u32 others = 0;
   for (SKDLength n = skd_vec_length(w->bound), i = 0; i < n; i++) {
-    if (w->bound[i].key == key) return &w->bound[i];
+    if (w->bound[i].key != key) continue;
+    const SKDIRGlobal *had = skd_slice_load(w->base.module->globals, w->bound[i].global);
+    if (!buffer || had->symbol.type == g->symbol.type) return &w->bound[i]; // types are interned
+    others++;
   }
-  ek_wgsl_bound_t b = { key, global_id, false, false, false };
+  ek_wgsl_bound_t b = { key, global_id, false, false, false, others };
   skd_vec_push(w->base.ctx, w->bound, b);
   return &w->bound[skd_vec_length(w->bound) - 1];
 }
@@ -626,7 +638,9 @@ static ek_wgsl_bound_t *ek_wgsl_bound(ek_wgsl_t *w, u32 global_id) {
 static void ek_wgsl_bound_name(ek_wgsl_t *w, SKDStream *stream, u32 global_id) {
   const SKDIRGlobal *g = skd_slice_load(w->base.module->globals, global_id);
   u64 key = ek_wgsl_bound_key(w, global_id);
+  u32 others = ek_wgsl_bound(w, global_id)->others;
   skd_fmt(stream, "ek_{}_{}_{}", skd_ir_bind_row((SKDIRBind)g->binding.kind)->name, key >> 32, key & 0xffffffffu);
+  if (others) skd_fmt(stream, "_{}", (SKDUint64)others);
 }
 
 static void ek_wgsl_texture_type(ek_wgsl_t *w, SKDStream *stream, const SKDType *type, bool depth) {
@@ -995,7 +1009,13 @@ static void ek_wgsl_expression(ek_wgsl_t *w, SKDStream *stream, const SKDIRInst 
   case SKD_IR_LOAD: ek_wgsl_reference(w, stream, skd_ir_index(inst, 0)); return;
   case SKD_IR_INPUT: {
     u32 context = skd_ir_index(inst, 0);
-    skd_fmt(stream, "ek_ctx_{}", skd_ir_context_row((SKDIRContext)(context))->name);
+    SKDString name = skd_ir_context_row((SKDIRContext)(context))->name;
+    if (w->in_entry) {
+      ek_wgsl_type(w, stream, w->contexts[context]);
+      skd_fmt(stream, "(ek_b_{})", name);
+    } else {
+      skd_fmt(stream, "ek_ctx_{}", name);
+    }
     return;
   }
   case SKD_IR_SAMPLE: case SKD_IR_SAMPLELOD: case SKD_IR_GATHER: case SKD_IR_SAMPLECMP: case SKD_IR_SAMPLECMPLOD:
@@ -1424,7 +1444,9 @@ static void ek_wgsl_entry(ek_wgsl_t *w, const SKDIRFunction *entry, u32 contexts
     ek_wgsl_declare(w, out, &frame, skd_slice_load(entry->args, i), false, true);
     skd_fmt(out, "ek_in_{};\n", (SKDUint64)i);
   }
+  w->in_entry = true;
   ek_wgsl_body(w, out, &frame);
+  w->in_entry = false;
   skd_stream_print(out, SKD_STRING("}\n"));
 }
 
@@ -1528,7 +1550,11 @@ static void ek_wgsl_declare_bound(ek_wgsl_t *w) {
       skd_stream_print(out, SKD_STRING("var<uniform> "));
       ek_wgsl_check_strides(w, g->symbol.type);
     } else if (kind == SKD_IR_BIND_STORAGE) {
-      skd_stream_print(out, b->written ? SKD_STRING("var<storage, read_write> ") : SKD_STRING("var<storage, read> "));
+      // ek's group 0 (ek_gpu.h): in a compute module the bound buffers (bindings 5 to 8) are WebGPU 'storage'
+      // bindings, which take read_write variables only, whether this module writes them or not. (A compute shader
+      // writing bindings 1 to 4 compiles, but ek's pipelines see those read-only.)
+      bool bound_buffer = w->compute && (b->key >> 32) == 0 && (b->key & 0xffffffffu) >= 5 && (b->key & 0xffffffffu) <= 8;
+      skd_stream_print(out, b->written || bound_buffer ? SKD_STRING("var<storage, read_write> ") : SKD_STRING("var<storage, read> "));
       ek_wgsl_check_strides(w, g->symbol.type);
     } else {
       skd_stream_print(out, SKD_STRING("var "));
@@ -1654,6 +1680,7 @@ static void ek_wgsl_execute(void *udata) {
     skd_gen_walk(base, w->samples, ek_wgsl_enter, ek_wgsl_visit, w);
     entries[n_entries] = fn;
     contexts[n_entries++] = w->entry_contexts;
+    if (fn->stage == SKD_IR_STAGE_COMPUTE) w->compute = true;
   }
   if (n_entries == 0) ek_wgsl_fail(w, "there is no entry point to generate WGSL for");
   for (u32 i = 0; i < n_entries; i++) {

@@ -221,6 +221,10 @@ u32 ek_platform_window_caps(ek_platform_t *p);
 // warning for each.
 u32  ek_window_unsupported(const ek_window_desc_t *desc, u32 caps);
 void ek_window_warn_unsupported(const c8 *window_system, const ek_window_desc_t *desc, u32 caps);
+// For backends opening a window: a size that would cover more than 90% of the monitor's area for windows (title bars
+// and panels need the rest, and some window systems don't report panels) shrinks to that, keeping its aspect. Any
+// units, the same for all four; a work side of 0 (unknown) leaves the size alone. True when it shrank.
+bool ek_window_fit_work_area(u32 *width, u32 *height, u32 work_width, u32 work_height);
 
 typedef struct {
   u32 width, height; // client area in pixels
@@ -361,6 +365,10 @@ void ek_platform_text_input_stop(ek_platform_t *p);
 // https and mailto URLs: nothing that would run or open a local file. False
 // when the URL is refused or nothing could open it.
 bool ek_platform_open_url(ek_platform_t *p, sp_str_t url);
+// Opens a local file or folder in the OS's default program (desktop only; false on web).
+bool ek_platform_open_path(ek_platform_t *p, sp_str_t path);
+// Opens a desktop terminal emulator in the given directory (desktop only; false on web).
+bool ek_platform_open_terminal(ek_platform_t *p, sp_str_t dir);
 // A file the player keeps: the browser downloads it. False where there is a file system to write to instead.
 bool ek_platform_offer_file(ek_platform_t *p, sp_str_t name, sp_mem_slice_t data);
 
@@ -368,6 +376,7 @@ bool ek_platform_offer_file(ek_platform_t *p, sp_str_t name, sp_mem_slice_t data
 // that path; the web: what the browser handed the page (pages never see
 // paths: the path is the file's name).
 ek_err_t ek_platform_drop_read(ek_platform_t *p, sp_str_t path, ek_arena_t *arena, sp_mem_slice_t *out);
+u64      ek_platform_drop_size(ek_platform_t *p, sp_str_t path); // bytes, before reading them; 0: unknown
 
 // ---------------------------------------------------------------------------
 // Clipboard (UTF-8 text). Get may wait up to a second for another program to
@@ -520,6 +529,9 @@ bool ek_platform_system(ek_platform_t *p, ek_arena_t *arena, ek_system_t *out);
 // the main thread may not sleep (web, later iOS): frame pacing skips display
 // frames there instead of sleeping.
 bool ek_platform_frame_driven(void);
+// When this frame began, by the display's clock where the platform gets it (web: requestAnimationFrame's time); elsewhere
+// ek_platform_time_ns.
+u64  ek_platform_frame_time_ns(ek_platform_t *p);
 
 // ---------------------------------------------------------------------------
 // Threads. Only ek_lane and the IO and audio timelines start them.
@@ -543,6 +555,10 @@ typedef struct {
 // or out of resources.
 bool ek_platform_thread_start(ek_thread_t *thread, ek_thread_fn_t *fn, void *arg, const c8 *name);
 void ek_platform_thread_join(ek_thread_t *thread);
+// Lowers the calling thread's priority for good, where the OS allows it (the web doesn't): work beside the frames.
+void ek_platform_thread_yields(void);
+// How long the calling thread has been on a core so far; 0 where the OS doesn't say.
+u64 ek_platform_thread_ran_ns(void);
 
 // Waiting on an address (futex, WaitOnAddress, Atomics.wait): sleeps while
 // *addr == expected, until a wake on addr. It may return early, so callers
@@ -587,10 +603,20 @@ void     ek_platform_file_close(ek_file_t *file);
 typedef struct {
   sp_str_t name; // listings: the entry's name; ek_platform_file_info: the path's last part
   bool is_dir;
+  bool is_symlink;
+  bool is_hidden;
+  u32 mode;        // POSIX permission bits (0755); 0 where unavailable
   u64 size;        // bytes; 0 for directories
   s64 modified;    // seconds since 1970-01-01 UTC
   u32 modified_ns; // sub-second nanoseconds (0..999999999)
 } ek_file_info_t;
+
+typedef struct {
+  sp_str_t path;   // mount point ("/", "/home", "C:/")
+  sp_str_t label;  // friendly name ("Root", "Home", "Windows")
+  u64 total;       // bytes; 0 when unknown
+  u64 free;        // bytes available to the user
+} ek_volume_info_t;
 
 ek_err_t ek_platform_file_info(ek_platform_t *p, ek_arena_t *arena, sp_str_t path, ek_file_info_t *out);
 // File info for packaged data (relative to the executable, like ek_platform_read_data); desktop dev hot reload.
@@ -615,6 +641,10 @@ typedef enum {
   EK_DIR_COUNT,
 } ek_known_dir_t;
 ek_err_t ek_platform_known_dir(ek_platform_t *p, ek_arena_t *arena, ek_known_dir_t dir, sp_str_t *out);
+// Moves a file or directory to the OS trash (XDG Trash on Linux, Recycle Bin on Windows).
+ek_err_t ek_platform_file_trash(ek_platform_t *p, ek_arena_t *arena, sp_str_t path);
+// Mounted user volumes with total and available bytes.
+ek_err_t ek_platform_volumes(ek_platform_t *p, ek_arena_t *arena, ek_volume_info_t **out, u32 *count);
 
 // ---------------------------------------------------------------------------
 // IO requests: saves and packaged data, read and written off the frame. On
@@ -668,6 +698,49 @@ sp_str_t ek_platform_arg(ek_platform_t *p, u32 index);
 void *ek_platform_library_open(const c8 *name);
 void *ek_platform_library_symbol(void *library, const c8 *name);
 void  ek_platform_library_close(void *library);
+
+// ---------------------------------------------------------------------------
+// Network sockets: TCP between games, UDP for asking the router to open a port (NAT-PMP, PCP, UPnP's search).
+// IPv4 and IPv6; nothing blocks: every call returns at once. Linux and Windows; on the web every call fails
+// (browsers can't open sockets) and ek_platform_net_supported says so. Lane 0.
+
+typedef struct {
+  u8 family;        // 0: none; 4 or 6
+  u8 ip[16];        // network byte order; IPv4 in the first 4
+  u16 port;
+  u32 scope;        // IPv6 link-local: the interface index
+} ek_net_addr_t;
+
+typedef struct {
+  u64 v;            // 0: none
+} ek_platform_socket_t;
+
+bool ek_platform_net_supported(ek_platform_t *p);
+// A TCP listener on every address of this machine: IPv6 and IPv4 together where the system allows, else IPv4.
+// port 0 lets the system pick; *bound gets the port it listens on.
+ek_platform_socket_t ek_platform_tcp_listen(ek_platform_t *p, u16 port, u16 *bound);
+// The next connection waiting on a listener, or none.
+ek_platform_socket_t ek_platform_tcp_accept(ek_platform_t *p, ek_platform_socket_t listener, ek_net_addr_t *peer);
+// Starts connecting; ek_platform_tcp_status says when it has.
+ek_platform_socket_t ek_platform_tcp_connect(ek_platform_t *p, const ek_net_addr_t *to);
+// 1: connected; 0: still connecting; -1: it failed (refused, unreachable).
+s32 ek_platform_tcp_status(ek_platform_t *p, ek_platform_socket_t s);
+// Bytes sent or received now (0: none can be now), or -1: the connection is closed or broken.
+s64 ek_platform_socket_send(ek_platform_t *p, ek_platform_socket_t s, const void *data, u64 len);
+s64 ek_platform_socket_recv(ek_platform_t *p, ek_platform_socket_t s, void *data, u64 cap);
+// A UDP socket of a family (4 or 6) on a port (0: any).
+ek_platform_socket_t ek_platform_udp_open(ek_platform_t *p, u32 family, u16 port);
+bool ek_platform_udp_send(ek_platform_t *p, ek_platform_socket_t s, const ek_net_addr_t *to, const void *data, u64 len);
+// A datagram's length (0: none waiting; -1: an error), its sender in *from.
+s64 ek_platform_udp_recv(ek_platform_t *p, ek_platform_socket_t s, ek_net_addr_t *from, void *data, u64 cap);
+void ek_platform_socket_close(ek_platform_t *p, ek_platform_socket_t s);
+// This machine's addresses on interfaces that are up, loopback left out. Returns how many (at most max).
+u32 ek_platform_net_addresses(ek_platform_t *p, ek_net_addr_t *out, u32 max);
+// The default IPv4 gateway: the home router.
+bool ek_platform_net_gateway(ek_platform_t *p, ek_net_addr_t *out);
+// Bytes from the OS's secure generator (secrets, keys): never the engine's seeded one, which replays repeat.
+// False where there is none (the web, for now).
+bool ek_platform_random_bytes(void *out, u64 len);
 
 // Platform-native recording (web: canvas.captureStream + AudioWorklet + MediaRecorder).
 // Desktop backends return false and use the engine's own H.264/AAC capture pipeline.

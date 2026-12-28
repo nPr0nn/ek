@@ -1,0 +1,35 @@
+// Sample 18's scan: a ring of light at one distance from the camera, drawn over the scene from its depth
+// (ek_scene_depth: xyz the normal, w the view depth, 0 where nothing is).
+import std;
+import ek_sprite_shared;
+
+struct EffectIn {
+	[[constant(0)]]                     batch: f32x4,
+	[[storage(1)]]                      frame: [array; _]u32,
+	[[texture(0)]]                      tex:   [texture; 2]f32,
+	[[sampler(0)]]                      smp:   sampler,
+	[[location(0)]]                     uv:    f32x2,
+	[[location(1)]]                     color: f32x4,
+	[[location(2), interpolate(.Flat)]] slot:  u32,
+	[[location(4), interpolate(.Flat)]] data:  u32,
+	[[location(5), interpolate(.Flat)]] extra: u32,
+}
+
+struct Painted {
+	[[color(0)]] color: f32x4,
+}
+
+[[stage(.Fragment)]]
+fn effect_fs(i: EffectIn) -> Painted {
+	let size = ek_sprite_shared::size(i.extra);
+	let uv = (std::floor(i.uv * size) + f32x2 { 0.5, 0.5 }) / size; // texel centres: never between two surfaces
+	let seen = ek_sprite_shared::sample(i.slot, i.tex, i.smp, uv);
+	let reach = ek_sprite_shared::param(&i.frame, i.data, 0);
+	let depth = std::abs(seen.w);
+	let behind = reach - depth; // the ring's trail, towards the camera
+	let glow = 0.0;
+	if depth > 0.0 && behind > 0.0 {
+		glow = std::saturate(1.0 - behind * 0.4) * (0.35 + 0.65 * std::abs(seen.y));
+	}
+	return { f32x4 { 0.1, 0.8, 1.0, 1.0 } * (glow * 0.8) };
+}

@@ -74,9 +74,9 @@ async function spawn(url) {
  * Starts count workers (lanes 1..N-1 need N-1). Resolves when all of them are
  * waiting for threads in ek_web_worker_main; rejects if any fails to start.
  * @param {{ module: WebAssembly.Module, memory: WebAssembly.Memory, exports: any, count: number,
- *           workerUrl: URL, query?: string }} options
+ *           workerUrl: URL, query?: string, onError?: (line: string) => void }} options onError: gets the workers' error lines
  */
-export async function startThreadPool({ module, memory, exports, count, workerUrl, query = '' }) {
+export async function startThreadPool({ module, memory, exports, count, workerUrl, query = '', onError }) {
   const made = exports.ek_web_threads_init(count);
   const workers = [];
   const timeOrigin = performance.timeOrigin;
@@ -90,8 +90,12 @@ export async function startThreadPool({ module, memory, exports, count, workerUr
         if (m.type === 'ready') {
           started = true;
           resolve(undefined);
+        } else if (m.type === 'log-error') {
+          onError?.(m.message);
         } else if (m.type === 'crash' || m.type === 'error') {
-          console.error(`[error] threads: worker ${index}: ${m.message}`);
+          const text = `[error] threads: worker ${index}: ${m.message}`;
+          console.error(text);
+          onError?.(text);
           if (!started) reject(new Error(`worker ${index} failed to start: ${m.message}`));
         }
       });

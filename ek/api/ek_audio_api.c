@@ -36,6 +36,9 @@ typedef struct {
   s32 priority;
   u64 started; // counts plays
   bool going;  // told to stop to make room: no longer anybody's
+  bool spatial;
+  ek_spatial_t place;     // positional voices: where it is
+  ek_spatial_mix_t heard; // what the mixer was last told
 } ek_audio_voice_slot_t;
 
 #define EK_AUDIO_RESERVE 16u // voice slots kept for the fades of those that make room
@@ -69,6 +72,7 @@ struct ek_audio_api {
   ek_audio_decoder_t decoders[EK_MIXER_DECODERS];
   bool decoder_busy[EK_MIXER_DECODERS];
   f32 master_volume;
+  ek_listener_t listener;
   u64 clock;       // as of this frame's start
   ek_vec2_t peak;
   u64 warned_frame;
@@ -198,6 +202,15 @@ static void ek_audio_begin(ek_t *e) {
 static void ek_audio_end(ek_t *e) {
   ek_audio_api_t *a = e->audio;
   if (!a) return;
+  for (u32 i = 0; i < EK_MIXER_VOICES; i++) { // positional voices: from where the listener ended the frame
+    ek_audio_voice_slot_t *v = &a->voices[i];
+    if (!v->handle || !v->spatial || v->going) continue;
+    ek_spatial_mix_t mix = ek_spatial_mix(&a->listener, &v->place);
+    if (EK_MEM_EQ(&mix, &v->heard, sizeof(mix))) continue;
+    ek_mix_cmd_t c = { .op = EK_MIX_SPACE, .slot = (u16)i, .handle = v->handle,
+                       .play = { .params = { .space_gain = mix.gain, .space_pan = mix.pan, .space_pitch = mix.pitch } } };
+    if (ek_audio_send(a, &c)) v->heard = mix;
+  }
   ek_mixer_publish(a->mixer);
   if (!a->offline) return;
   a->dump_carry += (f64)e->frame_dt * (f64)EK_AUDIO_RATE;
@@ -594,6 +607,7 @@ static u16 ek_audio_bus_slot(ek_audio_api_t *a, ek_bus_t bus) {
 
 static ek_mix_play_t ek_audio_params(ek_audio_api_t *a, const ek_play_t *play, u32 rate) {
   ek_play_t p = play ? *play : (ek_play_t){0};
+  ek_spatial_mix_t space = p.spatial ? ek_spatial_mix(&a->listener, p.spatial) : (ek_spatial_mix_t){ 1.0f, 0.0f, 1.0f };
   return (ek_mix_play_t){
     .gain = p.volume == 0.0f ? 1.0f : p.volume,
     .pan = p.pan,
@@ -607,6 +621,10 @@ static ek_mix_play_t ek_audio_params(ek_audio_api_t *a, const ek_play_t *play, u
     .at = p.at,
     .fade_in = (u32)((f64)EK_MAX(p.fade_in, 0.0f) * EK_AUDIO_RATE),
     .priority = p.priority,
+    .spatial = p.spatial != NULL,
+    .space_gain = space.gain,
+    .space_pan = space.pan,
+    .space_pitch = space.pitch,
   };
 }
 
@@ -627,7 +645,8 @@ static bool ek_audio_make_room(ek_audio_api_t *a, s32 priority) {
 }
 
 // Takes a voice slot and sends the play; 0 when it can't.
-static ek_voice_t ek_audio_voice_start(ek_t *e, ek_audio_api_t *a, ek_mix_cmd_t cmd, u32 sound, u32 rate, s32 decoder) {
+static ek_voice_t ek_audio_voice_start(ek_t *e, ek_audio_api_t *a, ek_mix_cmd_t cmd, u32 sound, u32 rate, s32 decoder,
+                                       const ek_play_t *play) {
   bool room = a->voice_count < EK_MIXER_VOICES; // a slot that a fade isn't still using
   if (room) room = a->voice_count - a->going_count < EK_MIXER_VOICES - EK_AUDIO_RESERVE || ek_audio_make_room(a, cmd.play.params.priority);
   u32 handle = room ? ek_pool_alloc(&a->voice_pool) : 0u;
@@ -651,8 +670,23 @@ static ek_voice_t ek_audio_voice_start(ek_t *e, ek_audio_api_t *a, ek_mix_cmd_t 
   a->voices[slot] = (ek_audio_voice_slot_t){ .handle = handle, .sound = sound, .rate = rate, .decoder = decoder,
                                              .paused = cmd.play.params.paused, .priority = cmd.play.params.priority,
                                              .started = ++a->plays };
+  if (play && play->spatial) {
+    const ek_mix_play_t *p = &cmd.play.params;
+    a->voices[slot].spatial = true;
+    a->voices[slot].place = *play->spatial;
+    a->voices[slot].heard = (ek_spatial_mix_t){ p->space_gain, p->space_pan, p->space_pitch };
+  }
   a->voice_count++;
   return (ek_voice_t){ handle };
+}
+
+void ek_listener_set(ek_t *e, const ek_listener_t *listener) {
+  ek_audio_api_t *a = ek_audio(e);
+  if (a) a->listener = listener ? *listener : (ek_listener_t){0};
+}
+
+ek_voice_t ek_sound_play_at(ek_t *e, ek_sound_t sound, ek_vec3_t position) {
+  return ek_sound_play_pro(e, sound, &(ek_play_t){ .spatial = &(ek_spatial_t){ .position = position } });
 }
 
 ek_voice_t ek_sound_play(ek_t *e, ek_sound_t sound) {
@@ -680,7 +714,7 @@ ek_voice_t ek_sound_play_pro(ek_t *e, ek_sound_t sound, const ek_play_t *play) {
     a->decoder_busy[decoder] = true;
     cmd.play.decoder = &a->decoders[decoder];
   }
-  return ek_audio_voice_start(e, a, cmd, ek_handle_index(sound.v), s->sound.info.rate, decoder);
+  return ek_audio_voice_start(e, a, cmd, ek_handle_index(sound.v), s->sound.info.rate, decoder, play);
 }
 
 static ek_audio_voice_slot_t *ek_audio_voice(ek_audio_api_t *a, ek_voice_t voice) {
@@ -737,6 +771,13 @@ void ek_voice_set_pan(ek_t *e, ek_voice_t voice, f32 pan) {
 
 void ek_voice_set_pitch(ek_t *e, ek_voice_t voice, f32 pitch) {
   ek_audio_voice_cmd(e, voice, EK_MIX_PITCH, pitch > 0.0f ? pitch : 1.0f, 0, 0);
+}
+
+void ek_voice_set_spatial(ek_t *e, ek_voice_t voice, const ek_spatial_t *spatial) {
+  ek_audio_voice_slot_t *v = ek_audio_voice(ek_audio(e), voice);
+  if (!v) return;
+  v->spatial = true; // the mixer hears of it as the frame ends (ek_audio_end)
+  v->place = *spatial;
 }
 
 void ek_voice_set_loop(ek_t *e, ek_voice_t voice, bool loop) {
@@ -845,7 +886,7 @@ ek_voice_t ek_audio_play_fn(ek_t *e, ek_audio_fn_t *fn, void *user, const ek_pla
   bool game_cb = fn != ek_synth_process;
   ek_mix_cmd_t cmd = { .source = EK_MIX_SOURCE_FN,
                        .play = { .fn = fn, .user = user, .game_cb = game_cb, .params = ek_audio_params(a, play, EK_AUDIO_RATE) } };
-  return ek_audio_voice_start(e, a, cmd, UINT32_MAX, EK_AUDIO_RATE, -1);
+  return ek_audio_voice_start(e, a, cmd, UINT32_MAX, EK_AUDIO_RATE, -1, play);
 }
 
 ek_voice_t ek_synth_play(ek_t *e, ek_synth_t *synth, const ek_play_t *play) {
@@ -925,7 +966,7 @@ ek_voice_t ek_stream_play(ek_t *e, ek_stream_t stream, const ek_play_t *play) {
   if (!s) return (ek_voice_t){0};
   ek_mix_cmd_t cmd = { .source = EK_MIX_SOURCE_STREAM,
                        .play = { .stream = ek_handle_index(stream.v), .params = ek_audio_params(a, play, s->rate) } };
-  return ek_audio_voice_start(e, a, cmd, UINT32_MAX, s->rate, -1);
+  return ek_audio_voice_start(e, a, cmd, UINT32_MAX, s->rate, -1, play);
 }
 
 void ek_stream_destroy(ek_t *e, ek_stream_t stream) {

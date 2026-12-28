@@ -1,0 +1,27 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        job: [linux, tsan, gcc, windows, web, builder, headless]
+    name: ${{ matrix.job }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: tests/ci.sh packages
+      - run: tests/ci.sh ${{ matrix.job }}

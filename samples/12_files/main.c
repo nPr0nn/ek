@@ -13,12 +13,12 @@
 #define FILES_NOTES 16u
 #define FILES_DIR_ROWS 10u
 
-// What the save holds: plain bytes, with a version to grow it later.
+// What the save holds. Described, so a version with more in it still reads the old ones.
 typedef struct {
-  u32 version;
   u32 launches;
   u32 clicks;
 } progress_t;
+EK_REFLECT(progress_t, EK_FIELD(u32, launches), EK_FIELD(u32, clicks));
 
 typedef struct {
   progress_t progress;
@@ -52,7 +52,7 @@ static void files_status(files_t *s, const char *text) {
 
 static void files_save_progress(ek_t *e, files_t *s) {
   // Fire and forget: the write lands even though nobody checks it; shutdown waits for it.
-  ek_request_free(e, ek_save_write(e, "progress", &s->progress, sizeof(s->progress)));
+  ek_request_free(e, ek_save_write_value(e, "progress", EK_TYPE(progress_t), &s->progress, 1));
   s->writes_started++;
 }
 
@@ -82,18 +82,12 @@ void ek_game_frame(ek_t *e, void *state) {
 
   // The progress save: count this launch once it is read (or found missing).
   if (s->load.v && ek_request_status(e, s->load) != EK_REQUEST_PENDING) {
-    ek_temp_t t = ek_scratch_begin(NULL);
-    sp_mem_slice_t bytes = {0};
-    ek_err_t err = ek_request_take(e, s->load, t.arena, &bytes);
-    if (err == EK_OK && bytes.len == sizeof(progress_t)) {
-      EK_MEM_COPY(&s->progress, bytes.data, sizeof(progress_t));
-    } else if (err != EK_ERR_NOT_FOUND) {
+    ek_err_t err = ek_request_take_value(e, s->load, EK_TYPE(progress_t), &s->progress, NULL);
+    if (err != EK_OK && err != EK_ERR_NOT_FOUND) {
       EK_LOG(EK_LOG_WARN, "files", "the progress save didn't load ({}); starting over", sp_fmt_cstr(ek_err_name(err)));
     }
-    ek_temp_end(t);
     s->load = (ek_request_t){0};
     s->loaded = true;
-    s->progress.version = 1;
     s->progress.launches++;
     files_save_progress(e, s);
     EK_LOG(EK_LOG_INFO, "files", "launch {}, {} clicks so far", sp_fmt_uint(s->progress.launches),

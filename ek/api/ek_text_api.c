@@ -18,6 +18,7 @@ static const c8 *const ek_font_builtin_paths[EK_FONT_BUILTIN_COUNT] = {
 // EK_FONT_PIXEL's handle: never a live text-service handle (generation 0xFFF, index max).
 #define EK_FONT_PIXEL_HANDLE 0xFFFFFFFFu
 #define EK_PIXEL_FONT_COLS 16u
+_Static_assert(EK_PIXEL_FONT_COUNT <= EK_PIXEL_FONT_COLS * 6u, "the pixel font texture holds 16 x 6 glyphs");
 
 #define EK_TEXT_SLUG_BYTES EK_MB(16) // the Slug glyph store: ~850 bytes a Latin glyph
 
@@ -89,13 +90,121 @@ static void ek_text_api_init(ek_t *e) {
   ek_temp_end(scratch);
 }
 
-// The pixel font: whole-pixel scale (size / 8, at least 1), monospace, lines
-// of 9 rows (the 8-row cell's last for descenders); no shaping, no wrapping. Returns the box's size.
+// The pixel font: whole-pixel scale (size / 8, at least 1), monospace, lines of 9 rows (the 8-row cell's last for
+// descenders); no shaping. Lines break at newlines and, with a wrap width, at the last space that fits (a word longer
+// than the line stays whole, as shaped text does); each line is aligned within the wrap width (or the widest line).
+// Measuring and drawing walk the same lines. Returns the box's size.
+typedef struct {
+  u32 start, end, cells; // the bytes to draw and how many characters they are
+} ek_text_pixel_line_t;
+
+static u32 ek_text_pixel_next(sp_str_t t, u32 i) { // the byte after the character at i
+  i++;
+  while (i < t.len && ((u8)t.data[i] & 0xC0u) == 0x80u) i++;
+  return i;
+}
+
+// The line from *at; *at moves past it and the space or newline it broke at (past the end: there are no more).
+// max: characters a line holds (0: no limit).
+static bool ek_text_pixel_line(sp_str_t t, u32 *at, u32 max, ek_text_pixel_line_t *out) {
+  u32 i = *at;
+  if (i > t.len) return false;
+  u32 start = i, cells = 0, space = UINT32_MAX, space_cells = 0;
+  while (i < t.len) {
+    u8 c = (u8)t.data[i];
+    if (c == '\n') {
+      *out = (ek_text_pixel_line_t){ start, i, cells };
+      *at = i + 1u;
+      return true;
+    }
+    if (max && cells >= max && c == ' ') { // full: break at this space
+      *out = (ek_text_pixel_line_t){ start, i, cells };
+      *at = i + 1u;
+      return true;
+    }
+    if (max && cells >= max && space != UINT32_MAX) { // full: back to the last space
+      *out = (ek_text_pixel_line_t){ start, space, space_cells };
+      *at = space + 1u;
+      return true;
+    }
+    if (c == ' ') space = i, space_cells = cells;
+    cells++;
+    i = ek_text_pixel_next(t, i);
+  }
+  *out = (ek_text_pixel_line_t){ start, t.len, cells };
+  *at = t.len + 1u;
+  return true;
+}
+
+// Pixel-font text's metrics for the UI's text fields (ek_ui_engine.c), which the shaper can't give: it doesn't know
+// EK_FONT_PIXEL. The same lines as drawing (default spacing, left-aligned, as fields are): where the caret before
+// byte index sits, the byte nearest a point, and the line height.
+typedef struct {
+  f32 advance, line;
+  u32 max; // characters a line holds (0: no limit)
+} ek_text_pixel_grid_t;
+
+static ek_text_pixel_grid_t ek_text_pixel_grid(f32 size, f32 wrap) {
+  if (size <= 0.0f) size = 16.0f;
+  f32 scale = EK_MAX(ek_floorf(size / (f32)EK_PIXEL_FONT_CELL_H + 0.5f), 1.0f);
+  ek_text_pixel_grid_t g = { (f32)EK_PIXEL_FONT_CELL_W * scale, (f32)(EK_PIXEL_FONT_CELL_H + 1u) * scale, 0u };
+  g.max = wrap > 0.0f ? (u32)EK_MAX(ek_floorf((wrap + 0.01f) / g.advance), 1.0f) : 0u;
+  return g;
+}
+
+static ek_vec2_t ek_text_pixel_caret(sp_str_t text, f32 size, f32 wrap, u32 index) {
+  ek_text_pixel_grid_t g = ek_text_pixel_grid(size, wrap);
+  index = EK_MIN(index, (u32)text.len);
+  ek_text_pixel_line_t ln;
+  u32 at = 0, li = 0;
+  while (ek_text_pixel_line(text, &at, g.max, &ln)) {
+    if (index >= ln.start && index <= ln.end) {
+      u32 cells = 0;
+      for (u32 i = ln.start; i < index; i = ek_text_pixel_next(text, i)) cells++;
+      return (ek_vec2_t){ (f32)cells * g.advance, (f32)li * g.line };
+    }
+    li++;
+  }
+  return (ek_vec2_t){ 0.0f, (f32)li * g.line };
+}
+
+static u32 ek_text_pixel_hit(sp_str_t text, f32 size, f32 wrap, ek_vec2_t p) {
+  ek_text_pixel_grid_t g = ek_text_pixel_grid(size, wrap);
+  s32 want = (s32)ek_floorf(p.y / g.line);
+  ek_text_pixel_line_t ln, last = {0};
+  u32 at = 0;
+  s32 li = 0;
+  bool found = false;
+  while (ek_text_pixel_line(text, &at, g.max, &ln)) {
+    last = ln;
+    found = true;
+    if (li++ >= want) break; // the line under the point (the first above the text, the last below it)
+  }
+  if (!found) return 0;
+  f32 col = ek_floorf(p.x / g.advance + 0.5f);
+  u32 n = col <= 0.0f ? 0u : (u32)EK_MIN(col, (f32)last.cells);
+  u32 i = last.start;
+  for (u32 k = 0; k < n && i < last.end; k++) i = ek_text_pixel_next(text, i);
+  return EK_MIN(i, last.end);
+}
+
 static ek_vec2_t ek_text_pixel(ek_t *e, sp_str_t text, ek_vec2_t position, const ek_text_style_t *style, bool draw) {
   f32 size = style && style->size > 0.0f ? style->size : 16.0f;
   f32 scale = EK_MAX(ek_floorf(size / (f32)EK_PIXEL_FONT_CELL_H + 0.5f), 1.0f);
   f32 advance = (f32)EK_PIXEL_FONT_CELL_W * scale + (style ? style->letter_spacing : 0.0f);
   f32 line = (f32)(EK_PIXEL_FONT_CELL_H + 1u) * scale * (style && style->line_spacing > 0.0f ? style->line_spacing : 1.0f);
+  f32 wrap = style ? style->wrap : 0.0f;
+  u32 max = wrap > 0.0f && advance > 0.0f ? (u32)EK_MAX(ek_floorf((wrap + 0.01f) / advance), 1.0f) : 0u;
+  // The lines' widths first (alignment needs the widest).
+  f32 widest = 0.0f;
+  u32 lines = 0, at = 0;
+  ek_text_pixel_line_t ln;
+  while (ek_text_pixel_line(text, &at, max, &ln)) {
+    widest = EK_MAX(widest, (f32)ln.cells * advance);
+    lines++;
+  }
+  ek_vec2_t box = { widest, (f32)(EK_MAX(lines, 1u) - 1u) * line + (f32)EK_PIXEL_FONT_CELL_H * scale };
+  if (!draw || !e->pixel_font.v) return box;
   ek_color_t color = style && (style->color.r | style->color.g | style->color.b | style->color.a) ? style->color : EK_WHITE;
   f32 rad = style ? style->rotation * (EK_PI / 180.0f) : 0.0f;
   ek_text_xform_t xf = { .at = position, .turned = rad != 0.0f };
@@ -105,40 +214,39 @@ static ek_vec2_t ek_text_pixel(ek_t *e, sp_str_t text, ek_vec2_t position, const
     xf.s = ek_sinf(rad);
     xf.at = (ek_vec2_t){ position.x - xf.origin.x, position.y - xf.origin.y };
   } else {
-    position = (ek_vec2_t){ ek_floorf(position.x + 0.5f), ek_floorf(position.y + 0.5f) };
-    xf.at = position;
+    xf.at = (ek_vec2_t){ ek_floorf(position.x + 0.5f), ek_floorf(position.y + 0.5f) };
   }
-  f32 x = 0.0f, y = 0.0f, widest = 0.0f;
-  u32 lines = 1;
+  ek_align_t align = style ? style->align : EK_ALIGN_START;
+  f32 room = wrap > 0.0f ? wrap : widest;
   const f32 tw = 1.0f / (f32)(EK_PIXEL_FONT_COLS * EK_PIXEL_FONT_CELL_W), th = 1.0f / (f32)(6u * EK_PIXEL_FONT_CELL_H);
-  for (u32 i = 0; i < text.len; i++) {
-    u8 c = (u8)text.data[i];
-    if (c == '\n') {
-      widest = EK_MAX(widest, x);
-      x = 0.0f;
-      y += line;
-      lines++;
-      continue;
+  f32 y = 0.0f;
+  at = 0;
+  while (ek_text_pixel_line(text, &at, max, &ln)) {
+    f32 lw = (f32)ln.cells * advance, x = 0.0f;
+    if (align == EK_ALIGN_CENTER) x = ek_floorf((room - lw) * 0.5f);
+    else if (align == EK_ALIGN_END || align == EK_ALIGN_RIGHT) x = ek_floorf(room - lw);
+    for (u32 i = ln.start; i < ln.end; i = ek_text_pixel_next(text, i)) {
+      u32 c = (u8)text.data[i];
+      if (c >= 0x80u) { // one glyph per character: the ellipsis has one, others draw '?'
+        bool ellipsis = i + 2u < text.len && c == 0xE2u && (u8)text.data[i + 1u] == 0x80u && (u8)text.data[i + 2u] == 0xA6u;
+        c = ellipsis ? EK_PIXEL_FONT_ELLIPSIS : '?';
+      }
+      if (c < EK_PIXEL_FONT_FIRST || c >= EK_PIXEL_FONT_FIRST + EK_PIXEL_FONT_COUNT) c = '?';
+      if (c != ' ') {
+        u32 g = c - EK_PIXEL_FONT_FIRST;
+        f32 u0 = (f32)((g % EK_PIXEL_FONT_COLS) * EK_PIXEL_FONT_CELL_W) * tw;
+        f32 v0 = (f32)((g / EK_PIXEL_FONT_COLS) * EK_PIXEL_FONT_CELL_H) * th;
+        f32 x1 = x + (f32)EK_PIXEL_FONT_CELL_W * scale, y1 = y + (f32)EK_PIXEL_FONT_CELL_H * scale;
+        ek_vec2_t corners[4] = { ek_text_xform(&xf, x, y), ek_text_xform(&xf, x1, y), ek_text_xform(&xf, x1, y1),
+                                 ek_text_xform(&xf, x, y1) };
+        f32 uv[4] = { u0, v0, u0 + (f32)EK_PIXEL_FONT_CELL_W * tw, v0 + (f32)EK_PIXEL_FONT_CELL_H * th };
+        ek_render_sprite_pro(e->render, e->pixel_font, corners, uv, color, EK_RENDER_KIND_COVERAGE, 0, 0);
+      }
+      x += advance;
     }
-    if (c >= 0x80u) {
-      while (i + 1u < text.len && ((u8)text.data[i + 1u] & 0xC0u) == 0x80u) i++; // one '?' per character
-      c = '?';
-    }
-    if (c < EK_PIXEL_FONT_FIRST || c >= EK_PIXEL_FONT_FIRST + EK_PIXEL_FONT_COUNT) c = '?';
-    if (draw && c != ' ' && e->pixel_font.v) {
-      u32 g = c - EK_PIXEL_FONT_FIRST;
-      f32 u0 = (f32)((g % EK_PIXEL_FONT_COLS) * EK_PIXEL_FONT_CELL_W) * tw;
-      f32 v0 = (f32)((g / EK_PIXEL_FONT_COLS) * EK_PIXEL_FONT_CELL_H) * th;
-      f32 x1 = x + (f32)EK_PIXEL_FONT_CELL_W * scale, y1 = y + (f32)EK_PIXEL_FONT_CELL_H * scale;
-      ek_vec2_t corners[4] = { ek_text_xform(&xf, x, y), ek_text_xform(&xf, x1, y), ek_text_xform(&xf, x1, y1),
-                               ek_text_xform(&xf, x, y1) };
-      f32 uv[4] = { u0, v0, u0 + (f32)EK_PIXEL_FONT_CELL_W * tw, v0 + (f32)EK_PIXEL_FONT_CELL_H * th };
-      ek_render_sprite_pro(e->render, e->pixel_font, corners, uv, color, EK_RENDER_KIND_COVERAGE, 0, 0);
-    }
-    x += advance;
+    y += line;
   }
-  widest = EK_MAX(widest, x);
-  return (ek_vec2_t){ widest, (f32)(lines - 1u) * line + (f32)EK_PIXEL_FONT_CELL_H * scale };
+  return box;
 }
 
 static void ek_text_api_shutdown(ek_t *e) {

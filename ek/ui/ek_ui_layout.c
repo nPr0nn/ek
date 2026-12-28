@@ -62,6 +62,15 @@ static bool ek_ui_floating(const ek_ui_box_t *b) {
   return b->desc.floating.kind != EK_UI_FLOAT_NONE;
 }
 
+// The box that scrolls this one up and down; 0: none.
+static ek_ui_key_t ek_ui_list_of(ek_ui_t *ui, const ek_ui_box_t *b) {
+  while (!ek_ui_floating(b) && b->parent) {
+    b = ek_ui_at(ui, b->parent);
+    if (b->desc.scroll_y) return b->key;
+  }
+  return (ek_ui_key_t){0};
+}
+
 // The boxes come in build order, which isn't their order in memory: ask for
 // one a few steps ahead.
 static void ek_ui_ahead(const ek_ui_t *ui, u32 n) {
@@ -274,6 +283,7 @@ static void ek_ui_ellipsize(ek_ui_t *ui, ek_ui_box_t *b, f32 width) {
   const c8 *t = b->text.data;
   c8 buf[512];
   u32 len = EK_MIN(b->text.len, (u32)sizeof(buf) - 4u);
+  while (len > 0 && len < b->text.len && ((u8)t[len] & 0xC0u) == 0x80u) len--; // a long text: cut between characters
   u32 lo = 0, hi = len + 1u; // a start of lo bytes fits (0 always counts); hi doesn't
   ek_vec2_t lo_size = { 0, b->text_line.y };
   u32 lo_n = 0;
@@ -341,6 +351,7 @@ static void ek_ui_place_animated(ek_ui_t *ui, ek_ui_box_t *b, ek_ui_node_t *k) {
     }
     b->anim_at[a] += (k->at[a] - b->anim_at[a]) * ui->rate;
     if (ek_absf(b->anim_at[a] - k->at[a]) < 1.0f) b->anim_at[a] = k->at[a];
+    else ui->animating = true;
     k->at[a] = b->anim_at[a];
   }
 }
@@ -352,7 +363,9 @@ static void ek_ui_scroll_step(ek_ui_t *ui, ek_ui_box_t *b, f32 over_x, f32 over_
   b->scroll.x += (b->scroll_target.x - b->scroll.x) * ui->ease;
   b->scroll.y += (b->scroll_target.y - b->scroll.y) * ui->ease;
   if (ek_absf(b->scroll.x - b->scroll_target.x) < 0.25f) b->scroll.x = b->scroll_target.x;
+  else ui->animating = true;
   if (ek_absf(b->scroll.y - b->scroll_target.y) < 0.25f) b->scroll.y = b->scroll_target.y;
+  else ui->animating = true;
 }
 
 // Positions for b's children (its own is set).
@@ -477,7 +490,7 @@ static void ek_ui_emit(ek_ui_t *ui, u32 n, const ek_rect_t *clip, bool in_clicka
     it->hot = b->hot;
     it->active = b->active;
     it->focus = b->focus;
-    it->nav_focus = b->key.v && b->key.v == ui->nav.v && ui->nav_visible && !ui->focus.v;
+    it->nav_focus = b->key.v && b->key.v == ui->nav.v && ui->nav_visible && (!ui->focus.v || ui->osk_open);
     it->selected = (flags & EK_UI_SELECTED) != 0;
     it->disabled = (flags & EK_UI_DISABLED) != 0;
     it->theme = &ui->themes[b->theme];
@@ -500,12 +513,16 @@ static void ek_ui_emit(ek_ui_t *ui, u32 n, const ek_rect_t *clip, bool in_clicka
   if (hits || stops) {
     ek_rect_t visible = ek_ui_intersect(b->rect, *clip);
     u32 next = ui->hit_cur ^ 1u;
-    if (visible.width > 0.0f && visible.height > 0.0f) {
+    bool seen = visible.width > 0.0f && visible.height > 0.0f;
+    if (stops && ui->nav_count[next] < EK_UI_MAX_BOXES) {
+      ek_ui_key_t list = ek_ui_list_of(ui, b);
+      if (seen || list.v) ui->navs[next][ui->nav_count[next]++] = (ek_ui_nav_t){ b->key, seen ? visible : b->rect, group, list, !seen, hit };
+    }
+    if (seen) {
       if (hits && ui->hit_count[next] < EK_UI_MAX_BOXES) {
         ui->hits[next][ui->hit_count[next]++] = b->key.v ? (ek_ui_hit_t){ b->key, visible, hit, b->desc.cursor }
                                                          : (ek_ui_hit_t){ b->key, visible, EK_UI_OPAQUE, 0 };
       }
-      if (stops && ui->nav_count[next] < EK_UI_MAX_BOXES) ui->navs[next][ui->nav_count[next]++] = (ek_ui_nav_t){ b->key, visible, group, hit };
     }
   }
   if (ui->nodes[n].first) {
@@ -620,6 +637,7 @@ void ek_ui_frame_end(ek_ui_t *ui) {
   ek_ui_fit(ui, count, 1);
   ek_ui_flow_y(ui, count);
   ek_ui_emit_all(ui);
+  ek_ui_nav_enters(ui);
   ek_ui_nav_scroll(ui);
   ek_ui_dock_frame_end(ui);
   ek_ui_tabs_frame_end(ui);

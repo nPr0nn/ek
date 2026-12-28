@@ -2,10 +2,6 @@
 
 #define EK_SCRIPT_MAX_TOKENS 12u
 
-static const f64 ek_script_pow10[23] = {
-  1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,  1e8,  1e9,  1e10, 1e11,
-  1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
-};
 
 static const c8 ek_script_hex[] = "0123456789ABCDEF";
 
@@ -45,88 +41,6 @@ static u32 ek_script_f32_bits(f32 v) {
 }
 
 // ---------------------------------------------------------------------------
-// Floats
-
-bool ek_script_parse_f32(sp_str_t t, f32 *out) {
-  if (t.len == 13 && sp_mem_is_equal(t.data, "bits:", 5)) {
-    u32 bits = 0;
-    for (u32 i = 5; i < 13; i++) {
-      c8 c = t.data[i];
-      u32 d;
-      if (c >= '0' && c <= '9') d = (u32)(c - '0');
-      else if (c >= 'a' && c <= 'f') d = (u32)(c - 'a') + 10u;
-      else if (c >= 'A' && c <= 'F') d = (u32)(c - 'A') + 10u;
-      else return false;
-      bits = bits << 4 | d;
-    }
-    EK_MEM_COPY(out, &bits, 4);
-    return true;
-  }
-  u64 i = 0;
-  bool neg = false;
-  if (i < t.len && (t.data[i] == '-' || t.data[i] == '+')) {
-    neg = t.data[i] == '-';
-    i++;
-  }
-  u64 m = 0;
-  u32 digits = 0, frac = 0;
-  bool dot = false;
-  for (; i < t.len; i++) {
-    c8 c = t.data[i];
-    if (c == '.' && !dot) {
-      dot = true;
-      continue;
-    }
-    if (c < '0' || c > '9' || digits == 19) return false;
-    m = m * 10u + (u64)(c - '0');
-    digits++;
-    if (dot) frac++;
-  }
-  if (!digits || frac >= EK_ARRAY_COUNT(ek_script_pow10)) return false;
-  // One correctly rounded division, then one rounding to f32: the same bits
-  // on every platform (and ek_script_f32 checks them).
-  f64 v = (f64)m / ek_script_pow10[frac];
-  *out = (f32)(neg ? -v : v);
-  return true;
-}
-
-// m with k decimals: 5, 2 -> "0.05".
-static sp_str_t ek_script_fixed(c8 buf[32], bool neg, u64 m, u32 k) {
-  c8 digits[24];
-  u32 n = 0;
-  do {
-    digits[n++] = (c8)('0' + m % 10u);
-    m /= 10u;
-  } while (m);
-  while (n <= k) digits[n++] = '0';
-  u32 len = 0;
-  if (neg) buf[len++] = '-';
-  for (u32 i = n; i > 0; i--) {
-    if (i == k && k) buf[len++] = '.';
-    buf[len++] = digits[i - 1];
-  }
-  return (sp_str_t){ .data = buf, .len = len };
-}
-
-sp_str_t ek_script_f32(f32 value, c8 buf[32]) {
-  u32 bits = ek_script_f32_bits(value);
-  if (((bits >> 23) & 0xFFu) != 0xFFu) { // finite
-    bool neg = bits >> 31;
-    f64 a = neg ? -(f64)value : (f64)value;
-    for (u32 k = 0; k <= 12; k++) {
-      f64 scaled = a * ek_script_pow10[k];
-      if (scaled >= 1e15) break;
-      sp_str_t s = ek_script_fixed(buf, neg, (u64)(scaled + 0.5), k);
-      f32 back;
-      if (ek_script_parse_f32(s, &back) && ek_script_f32_bits(back) == bits) return s;
-    }
-  }
-  EK_MEM_COPY(buf, "bits:", 5);
-  for (u32 i = 0; i < 8; i++) buf[5 + i] = ek_script_hex[(bits >> (28 - 4 * i)) & 0xFu];
-  return (sp_str_t){ .data = buf, .len = 13 };
-}
-
-// ---------------------------------------------------------------------------
 // Writing
 
 static void ek_script_put(ek_script_text_t *o, const c8 *s, u64 n) {
@@ -156,7 +70,7 @@ static void ek_script_put_u64(ek_script_text_t *o, u64 v) {
 
 static void ek_script_put_f32(ek_script_text_t *o, f32 v) {
   c8 buf[32];
-  sp_str_t s = ek_script_f32(v, buf);
+  sp_str_t s = ek_f32_to_text(v, buf);
   ek_script_put(o, s.data, s.len);
 }
 
@@ -607,7 +521,7 @@ static bool ek_script_options(ek_script_parser_t *ps, const ek_script_token_t *t
 
 static bool ek_script_floats(ek_script_parser_t *ps, const ek_script_token_t *tok, u32 from, u32 n, f32 *out) {
   for (u32 i = 0; i < n; i++) {
-    if (!ek_script_parse_f32(tok[from + i].s, &out[i])) {
+    if (!ek_f32_from_text(tok[from + i].s, &out[i])) {
       ek_script_fail(ps, "not a number:", tok[from + i].s);
       return false;
     }
@@ -617,7 +531,7 @@ static bool ek_script_floats(ek_script_parser_t *ps, const ek_script_token_t *to
 
 static bool ek_script_is_number(ek_script_token_t t) {
   f32 v;
-  return !t.quoted && ek_script_parse_f32(t.s, &v);
+  return !t.quoted && ek_f32_from_text(t.s, &v);
 }
 
 static void ek_script_line(ek_script_parser_t *ps, sp_str_t line) {

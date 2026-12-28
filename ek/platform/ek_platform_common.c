@@ -50,6 +50,15 @@ void ek_window_warn_unsupported(const c8 *window_system, const ek_window_desc_t 
   }
 }
 
+bool ek_window_fit_work_area(u32 *width, u32 *height, u32 work_width, u32 work_height) {
+  if (!work_width || !work_height || !*width || !*height) return false;
+  f32 fit = EK_MIN(0.9f * (f32)work_width / (f32)*width, 0.9f * (f32)work_height / (f32)*height);
+  if (fit >= 1.0f) return false;
+  *width = EK_MAX((u32)((f32)*width * fit), 1u);
+  *height = EK_MAX((u32)((f32)*height * fit), 1u);
+  return true;
+}
+
 // For backends: a key's label from the character it types (0: none), as
 // ek_platform_key_label promises: upper-cased (ASCII and Latin-1; other
 // scripts as they come), else the key's name.

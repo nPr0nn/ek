@@ -1,0 +1,24 @@
+# A fixed run of sample 31 (pixel-art splats), the panel off (it shows wall-clock numbers): the island turning
+# under the pixel-art shader, then an orbit drag, the pass off (the raw splats), the mesh instead, perspective,
+# and back to the splats with the shader. The splats' sort (GPU or lanes) and the shader's palette must give the
+# same pixels on any lane count. Used by tests/automation/run.sh.
+0 resize 1280 720
+0 scale 1
+0 dt 0.016666668
+0 key H
+0 mouse_enter 100 600
+20 screenshot "SHOT_a.png"
+21 mouse_down LEFT 640 360
+22 mouse_move 600 350
+23 mouse_move 560 340
+24 mouse_up LEFT 560 340
+28 screenshot "SHOT_b.png"
+29 key E
+32 screenshot "SHOT_c.png"
+33 key M
+36 screenshot "SHOT_d.png"
+37 key M
+38 key E
+39 key P
+44 screenshot "SHOT_e.png"
+45 quit

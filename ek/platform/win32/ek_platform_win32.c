@@ -92,6 +92,10 @@ u64 ek_platform_time_ns(void) {
 bool ek_platform_frame_driven(void) {
   return false;
 }
+u64 ek_platform_frame_time_ns(ek_platform_t *p) {
+  (void)p;
+  return ek_platform_time_ns();
+}
 
 void ek_platform_sleep_ns(u64 ns) {
   HANDLE timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
@@ -284,6 +288,16 @@ bool ek_platform_thread_start(ek_thread_t *thread, ek_thread_fn_t *fn, void *arg
   }
   thread->os = (u64)(uintptr_t)handle;
   return true;
+}
+
+void ek_platform_thread_yields(void) {
+  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+}
+
+u64 ek_platform_thread_ran_ns(void) {
+  FILETIME born, gone, kernel, user;
+  if (!GetThreadTimes(GetCurrentThread(), &born, &gone, &kernel, &user)) return 0;
+  return (((u64)kernel.dwHighDateTime << 32 | kernel.dwLowDateTime) + ((u64)user.dwHighDateTime << 32 | user.dwLowDateTime)) * 100ull;
 }
 
 void ek_platform_thread_join(ek_thread_t *thread) {
@@ -532,7 +546,10 @@ ek_err_t ek_platform_file_info(ek_platform_t *p, ek_arena_t *arena, sp_str_t pat
   ek_temp_end(t);
   if (!ok) return ek_win32_error(e);
   bool dir = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-  *out = (ek_file_info_t){ .name = ek_path_name(path), .is_dir = dir,
+  bool symlink = (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+  sp_str_t name = ek_path_name(path);
+  bool hidden = (data.dwFileAttributes & FILE_ATTRIBUTE_HIDDEN) != 0 || (name.len > 0 && name.data[0] == '.');
+  *out = (ek_file_info_t){ .name = name, .is_dir = dir, .is_symlink = symlink, .is_hidden = hidden,
                            .size = dir ? 0u : (u64)data.nFileSizeHigh << 32 | data.nFileSizeLow,
                            .modified = ek_win32_unix_time(data.ftLastWriteTime),
                            .modified_ns = ek_win32_unix_ns(data.ftLastWriteTime) };
@@ -663,7 +680,10 @@ ek_err_t ek_platform_dir_list(ek_platform_t *p, ek_arena_t *arena, sp_str_t path
       }
       if (n == total) break;
       bool dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-      list[n++] = (ek_file_info_t){ .name = ek_win32_utf8(arena, fd.cFileName, -1), .is_dir = dir,
+      bool symlink = (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+      sp_str_t ename = ek_win32_utf8(arena, fd.cFileName, -1);
+      bool hidden = (fd.dwFileAttributes & FILE_ATTRIBUTE_HIDDEN) != 0 || (ename.len > 0 && ename.data[0] == '.');
+      list[n++] = (ek_file_info_t){ .name = ename, .is_dir = dir, .is_symlink = symlink, .is_hidden = hidden,
                                     .size = dir ? 0u : (u64)fd.nFileSizeHigh << 32 | fd.nFileSizeLow,
                                     .modified = ek_win32_unix_time(fd.ftLastWriteTime) };
     } while (FindNextFileW(find, &fd));
@@ -734,6 +754,58 @@ ek_err_t ek_platform_known_dir(ek_platform_t *p, ek_arena_t *arena, ek_known_dir
   }
   *out = ek_win32_utf8(arena, w, -1);
   CoTaskMemFree(w);
+  return EK_OK;
+}
+
+ek_err_t ek_platform_file_trash(ek_platform_t *p, ek_arena_t *arena, sp_str_t path) {
+  (void)p;
+  if (!path.len) return EK_ERR_INVALID_ARGUMENT;
+  ek_temp_t t = ek_temp_begin(arena);
+  int wlen = MultiByteToWideChar(CP_UTF8, 0, path.data, (int)path.len, NULL, 0);
+  if (wlen <= 0) { ek_temp_end(t); return EK_ERR_INVALID_ARGUMENT; }
+  wchar_t *w = EK_PUSH_ARRAY(arena, wchar_t, (u64)wlen + 2u);
+  MultiByteToWideChar(CP_UTF8, 0, path.data, (int)path.len, w, wlen);
+  for (int i = 0; i < wlen; i++) if (w[i] == L'/') w[i] = L'\\';
+  w[wlen] = 0;
+  w[wlen + 1] = 0; // SHFileOperationW requires a double-null-terminated list
+  SHFILEOPSTRUCTW op = {
+    .wFunc = FO_DELETE,
+    .pFrom = w,
+    .fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT,
+  };
+  int res = SHFileOperationW(&op);
+  ek_temp_end(t);
+  return res == 0 && !op.fAnyOperationsAborted ? EK_OK : EK_ERR_IO;
+}
+
+ek_err_t ek_platform_volumes(ek_platform_t *p, ek_arena_t *arena, ek_volume_info_t **out, u32 *count) {
+  (void)p;
+  *out = NULL;
+  *count = 0;
+  wchar_t buf[512];
+  DWORD len = GetLogicalDriveStringsW((DWORD)EK_ARRAY_COUNT(buf) - 1u, buf);
+  if (!len || len >= EK_ARRAY_COUNT(buf)) return EK_OK;
+  ek_volume_info_t tmp[32];
+  u32 n = 0;
+  for (wchar_t *cur = buf; *cur && n < EK_ARRAY_COUNT(tmp);) {
+    u32 dlen = 0;
+    while (cur[dlen]) dlen++;
+    ULARGE_INTEGER avail = {0}, total = {0}, total_free = {0};
+    if (GetDiskFreeSpaceExW(cur, &avail, &total, &total_free) && total.QuadPart > 0) {
+      wchar_t vname[128] = {0};
+      GetVolumeInformationW(cur, vname, (DWORD)EK_ARRAY_COUNT(vname), NULL, NULL, NULL, NULL, 0);
+      sp_str_t pstr = ek_win32_utf8(arena, cur, (int)dlen);
+      sp_str_t lstr = vname[0] ? ek_win32_utf8(arena, vname, -1) : pstr;
+      tmp[n++] = (ek_volume_info_t){ .path = pstr, .label = lstr, .total = total.QuadPart, .free = avail.QuadPart };
+    }
+    cur += dlen + 1;
+  }
+  if (n) {
+    ek_volume_info_t *list = EK_PUSH_ARRAY(arena, ek_volume_info_t, n);
+    EK_MEM_COPY(list, tmp, (u64)n * sizeof(ek_volume_info_t));
+    *out = list;
+    *count = n;
+  }
   return EK_OK;
 }
 

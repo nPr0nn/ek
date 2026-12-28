@@ -179,6 +179,12 @@ static void ek_live_loop_begin(ek_t *e) {
   e->frame_dt = f.dt;
 }
 
+static void ek_live_loop_stop(ek_t *e) {
+  if (!e->live_loop || e->live_loop->state == EK_LIVE_LOOP_IDLE) return;
+  e->live_loop->state = EK_LIVE_LOOP_IDLE;
+  EK_LOG(EK_LOG_INFO, "loop", "live loop stopped: the game's state changed shape");
+}
+
 static void ek_live_loop_shutdown(ek_t *e) {
   ek_live_loop_t *l = e->live_loop;
   if (!l) return;
@@ -351,6 +357,7 @@ static void ek_reload_unwatch_sound(ek_t *e, u32 h) { (void)e; (void)h; }
 static void ek_reload_assets_tick(ek_t *e) { (void)e; }
 static void ek_live_loop_begin(ek_t *e) { (void)e; }
 static void ek_live_loop_shutdown(ek_t *e) { (void)e; }
+static void ek_live_loop_stop(ek_t *e) { (void)e; }
 
 #endif
 

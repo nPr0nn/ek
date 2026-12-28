@@ -1,0 +1,394 @@
+// Sample 34's second light solver: holographic radiance cascades, for light that leaves its source the same way in
+// every direction (lamps, walls, fog). Where rc.bento marches rays, this joins them: a segment crossing 2L columns is
+// two segments crossing L, so log2(width) passes know what every long segment carries, whatever is in its way. Walls,
+// lamps and fog are all just cells with a colour and an opacity: the cost is the same for an empty room and a full one.
+//
+// Twice a frame, once with segments running along x (slopes within 45 degrees of it) and once along y ("along" is the
+// axis they run on, "across" the other):
+//   hrc_cells    (once) the world as cells (spacing px a side): for half a cell's crossing, straight and diagonal, the
+//                light it gives off and how much it stops
+//   hrc_join     up, L = 2, 4, ... N/2: what each segment sends out of its two ends, and how much it stops
+//   hrc_arrive   down, L = N/2 ... 1: the light arriving at each segment's two ends from everything beyond them. Half
+//                of it is its parents' arrivals, the other half what its sibling sends (and lets through)
+//   hrc_gather   a cell's fluence: the mean of the light passing through it, over every segment of one column
+//
+// A segment is (block, rise, row): it crosses columns block * L to block * L + L and climbs `rise` rows (-L to L) from
+// `row`. A parent with an even rise has two children of half of it; an odd rise can't be halved, so it is the mean of
+// the two ways to bend. hrc_arrive reads the same links the other way round, so light goes from p to q exactly as it
+// goes from q to p.
+//
+// Rows wrap round through one dark wall row: a segment leaving at the bottom stops there and goes on at the top as
+// another one, and no memory is spent on rows outside the world. Blocks past the world's end are left out.
+//
+// What is stored: opacity, not transmittance (few bits keep 1e-3 of fog, but not 1 - 1e-3), and a channel each, so
+// coloured glass works. Arrivals are mean radiance, not energy: the weights below add up to 1, which keeps a uniform
+// glow uniform (probe.c's furnace). Memory is what limits this solver: every record is as few words as look the same.
+import std;
+import rc_shared;
+
+// Must match main.c's hrc_params_t.
+[[layout(.Std140)]]
+struct Params {
+	grid:  u32x4, // cells across, down, px a cell, the world's width in px
+	seg:   u32x4, // L, blocks, rows (with the dark one), 1 when segments run along y
+	mem:   u32x4, // first u32x2s: children's kept (join) or own kept (arrive), kept out, children's other, other out (two a u32x2)
+	arr:   u32x4, // first u32x2s: parents' arrivals, arrivals out; 1 at the top (no parents); the cells
+	light: u32x4, // first f32x4s: fluence, caustics, light from the cascades; the world's pixel count (emission)
+	extra: u32x4, // caustics across, down; the cascades' probes across, down
+	look:  f32x4, // the cascades' spacing (0: none), 0, 0, 0
+}
+
+struct Data {
+	[[constant(0)]] p:     Params,
+	[[storage(4)]]  prims: [array; _]f32x4,
+	[[storage(5)]]  scene: [array; _]f32x4,
+	[[storage(6)]]  mem:   [array; _]u32x2,
+	[[storage(7)]]  light: [array; _]f32x4,
+}
+
+// The length of a crossing over a column's width, straight and diagonal. A climb of r in L columns is made of r
+// diagonals and L - r straights: with 1 and sqrt 2 it would come out up to 8.2 % too long (an octagon for a circle),
+// so both are scaled to be off by 4 % at most either way.
+const STRAIGHT: f32 = 0.96043387;
+const DIAGONAL: f32 = 1.35825863;
+
+// How a cell's light divides over the segments of one column: the angle each stands for (rises -1, 0, 1), over the
+// whole circle: (pi / 2 - ln 2) / 2 pi and (ln 2 / 2) / 2 pi. Both ways along both axes they add up to 1.
+const LEVEL: f32 = 0.13968213;
+const SLOPED: f32 = 0.05515893;
+
+fn v3(v: f32x4) -> f32x3 {
+	return f32x3 { v.x, v.y, v.z };
+}
+
+// Light in a word: 9 bits a channel and a shared exponent (0.2 % steps of the brightest). The exponent comes from a half
+// float's bits: no logarithms.
+fn pack_light(c: f32x3) -> u32 {
+	let m = std::max3(c.x, c.y, c.z);
+	let e = std::clamp((std::pack_half2x16(f32x2 { std::min(m, 60000.0), 0.0 }) >> 10) & 31, 1, 30);
+	let scale = 256.0 / std::unpack_half2x16(e << 10).x;
+	let q = std::min(c * scale + 0.5, f32x3 { 511.0, 511.0, 511.0 });
+	return (q.x as u32) | ((q.y as u32) << 9) | ((q.z as u32) << 18) | (e << 27);
+}
+
+fn unpack_light(w: u32) -> f32x3 {
+	let scale = std::unpack_half2x16((w >> 27) << 10).x * (1.0 / 256.0);
+	return f32x3 { (w & 511) as f32, ((w >> 9) & 511) as f32, ((w >> 18) & 511) as f32 } * scale;
+}
+
+// Opacity in a word: the square root of each channel in 10 bits, so thin fog (0.001 a step) keeps 5 of them, and a wall
+// is exactly 1.
+fn pack_stop(c: f32x3) -> u32 {
+	let q = std::sqrt(std::saturate(c)) * 1023.0 + 0.5;
+	return (q.x as u32) | ((q.y as u32) << 10) | ((q.z as u32) << 20);
+}
+
+fn unpack_stop(w: u32) -> f32x3 {
+	let q = f32x3 { (w & 1023) as f32, ((w >> 10) & 1023) as f32, ((w >> 20) & 1023) as f32 } * (1.0 / 1023.0);
+	return q * q;
+}
+
+// What a segment or half a cell keeps, 2 words.
+struct Kept {
+	light: f32x3, // what it sends towards its sibling
+	stop:  f32x3, // opacity
+}
+
+fn load_kept(mem: &storage [array; _]u32x2, at: u32) -> Kept {
+	let w = mem[at];
+	return Kept { unpack_light(w.x), unpack_stop(w.y) };
+}
+
+// The light arriving at a segment's ends, 2 words.
+struct Arriving {
+	near: f32x3,
+	far:  f32x3,
+}
+
+fn load_arriving(mem: &storage [array; _]u32x2, at: u32) -> Arriving {
+	let w = mem[at];
+	return Arriving { unpack_light(w.x), unpack_light(w.y) };
+}
+
+// ---------------------------------------------------------------------------
+// Cells
+
+[[stage(.Compute), workgroup_size(256, 1, 1)]]
+fn hrc_cells(d: Data) with (dispatch: std::Dispatch) {
+	let i = dispatch.thread.id.x;
+	let cw = d.p.grid.x;
+	thread if i >= cw * d.p.grid.y {
+		return;
+	}
+	let g = d.p.grid.z;
+	let w = d.p.grid.w;
+	let h = d.p.light.w / w;
+	let solid = 0.0;                              // how much of the cell is solid
+	let glow = f32x3 { 0.0, 0.0, 0.0 };           // its light, by that
+	let sigma = f32x3 { 0.0, 0.0, 0.0 };          // fog and filters: absorption a px
+	let haze = f32x3 { 0.0, 0.0, 0.0 };           // their light, by it
+	let k: u32 = 0;
+	for ; k < g * g; k += 1 {
+		let x = std::min((i % cw) * g + k % g, w - 1);
+		let y = std::min((i / cw) * g + k / g, h - 1);
+		let at = y * w + x;
+		let s = d.scene[at];
+		let cover = s.y >= 0.0 ? std::saturate(0.5 - s.x) : 0.0;
+		let emit = v3(d.scene[d.p.light.w + at]);
+		if cover > 0.0 {
+			let obj = s.y as u32;
+			let mat = rc_shared::material(&d.prims, obj);
+			if mat == rc_shared::FILTER {
+				sigma = sigma + v3(d.prims[obj * 4 + 2]) * cover;
+				cover = 0.0;
+			} else {
+				solid = solid + cover;
+				if mat == rc_shared::LIGHT {
+					if d.prims[obj * 4 + 3].x < -1.5 { // a spot's light is the cascades'
+						glow = glow + v3(d.prims[obj * 4 + 2]) * cover;
+					}
+				} else if mat == rc_shared::WALL {
+					glow = glow + emit * cover;
+				}
+			}
+		}
+		if s.z > 0.0 {
+			let fog = s.z * (1.0 - cover);
+			sigma = sigma + f32x3 { fog, fog, fog };
+			haze = haze + emit * fog;
+		}
+	}
+	let n = 1.0 / (g * g) as f32;
+	let through = std::sqrt(1.0 - std::min(solid * n, 1.0)); // past the solid part, half a cell of it
+	let face = glow / std::max(solid, 1e-6);
+	let air = haze / std::max(sigma, f32x3 { 1e-9, 1e-9, 1e-9 });
+	let j: u32 = 0;
+	for ; j < 2; j += 1 {
+		let len = 0.5 * g as f32 * (j == 0 ? STRAIGHT : DIAGONAL);
+		let clear = std::exp(-sigma * (n * len));
+		let light = face * (1.0 - through) + air * (f32x3 { 1.0, 1.0, 1.0 } - clear) * through;
+		d.mem[d.p.arr.w + j * cw * d.p.grid.y + i] = u32x2 { pack_light(light), pack_stop(f32x3 { 1.0, 1.0, 1.0 } - clear * through) };
+	}
+}
+
+// Half a crossing of the cell at (column, row).
+fn half_cell(p: Params, mem: &storage [array; _]u32x2, column: u32, row: u32, slope: u32) -> Kept {
+	if row + 1 == p.seg.z { // the dark row
+		return Kept { f32x3 { 0.0, 0.0, 0.0 }, f32x3 { 1.0, 1.0, 1.0 } };
+	}
+	let cell = p.seg.w == 0 ? row * p.grid.x + column : column * p.grid.x + row;
+	return load_kept(mem, p.arr.w + slope * p.grid.x * p.grid.y + cell);
+}
+
+// ---------------------------------------------------------------------------
+// Segments
+
+// What a segment sends out of its far end and its near end, and its opacity.
+struct Segment {
+	far:  f32x3,
+	near: f32x3,
+	stop: f32x3,
+}
+
+fn wrap(p: Params, row: i32) -> u32 {
+	let n = p.seg.z as i32;
+	let r = row < 0 ? row + n : row;
+	return (r >= n ? r - n : r) as u32;
+}
+
+fn columns(p: Params) -> u32 {
+	return p.seg.w == 0 ? p.grid.x : p.grid.y;
+}
+
+fn one_column(p: Params, mem: &storage [array; _]u32x2, column: u32, rise: i32, row: u32) -> Segment {
+	if column >= columns(p) {
+		return Segment { f32x3 { 0.0, 0.0, 0.0 }, f32x3 { 0.0, 0.0, 0.0 }, f32x3 { 1.0, 1.0, 1.0 } };
+	}
+	let slope = std::abs(rise) as u32;
+	let a = half_cell(p, mem, column, row, slope);
+	let b = half_cell(p, mem, column, wrap(p, row as i32 + rise), slope);
+	let ta = f32x3 { 1.0, 1.0, 1.0 } - a.stop;
+	let tb = f32x3 { 1.0, 1.0, 1.0 } - b.stop;
+	return Segment { b.light + a.light * tb, a.light + b.light * ta, a.stop + b.stop * ta };
+}
+
+// A child of length l, from the pass below.
+fn child(p: Params, mem: &storage [array; _]u32x2, l: u32, block: u32, rise: i32, row: u32) -> Segment {
+	if l == 1 {
+		return one_column(p, mem, block, rise, row);
+	}
+	if block * l >= columns(p) {
+		return Segment { f32x3 { 0.0, 0.0, 0.0 }, f32x3 { 0.0, 0.0, 0.0 }, f32x3 { 1.0, 1.0, 1.0 } };
+	}
+	let i = (block * (2 * l + 1) + (rise + l as i32) as u32) * p.seg.z + row;
+	let k = load_kept(mem, p.mem.x + i);
+	let pair = mem[p.mem.z + (i >> 1)];
+	let other = unpack_light((i & 1) == 0 ? pair.x : pair.y);
+	if (block & 1) == 0 {
+		return Segment { k.light, other, k.stop };
+	}
+	return Segment { other, k.light, k.stop };
+}
+
+[[stage(.Compute), workgroup_size(256, 1, 1)]]
+fn hrc_join(d: Data) with (dispatch: std::Dispatch) {
+	let i = dispatch.thread.id.x;
+	let l = d.p.seg.x;
+	let span = 2 * l + 1;
+	let rows = d.p.seg.z;
+	thread if i >= d.p.seg.y * span * rows {
+		return;
+	}
+	let row = i % rows;
+	let rise = ((i / rows) % span) as i32 - l as i32;
+	let block = i / rows / span;
+	let half = l / 2;
+	let far = f32x3 { 0.0, 0.0, 0.0 };
+	let near = f32x3 { 0.0, 0.0, 0.0 };
+	let stop = f32x3 { 0.0, 0.0, 0.0 };
+	// An even rise: two halves of it. An odd one: the mean of both ways to bend by one.
+	let ways: u32 = (rise & 1) != 0 ? 2 : 1;
+	let w = 1.0 / ways as f32;
+	let k: u32 = 0;
+	for ; k < ways; k += 1 {
+		let a = (rise - (rise & 1)) / 2 + k as i32;
+		let first = child(d.p, &d.mem, half, block * 2, a, row);
+		let second = child(d.p, &d.mem, half, block * 2 + 1, rise - a, wrap(d.p, row as i32 + a));
+		far = far + (second.far + first.far * (f32x3 { 1.0, 1.0, 1.0 } - second.stop)) * w;
+		near = near + (first.near + second.near * (f32x3 { 1.0, 1.0, 1.0 } - first.stop)) * w;
+		stop = stop + (first.stop + second.stop * (f32x3 { 1.0, 1.0, 1.0 } - first.stop)) * w;
+	}
+	// The end facing the sibling is kept for hrc_arrive; the other only serves the next join.
+	let even = (block & 1) == 0;
+	d.mem[d.p.mem.y + i] = u32x2 { pack_light(even ? far : near), pack_stop(stop) };
+	if d.p.arr.z == 0 {
+		let o = pack_light(even ? near : far);
+		if (i & 1) == 0 {
+			d.mem[d.p.mem.w + (i >> 1)].x = o;
+		} else {
+			d.mem[d.p.mem.w + (i >> 1)].y = o;
+		}
+	}
+}
+
+// The angle a parent of length l and rise r stands for, over 1 / l: the integral of 1 / (1 + m^2) (m: the slope) under
+// a hat one rise wide either side, to second order; at the ends, where half the hat is, at its centroid.
+fn angle_of(l: f32, r: f32) -> f32 {
+	let m = r / l;
+	if std::abs(r) >= l {
+		let e = 1.0 - 1.0 / (3.0 * l);
+		return 0.5 / (1.0 + e * e);
+	}
+	let g = 1.0 / (1.0 + m * m);
+	return g + (6.0 * m * m - 2.0) * g * g * g / (12.0 * l * l);
+}
+
+[[stage(.Compute), workgroup_size(256, 1, 1)]]
+fn hrc_arrive(d: Data) with (dispatch: std::Dispatch) {
+	let i = dispatch.thread.id.x;
+	let l = d.p.seg.x;
+	let span = 2 * l + 1;
+	let rows = d.p.seg.z;
+	thread if i >= d.p.seg.y * span * rows {
+		return;
+	}
+	let row = i % rows;
+	let rise = ((i / rows) % span) as i32 - l as i32;
+	let block = i / rows / span;
+	let even = (block & 1) == 0;
+	let near_in = f32x3 { 0.0, 0.0, 0.0 }; // the light arriving at its near end, going up the columns
+	let far_in = f32x3 { 0.0, 0.0, 0.0 };
+	let sum = 0.0;
+	let up = 2 * l;
+	let bend: i32 = -1;
+	for ; bend <= 1; bend += 1 {
+		// The parent that has this segment for one half, bent by `bend`.
+		let r = 2 * rise + bend;
+		let mate = r - rise; // the other half's rise
+		if std::abs(mate) > l as i32 {
+			continue;
+		}
+		let w = (bend == 0 ? 1.0 : 0.5) * angle_of(up as f32, r as f32);
+		sum = sum + w;
+		let start = even ? row : wrap(d.p, row as i32 - mate); // the parent's first row
+		let other = even ? block + 1 : block - 1;
+		let other_row = even ? wrap(d.p, row as i32 + rise) : start;
+		let mate_light = f32x3 { 0.0, 0.0, 0.0 };
+		let mate_stop = f32x3 { 1.0, 1.0, 1.0 };
+		if l == 1 {
+			let s = one_column(d.p, &d.mem, other, mate, other_row);
+			mate_light = even ? s.near : s.far;
+			mate_stop = s.stop;
+		} else if other * l < columns(d.p) {
+			let s = load_kept(&d.mem, d.p.mem.x + (other * span + (mate + l as i32) as u32) * rows + other_row);
+			mate_light = s.light;
+			mate_stop = s.stop;
+		}
+		let pn = f32x3 { 0.0, 0.0, 0.0 };
+		let pf = f32x3 { 0.0, 0.0, 0.0 };
+		if d.p.arr.z == 0 {
+			let q = load_arriving(&d.mem, d.p.arr.x + (block / 2 * (2 * up + 1) + (r + up as i32) as u32) * rows + start);
+			pn = q.near;
+			pf = q.far;
+		}
+		if even {
+			near_in = near_in + pn * w;
+			far_in = far_in + (mate_light + pf * (f32x3 { 1.0, 1.0, 1.0 } - mate_stop)) * w;
+		} else {
+			near_in = near_in + (mate_light + pn * (f32x3 { 1.0, 1.0, 1.0 } - mate_stop)) * w;
+			far_in = far_in + pf * w;
+		}
+	}
+	let k = 1.0 / sum;
+	d.mem[d.p.arr.y + i] = u32x2 { pack_light(near_in * k), pack_light(far_in * k) };
+}
+
+// ---------------------------------------------------------------------------
+// Fluence
+
+[[stage(.Compute), workgroup_size(256, 1, 1)]]
+fn hrc_gather(d: Data) with (dispatch: std::Dispatch) {
+	let i = dispatch.thread.id.x;
+	let cw = d.p.grid.x;
+	thread if i >= cw * d.p.grid.y {
+		return;
+	}
+	let cx = i % cw;
+	let cy = i / cw;
+	let column = d.p.seg.w == 0 ? cx : cy;
+	let row = d.p.seg.w == 0 ? cy : cx;
+	let rows = d.p.seg.z;
+	let sum = f32x3 { 0.0, 0.0, 0.0 };
+	let rise: i32 = -1;
+	for ; rise <= 1; rise += 1 {
+		let slope = std::abs(rise) as u32;
+		let me = half_cell(d.p, &d.mem, column, row, slope);
+		let clear = f32x3 { 1.0, 1.0, 1.0 } - me.stop;
+		// The segment whose first half is in this cell, and the one whose second half is: the light entering that half
+		// from either side.
+		let up = wrap(d.p, row as i32 + rise);
+		let down = wrap(d.p, row as i32 - rise);
+		let first = load_arriving(&d.mem, d.p.arr.y + (column * 3 + (rise + 1) as u32) * rows + row);
+		let second = load_arriving(&d.mem, d.p.arr.y + (column * 3 + (rise + 1) as u32) * rows + down);
+		let next = half_cell(d.p, &d.mem, column, up, slope);
+		let last = half_cell(d.p, &d.mem, column, down, slope);
+		let entering = first.near + (next.light + first.far * (f32x3 { 1.0, 1.0, 1.0 } - next.stop))
+		             + second.far + (last.light + second.near * (f32x3 { 1.0, 1.0, 1.0 } - last.stop));
+		// Through the half, its light is the mean of what enters and what leaves.
+		let mean = (entering * (f32x3 { 1.0, 1.0, 1.0 } + clear) + me.light * 4.0) * 0.5;
+		sum = sum + mean * ((rise == 0 ? LEVEL : SLOPED) * 0.5);
+	}
+	let at = d.p.light.x + i;
+	if d.p.seg.w == 0 {
+		// The first of the two: the rest of the light goes in here too.
+		let g = d.p.grid.z as f32;
+		let pos = f32x2 { (cx as f32 + 0.5) * g, (cy as f32 + 0.5) * g };
+		sum = sum + rc_shared::sample_probes(&d.light, d.p.light.y, d.p.extra.x, d.p.extra.y, 2.0, pos);
+		if d.p.look.x > 0.0 {
+			sum = sum + rc_shared::sample_probes(&d.light, d.p.light.z, d.p.extra.z, d.p.extra.w, d.p.look.x, pos);
+		}
+	} else {
+		sum = sum + v3(d.light[at]);
+	}
+	d.light[at] = f32x4 { sum.x, sum.y, sum.z, 1.0 };
+}

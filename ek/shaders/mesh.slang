@@ -29,6 +29,10 @@ struct Scene {
   // What every lit pixel reads (ek_render_mesh.c's EK_R3D_DATA_*): the
   // environment's record, the shadow views, the first 64 lights. Only the main
   // pass's uniform has it: the shadow, copy and line passes' are the header alone.
+  float4 fog;         // x: density at height z (per unit), y: its falloff per unit up, w: the sun glow's anisotropy
+  float4 fog_color;   // rgb: the air's own light (linear); w: 1 to use it, 0 for the environment's along the view
+  float4 fog_sun;     // xyz: towards the sun; w: the most the fog hides
+  float4 fog_light;   // rgb: the sunlight the fog scatters (linear)
   float4 data[440];
 };
 static const uint SCENE_SHADOWS = 1u;
@@ -41,7 +45,7 @@ struct Instance {
   float4 uv_rect;    // uv * zw + xy
   uint material;     // index into the frame's material table
   uint tint;         // sRGB RGBA bytes, straight alpha
-  uint flags;        // bindless: 0x80000000 | (tex | smp << 16) when overriding base texture; else 0
+  uint flags;        // bindless: 0x80000000 | (tex | smp << 16) when overriding base texture; 0x40000000: casts no shadow
   uint vertex_base;  // the mesh's first vertex in the mesh buffer
 };
 
@@ -166,9 +170,7 @@ struct MeshOut {
   float4 color : TEXCOORD3; // linear, straight alpha: vertex colour times tint
   nointerpolation uint material : TEXCOORD4;
   float4 tangent : TEXCOORD5; // world; w: the bitangent's sign
-#ifdef EK_BINDLESS
-  nointerpolation uint tex_override : TEXCOORD6; // read by the bindless fragment shader only
-#endif
+  nointerpolation uint tex_override : TEXCOORD6; // the instance's flags
 };
 
 [shader("vertex")]
@@ -186,9 +188,7 @@ MeshOut mesh_vs(uint vertex_id : SV_VertexID, uint instance_id : SV_InstanceID) 
   o.uv = v.uv * inst.uv_rect.zw + inst.uv_rect.xy;
   o.color = unpack_color(v.color) * unpack_color(inst.tint);
   o.material = inst.material;
-#ifdef EK_BINDLESS
   o.tex_override = inst.flags;
-#endif
   return o;
 }
 
@@ -201,12 +201,24 @@ float4 shadow_vs(uint vertex_id : SV_VertexID, uint instance_id : SV_InstanceID)
 
 // Shadow views: 6 float4s each (ek_render_mesh.c): the matrix's rows (world
 // to the tile's clip space), the tile in atlas uv (offset, size), then x: a
-// texel's world size (at distance 1 for perspective views), y: perspective.
+// texel's world size (at distance 1 for perspective views), y: perspective,
+// z: soft shadows' radius in texels (0: the 3x3 filter).
 static const uint VIEW_FLOAT4S = 6u;
+
+float shadow_compare(float2 at, float z) {
+#ifdef EK_BINDLESS
+  uint sw = asuint(scene.ground.w);
+  return textures[NonUniformResourceIndex(sw & 0xFFFFu)].SampleCmpLevelZero(cmp_samplers[NonUniformResourceIndex(sw >> 16)], at, z);
+#else
+  return shadow_map.SampleCmpLevelZero(shadow_cmp, at, z);
+#endif
+}
 
 // 1 lit, 0 in shadow, from one view: 3x3 taps of the hardware's 2x2
 // comparison filter, kept inside the view's tile. The lookup moves along the
 // normal by about a texel's world size there (normal offset).
+// Soft (info.z > 0, orthographic views): 16 taps on a spiral of that radius in texels, turned by a noise fixed to the
+// shadow map's texels, each compared at the depth the receiver's plane has there (mesh.bento says more).
 float shadow_view(uint view, float3 world, float3 n) {
   uint b = scene.info2.y + view * VIEW_FLOAT4S;
   float4 r0 = scene.data[b], r1 = scene.data[b + 1u], r2 = scene.data[b + 2u], r3 = scene.data[b + 3u];
@@ -224,19 +236,26 @@ float shadow_view(uint view, float3 world, float3 n) {
   float2 lo = rect.xy + texel * 1.5, hi = rect.xy + rect.zw - texel * 1.5;
   float2 at = clamp(rect.xy + uv * rect.zw, lo, hi);
   float sum = 0.0;
-#ifdef EK_BINDLESS
-  uint sw = asuint(scene.ground.w);
-  uint stex = sw & 0xFFFFu, ssmp = sw >> 16;
-#endif
-  for (int y = -1; y <= 1; y++) {
-    for (int x = -1; x <= 1; x++) {
-#ifdef EK_BINDLESS
-      sum += textures[NonUniformResourceIndex(stex)].SampleCmpLevelZero(
-        cmp_samplers[NonUniformResourceIndex(ssmp)], at + float2(x, y) * texel, p.z);
-#else
-      sum += shadow_map.SampleCmpLevelZero(shadow_cmp, at + float2(x, y) * texel, p.z);
-#endif
+  float soft = info.z;
+  if (soft > 0.0 && info.y == 0.0) {
+    float3 m = float3(dot(r0.xyz, n) / dot(r0.xyz, r0.xyz), dot(r1.xyz, n) / dot(r1.xyz, r1.xyz), dot(r2.xyz, n) / dot(r2.xyz, r2.xyz));
+    float mz = abs(m.z) > 1e-6 ? m.z : 1e-6;
+    float2 grad = float2(-2.0 * m.x / mz, 2.0 * m.y / mz);
+    float room = 4.0 * soft * info.x * length(r2.xyz) / max(soft * texel.x / rect.z, 1e-8);
+    float gl = length(grad);
+    if (gl > room) grad *= room / gl;
+    float2 q = at / texel;
+    float turn = 6.2831853 * frac(52.9829189 * frac(0.06711056 * q.x + 0.00583715 * q.y));
+    for (uint k = 0u; k < 16u; k++) {
+      float a = float(k) * 2.3999632 + turn;
+      float2 o = float2(cos(a), sin(a)) * (sqrt((float(k) + 0.5) / 16.0) * soft) * texel;
+      float2 tap = clamp(at + o, lo, hi);
+      sum += shadow_compare(tap, p.z + dot(grad, (tap - at) / rect.zw));
     }
+    return sum / 16.0;
+  }
+  for (int y = -1; y <= 1; y++) {
+    for (int x = -1; x <= 1; x++) sum += shadow_compare(at + float2(x, y) * texel, p.z);
   }
   return sum / 9.0;
 }
@@ -298,6 +317,49 @@ float3 env_radiance(float3 d, float level, float inv_h) {
 #endif
 }
 
+// Exponential height fog (ek_scene_shared.bento's twin).
+float3 fog_inscatter(float3 d) {
+  float3 c = scene.fog_color.xyz;
+  if (scene.fog_color.w < 0.5) {
+    if (scene.info2.w != 0u) {
+      float4 p = scene.data[scene.info2.w - 1u + 13u];
+      c = env_radiance(normalize(float3(d.x, max(d.y, 0.06), d.z)), max(p.y - 1.0, 0.0), p.w) * p.x;
+    } else {
+      c = hemisphere(float3(0.0, 0.35, 0.0));
+    }
+  }
+  float g = scene.fog.w;
+  if (g > 0.0) {
+    float k = 1.0 + g * g - 2.0 * g * dot(d, scene.fog_sun.xyz);
+    c += scene.fog_light.xyz * ((1.0 - g * g) / max(k * sqrt(k), 1e-4));
+  }
+  return c;
+}
+
+float fog_amount(float3 d, float t) {
+  float a = scene.fog.x;
+  if (a <= 0.0) return 0.0;
+  float b = max(scene.fog.y, 1e-6);
+  float start = a * exp(clamp(-b * (scene.camera.y - scene.fog.z), -80.0, 80.0));
+  float k = b * d.y;
+  float depth;
+  if (t < 0.0) {
+    depth = k > 1e-5 ? start / k : 1e9;
+  } else {
+    float x = k * t;
+    depth = start * t * (abs(x) > 1e-4 ? (1.0 - exp(clamp(-x, -80.0, 80.0))) / x : 1.0 - 0.5 * x);
+  }
+  return (1.0 - exp(-depth)) * scene.fog_sun.w;
+}
+
+float3 apply_fog(float3 color, float3 world) {
+  if (scene.fog.x <= 0.0) return color;
+  float3 to = world - scene.camera.xyz;
+  float t = length(to);
+  float3 d = to / max(t, 1e-6);
+  return lerp(color, fog_inscatter(d), fog_amount(d, t));
+}
+
 float3 sample_backdrop(float2 uv) {
   uv = clamp(uv, float2(0.001, 0.001), float2(0.999, 0.999));
 #ifdef EK_BINDLESS
@@ -346,7 +408,7 @@ float4 mesh_fs(MeshOut i, bool front : SV_IsFrontFace) : SV_Target {
   float4 m0 = frame[mb], m1 = frame[mb + 1u], m2 = frame[mb + 2u], m3 = frame[mb + 3u];
 #ifdef EK_BINDLESS
   float4 m4 = frame[mb + 4u], m5 = frame[mb + 5u];
-  uint base_w = (i.tex_override & 0x80000000u) != 0u ? (i.tex_override & 0x7FFFFFFFu) : asuint(m4.x);
+  uint base_w = (i.tex_override & 0x80000000u) != 0u ? (i.tex_override & 0x3FFFFFFFu) : asuint(m4.x);
   float4 t = sample_tex(base_w, i.uv);
   float4 mr = sample_tex(asuint(m4.y), i.uv);
   float3 nt = sample_tex(asuint(m4.z), i.uv).xyz;
@@ -486,6 +548,7 @@ float4 mesh_fs(MeshOut i, bool front : SV_IsFrontFace) : SV_Target {
     alpha = lerp(alpha, 1.0, transmission);
   }
   color += m1.rgb * et.rgb; // emissive (white: the texture's opaque, premultiplied)
+  color = apply_fog(color, i.world);
   return float4(color * alpha, alpha);
 }
 
@@ -516,8 +579,10 @@ float4 sky_fs(SkyOut i) : SV_Target {
   float4 p = scene.data[eb + 13u];
   float x = env_sun_x(eb, d);
   float edge = min(fwidth(x), 1.0); // a pixel: an antialiased rim
-  float3 c = env_radiance(d, p.z, p.w) + env_sun(eb, x, edge) * saturate(1.0 - p.z);
-  return float4(c * p.x, 1.0);
+  float3 c = (env_radiance(d, p.z, p.w) + env_sun(eb, x, edge) * saturate(1.0 - p.z)) * p.x;
+  float f = fog_amount(d, -1.0);
+  if (f > 0.0) c = lerp(c, fog_inscatter(d), f);
+  return float4(c, 1.0);
 }
 
 // ---------------------------------------------------------------------------
@@ -545,6 +610,57 @@ float4 copy_fs(CopyOut i) : SV_Target {
 #else
   return backdrop_map.SampleLevel(backdrop_smp, i.uv, 0.0);
 #endif
+}
+
+// ---------------------------------------------------------------------------
+// Bloom (ek_render_mesh.c's ek_render3d_bloom; mesh.bento's twin): full-screen
+// passes, the source in the backdrop's binding. viewport: the source's size and
+// texel; camera: threshold, strength, 1 when the source is the scene's image.
+
+float3 bloom_tap(float2 uv) {
+#ifdef EK_BINDLESS
+  return sample_level(asuint(scene.atlas.w), uv, 0.0).rgb;
+#else
+  return backdrop_map.SampleLevel(backdrop_smp, uv, 0.0).rgb;
+#endif
+}
+
+float bloom_luma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
+
+[shader("fragment")]
+float4 bloom_down_fs(CopyOut i) : SV_Target {
+  float2 t = scene.viewport.zw;
+  float3 a = bloom_tap(i.uv + t * float2(-2, -2)), b = bloom_tap(i.uv + t * float2(0, -2)), c = bloom_tap(i.uv + t * float2(2, -2));
+  float3 d = bloom_tap(i.uv + t * float2(-1, -1)), e = bloom_tap(i.uv + t * float2(1, -1));
+  float3 f = bloom_tap(i.uv + t * float2(-2, 0)), g = bloom_tap(i.uv), h = bloom_tap(i.uv + t * float2(2, 0));
+  float3 j = bloom_tap(i.uv + t * float2(-1, 1)), k = bloom_tap(i.uv + t * float2(1, 1));
+  float3 m = bloom_tap(i.uv + t * float2(-2, 2)), n = bloom_tap(i.uv + t * float2(0, 2)), o = bloom_tap(i.uv + t * float2(2, 2));
+  float3 g0 = (d + e + j + k) * 0.25, g1 = (a + b + f + g) * 0.25, g2 = (b + c + g + h) * 0.25;
+  float3 g3 = (f + g + m + n) * 0.25, g4 = (g + h + n + o) * 0.25;
+  float w0 = 0.5, w1 = 0.125, w2 = 0.125, w3 = 0.125, w4 = 0.125;
+  bool first = scene.camera.z > 0.5;
+  if (first) {
+    w0 /= 1.0 + bloom_luma(g0); w1 /= 1.0 + bloom_luma(g1); w2 /= 1.0 + bloom_luma(g2);
+    w3 /= 1.0 + bloom_luma(g3); w4 /= 1.0 + bloom_luma(g4);
+  }
+  float3 sum = (g0 * w0 + g1 * w1 + g2 * w2 + g3 * w3 + g4 * w4) / (w0 + w1 + w2 + w3 + w4);
+  if (first) {
+    float peak = max(sum.r, max(sum.g, sum.b));
+    float knee = scene.camera.x * 0.5;
+    float soft = clamp(peak - scene.camera.x + knee, 0.0, 2.0 * knee);
+    soft = soft * soft / (4.0 * knee + 1e-5);
+    sum *= max(soft, peak - scene.camera.x) / max(peak, 1e-5);
+  }
+  return float4(sum, 1.0);
+}
+
+[shader("fragment")]
+float4 bloom_up_fs(CopyOut i) : SV_Target {
+  float2 t = scene.viewport.zw;
+  float3 c = bloom_tap(i.uv) * 4.0;
+  c += (bloom_tap(i.uv + float2(t.x, 0)) + bloom_tap(i.uv - float2(t.x, 0)) + bloom_tap(i.uv + float2(0, t.y)) + bloom_tap(i.uv - float2(0, t.y))) * 2.0;
+  c += bloom_tap(i.uv + t) + bloom_tap(i.uv - t) + bloom_tap(i.uv + float2(t.x, -t.y)) + bloom_tap(i.uv + float2(-t.x, t.y));
+  return float4(c * (scene.camera.y / 16.0), 0.0);
 }
 
 // ---------------------------------------------------------------------------
@@ -595,4 +711,204 @@ LineOut line_vs(uint vertex_id : SV_VertexID) {
 [shader("fragment")]
 float4 line_fs(LineOut i) : SV_Target {
   return i.color;
+}
+
+// ---------------------------------------------------------------------------
+// Ink (ek_render_mesh.c's ek_render3d_ink; mesh.bento's twin, which documents
+// the uniform): normals_fs writes the opaque meshes' normal and view depth,
+// ink_fs draws lines and contact shadows over the image.
+
+[shader("fragment")]
+float4 normals_fs(MeshOut i, bool front : SV_IsFrontFace) : SV_Target {
+  float3 n = normalize(i.normal);
+  if (!front) n = -n;
+  float depth = dot(i.world - scene.camera.xyz, scene.forward.xyz);
+  return float4(n, (i.tex_override & 0x40000000u) != 0u ? -depth : depth); // no shadow: lines, no contact shadows
+}
+
+float4 ink_normals(float2 uv) {
+#ifdef EK_BINDLESS
+  return sample_level(asuint(scene.sky.w), uv, 0.0);
+#else
+  return env_map.SampleLevel(env_smp, uv, 0.0);
+#endif
+}
+
+float4 ink_image(float2 uv) {
+#ifdef EK_BINDLESS
+  return sample_level(asuint(scene.atlas.w), uv, 0.0);
+#else
+  return backdrop_map.SampleLevel(backdrop_smp, uv, 0.0);
+#endif
+}
+
+float ink_inverse(float d) { return d > 0.0 ? 1.0 / d : 0.0; }
+
+float ink_edge(float4 c, float4 a, float4 b) {
+  if (c.w < 0.0 && a.w < 0.0 && b.w < 0.0) return 0.0; // inside a mesh casting no shadow: no lines across it
+  float ic = ink_inverse(abs(c.w));
+  float lap = abs(ink_inverse(abs(a.w)) + ink_inverse(abs(b.w)) - 2.0 * ic) / max(ic, 1e-6);
+  float depth_edge = smoothstep(0.04, 0.12, lap);
+  float turn = 0.0;
+  if (a.w != 0.0 && b.w != 0.0) turn = max(1.0 - dot(c.xyz, a.xyz), 1.0 - dot(c.xyz, b.xyz));
+  return max(depth_edge, smoothstep(0.25, 0.5, turn));
+}
+
+// Ambient occlusion: mesh.bento's ao_fs and ink_ao, which say how it works.
+float3 ink_ray(float2 uv, float d) {
+  float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+  float k = scene.ground.w > 0.5 ? 1.0 : d;
+  return scene.forward.xyz * d + scene.sky.xyz * (ndc.x * k) + scene.ground.xyz * (ndc.y * k);
+}
+
+[shader("fragment")]
+float4 ao_fs(CopyOut i) : SV_Target {
+  float2 full = scene.atlas.xy;
+  float2 uv = (floor(i.uv * full) + 0.5) / full;
+  float4 c = ink_normals(uv);
+  float depth = abs(c.w);
+  bool ortho = scene.ground.w > 0.5;
+  float radius = scene.camera.w;
+  float up = length(scene.ground.xyz) * (ortho ? 1.0 : max(depth, 1e-4));
+  float reach = min(radius / up * 0.5, 0.25);
+  float pixels = reach * full.y;
+  float open = 1.0;
+  if (depth > 0.0 && pixels > 1.5) {
+    float3 p = ink_ray(uv, depth);
+    float3 v = ortho ? -scene.forward.xyz : -normalize(p);
+    p += v * (depth * 0.0015);
+    float3 right = normalize(scene.sky.xyz), above = normalize(scene.ground.xyz);
+    float2 cell = floor(i.uv * scene.viewport.xy);
+    float2 m = cell - 4.0 * floor(cell * 0.25);
+    float turn = frac((m.x * 5.0 + m.y * 4.0) / 16.0 + m.y * 0.4375);
+    float shift = frac((m.x * 7.0 + m.y * 3.0) / 16.0 + 0.03125);
+    float sum = 0.0;
+    for (float k = 0.0; k < 2.0; k += 1.0) {
+      float phi = (k + turn) * 1.5707963;
+      float2 dir = float2(cos(phi), sin(phi));
+      float3 slice = right * dir.x + above * dir.y;
+      float3 along = slice - v * dot(slice, v);
+      float3 axis = normalize(cross(along, v));
+      float3 flat_n = c.xyz - axis * dot(c.xyz, axis);
+      float len = max(length(flat_n), 1e-4);
+      float lean = clamp(dot(flat_n, v) / len, -1.0, 1.0);
+      float n = dot(along, flat_n) < 0.0 ? -acos(lean) : acos(lean);
+      float low0 = cos(n - 1.5707963), low1 = cos(n + 1.5707963);
+      float h0 = low0, h1 = low1;
+      float2 stride = float2(dir.x * full.y / full.x, -dir.y) * reach;
+      for (float s = 0.0; s < 4.0; s += 1.0) {
+        float t = (s + shift) / 4.0;
+        float2 away = stride * max(t * t, 1.0 / pixels);
+        for (float side = 0.0; side < 2.0; side += 1.0) {
+          float2 q = side < 0.5 ? uv + away : uv - away;
+          if (q.x > 0.0 && q.x < 1.0 && q.y > 0.0 && q.y < 1.0) {
+            q = (floor(q * full) + 0.5) / full;
+            float seen = abs(ink_normals(q).w);
+            if (seen > 0.0) {
+              float3 to = ink_ray(q, seen) - p;
+              float dist = max(length(to), 1e-5);
+              float weight = saturate((1.0 - dist / radius) * 2.0);
+              float cosine = dot(to, v) / dist;
+              if (side < 0.5) h1 = max(h1, lerp(low1, cosine, weight));
+              else h0 = max(h0, lerp(low0, cosine, weight));
+            }
+          }
+        }
+      }
+      float a0 = n + max(-acos(clamp(h0, -1.0, 1.0)) - n, -1.5707963);
+      float a1 = n + min(acos(clamp(h1, -1.0, 1.0)) - n, 1.5707963);
+      sum += len * 0.25 * (2.0 * lean + 2.0 * (a0 + a1) * sin(n) - cos(2.0 * a0 - n) - cos(2.0 * a1 - n));
+    }
+    open = lerp(1.0, saturate(sum * 0.5), saturate((pixels - 1.5) * 0.5));
+  }
+  return float4(open, depth, 0.0, 1.0);
+}
+
+float4 ink_ao_texel(float2 uv) {
+#ifdef EK_BINDLESS
+  return sample_level(asuint(scene.fog.w), uv, 0.0);
+#else
+  return tex0.SampleLevel(smp0, uv, 0.0);
+#endif
+}
+
+float ink_ao(float2 uv, float4 c) {
+  float2 size = scene.fog.yz;
+  float d = abs(c.w);
+  float plane = dot(c.xyz, ink_ray(uv, d)), slope = dot(c.xyz, scene.forward.xyz);
+  float2 base = floor(uv * size - 1.5);
+  float sum = 0.0, total = 0.0;
+  for (float k = 0.0; k < 16.0; k += 1.0) {
+    float y = floor(k * 0.25);
+    float2 q = (base + float2(k - y * 4.0 + 0.5, y + 0.5)) / size;
+    float4 t = ink_ao_texel(q);
+    float ratio = d / max(t.y, 1e-4);
+    if (scene.ground.w > 0.5) {
+      if (abs(slope) > 1e-3) ratio = (plane - dot(c.xyz, ink_ray(q, 0.0))) / slope / max(t.y, 1e-4);
+    } else if (abs(plane) > 1e-5 * d) {
+      ratio = plane / (dot(c.xyz, ink_ray(q, 1.0)) * max(t.y, 1e-4));
+    }
+    float weight = saturate(1.0 - abs(ratio - 1.0) * 40.0) + 1e-4;
+    if (t.y > 0.0) { sum += t.x * weight; total += weight; }
+  }
+  return total > 0.0 ? sum / total : 1.0;
+}
+
+[shader("fragment")]
+float4 ink_fs(CopyOut i) : SV_Target {
+  float2 size = scene.viewport.xy, texel = scene.viewport.zw;
+  float2 uv = (floor(i.uv * size) + 0.5) * texel;
+  float4 color = ink_image(uv);
+  float4 c = ink_normals(uv);
+
+  float shade = 1.0;
+  float strength = scene.forward.w;
+  if (strength > 0.0 && c.w > 0.0) {
+    float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    float k = scene.ground.w > 0.5 ? 1.0 : c.w;
+    float3 world = scene.camera.xyz + scene.forward.xyz * c.w + scene.sky.xyz * (ndc.x * k) + scene.ground.xyz * (ndc.y * k);
+    float3 sun = scene.atlas.xyz;
+    if (dot(c.xyz, sun) > 0.0) {
+      float reach = scene.splits.w;
+      float3 start = world + c.xyz * (0.002 * c.w + 0.01);
+      float4 c0 = mul(scene.view_proj, float4(start, 1.0));
+      float4 c1 = mul(scene.view_proj, float4(start + sun * reach, 1.0));
+      float d0 = dot(start - scene.camera.xyz, scene.forward.xyz);
+      float d1 = d0 + dot(sun, scene.forward.xyz) * reach;
+      float2 p0 = c0.xy / max(c0.w, 1e-4), p1 = c1.xy / max(c1.w, 1e-4);
+      float steps = clamp(ceil(length((p1 - p0) * size * 0.5) * 0.25), 2.0, 12.0);
+      float jitter = frac(sin(dot(uv * size, float2(12.9898, 78.233))) * 43758.547);
+      float hit = 0.0;
+      for (float s = 0.0; s < steps; s += 1.0) {
+        float t = (s + jitter) / steps;
+        float4 clip = lerp(c0, c1, t);
+        if (clip.w > 0.0) {
+          float2 quv = float2(clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5);
+          if (quv.x > 0.0 && quv.x < 1.0 && quv.y > 0.0 && quv.y < 1.0) {
+            float seen = ink_normals(quv).w;
+            float dq = d0 + (d1 - d0) * t;
+            float behind = dq - seen;
+            if (seen > 0.0 && behind > 0.003 * dq && behind < reach * 2.0) hit = max(hit, 1.0 - t * t);
+          }
+        }
+      }
+      shade = 1.0 - strength * hit;
+    }
+  }
+
+  float ink = 0.0;
+  float width = scene.camera.w;
+  if (width > 0.0) {
+    float r = max(round(width * 0.5), 1.0);
+    float2 dx = float2(texel.x * r, 0.0), dy = float2(0.0, texel.y * r);
+    float4 l = ink_normals(uv - dx), rr = ink_normals(uv + dx), u = ink_normals(uv - dy), d = ink_normals(uv + dy);
+    float4 ul = ink_normals(uv - dx - dy), dr = ink_normals(uv + dx + dy), ur = ink_normals(uv + dx - dy), dl = ink_normals(uv - dx + dy);
+    if (c.w != 0.0 || l.w != 0.0 || rr.w != 0.0 || u.w != 0.0 || d.w != 0.0) {
+      float e = max(max(ink_edge(c, l, rr), ink_edge(c, u, d)), max(ink_edge(c, ul, dr), ink_edge(c, ur, dl)));
+      float near_d = c.w != 0.0 ? abs(c.w) : max(max(abs(l.w), abs(rr.w)), max(abs(u.w), abs(d.w)));
+      ink = e * saturate(1.5 - near_d * 0.012) * (float(scene.info.x) / 255.0);
+    }
+  }
+  if (scene.fog.x > 0.0 && c.w != 0.0) shade *= pow(ink_ao(uv, c), scene.fog.x);
+  return float4(lerp(color.xyz * shade, scene.splits.xyz, ink), color.w);
 }

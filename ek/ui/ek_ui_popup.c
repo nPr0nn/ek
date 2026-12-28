@@ -41,8 +41,10 @@ bool ek_ui_popup_is_open(ek_ui_t *ui, sp_str_t key) {
 }
 
 void ek_ui_popup_close(ek_ui_t *ui) {
-  if (ui->popup_stack_depth) ek_ui_popup_close_from(ui, ui->popup_stack[ui->popup_stack_depth - 1u]);
-  else if (ui->popup_count) ek_ui_popup_close_from(ui, ui->popup_count - 1u);
+  if (!ui->popup_count) return;
+  u32 i = ui->popup_stack_depth ? ui->popup_stack[ui->popup_stack_depth - 1u] : ui->popup_count - 1u;
+  if (ui->nav_visible) ek_ui_nav_set(ui, ui->popups[i].nav_back);
+  ek_ui_popup_close_from(ui, i);
 }
 
 static bool ek_ui_popup_begin_key(ek_ui_t *ui, ek_ui_key_t key, f32 padding) {
@@ -105,8 +107,10 @@ void ek_ui_popup_end(ek_ui_t *ui) {
   ek_ui_box_end(ui);
   // Opened from the keyboard or a pad: the focus goes to its first stop.
   if (i < ui->popup_count && ui->popup_nav_enter[i] && ui->popup_nav_first[i].v) {
-    ek_ui_nav_set(ui, ui->popup_nav_first[i]);
-    ui->nav_visible = true;
+    if (!ui->focus.v) { // unless somebody writes in it already (ek_ui_edit_next)
+      ek_ui_nav_set(ui, ui->popup_nav_first[i]);
+      ui->nav_visible = true;
+    }
     ui->popup_nav_enter[i] = false;
   }
   ui->popup_building = ui->popup_stack_depth ? ui->popup_stack[ui->popup_stack_depth - 1u] + 1u : 0u;

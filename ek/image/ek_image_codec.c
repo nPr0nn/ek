@@ -159,8 +159,9 @@ static f32 ek_image_rgbe(u8 m, u8 e) {
 
 ek_err_t ek_image_decode_hdr(ek_arena_t *arena, sp_mem_slice_t file, ek_image_hdr_t *out) {
   *out = (ek_image_hdr_t){0};
-  const u8 *p = file.data, *end = file.data + file.len;
-  if (file.len < 11 || (!EK_MEM_EQ(p, "#?RADIANCE", 10) && !EK_MEM_EQ(p, "#?RGBE", 6))) return ek_image_hdr_fail("no #?RADIANCE line");
+  if (file.len < 11) return ek_image_hdr_fail("no #?RADIANCE line");
+  const u8 *p = file.data, *end = p + file.len;
+  if (!EK_MEM_EQ(p, "#?RADIANCE", 10) && !EK_MEM_EQ(p, "#?RGBE", 6)) return ek_image_hdr_fail("no #?RADIANCE line");
   // Header lines until a blank one (files without a FORMAT line are RGBE).
   for (;;) {
     const u8 *line = p;
@@ -189,7 +190,11 @@ ek_err_t ek_image_decode_hdr(ek_arena_t *arena, sp_mem_slice_t file, ek_image_hd
   while (p < end && *p != '\n') p++;
   if (p >= end) return ek_image_hdr_fail("scanline data cut short or corrupt");
   p++;
-  if (w == 0 || h == 0 || w > 32768u || h > 32768u) return ek_image_hdr_fail("bad size");
+  if (w == 0 || h == 0 || w > 32768u || h > 32768u || (u64)w * h > EK_IMAGE_MAX_PIXELS) return ek_image_hdr_fail("bad size");
+  // What the header claims, against the fewest bytes its rows can take, before anything is allocated for it: runs of
+  // 127 pixels in each of 4 channels, or flat.
+  u64 row_least = EK_MIN(4u + 8u * (((u64)w + 126u) / 127u), (u64)w * 4u);
+  if ((u64)(end - p) < row_least * h) return ek_image_hdr_fail("scanline data cut short or corrupt");
   ek_temp_t undo = ek_temp_begin(arena);
   f32 *rgb = EK_PUSH_ARRAY(arena, f32, (u64)w * h * 3u);
   ek_temp_t row_temp = ek_temp_begin(arena);

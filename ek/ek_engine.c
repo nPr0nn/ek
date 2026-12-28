@@ -30,6 +30,8 @@
 #include "base/ek_deflate.h"
 #include "base/ek_sort.h"
 #include "base/ek_path.h"
+#include "base/ek_number.h"
+#include "base/ek_reflect.h"
 #include "base/ek_pixel_font.h"
 #include "platform/ek_platform.h"
 #include "platform/ek_platform_pads.h"
@@ -49,6 +51,10 @@
 #include "base/ek_path.c"
 #include "base/ek_color.c"
 #include "base/ek_noise.c"
+#include "base/ek_number.c"
+#include "base/ek_reflect.c"
+#include "base/ek_reflect_json.c"
+#include "base/ek_reflect_pack.c"
 
 // L0 platform backend
 #include "platform/ek_platform_common.c"
@@ -56,11 +62,13 @@
 #include "platform/ek_platform_playstation.c"
 #if defined(EK_PLATFORM_LINUX)
   #include "platform/linux/ek_platform_linux.c"
+  #include "platform/linux/ek_platform_linux_net.c"
 #elif defined(EK_PLATFORM_WIN32)
   #if defined(EK_WIN32_NOCRT)
     #include "platform/win32/ek_win32_nocrt.c"
   #endif
   #include "platform/win32/ek_platform_win32.c"
+  #include "platform/win32/ek_platform_win32_net.c"
 #elif defined(EK_PLATFORM_WEB)
   #include "platform/web/ek_libc_shim.c"
   #include "platform/web/ek_platform_web.c"
@@ -105,8 +113,16 @@
   #include "text/latex/ek_latex_parse.c"
   #include "text/latex/ek_latex_layout.c"
 #endif
+#include "net/ek_net.h"
+#include "net/ek_net.c"
 #include "anim/ek_anim.h"
 #include "anim/ek_anim.c"
+#include "anim/ek_sprite_anim.h"
+#include "anim/ek_sprite_anim.c"
+#include "anim/ek_particles.h"
+#include "anim/ek_particles.c"
+#include "tile/ek_tilemap.h"
+#include "tile/ek_tilemap.c"
 #if !defined(EK_NO_VIDEO)
   #include "video/ek_video.h"
   #include "video/ek_yuv.c"
@@ -120,12 +136,18 @@
 #include "render/ek_mesh.h"
 #include "render/ek_mesh.c"
 #include "render/ek_mesh_morph.c"
+#include "render/ek_surfel.h"
+#include "render/ek_surfel.c"
 #include "render/ek_environment.h"
 #include "render/ek_environment.c"
+#include "render/ek_dynres.h"
+#include "render/ek_dynres.c"
 #include "asset/ek_model.h"
 #include "asset/ek_model.c"
 #include "input/ek_input.h"
 #include "input/ek_input.c"
+#include "input/ek_action.h"
+#include "input/ek_action.c"
 #include "input/ek_input_script.h"
 #include "input/ek_input_script.c"
 #include "audio/ek_audio.h"
@@ -141,6 +163,7 @@
 #include "audio/ek_synth.c"
 #include "audio/ek_audio_decoder.c"
 #include "audio/ek_mixer.c"
+#include "audio/ek_spatial.c"
 #if !defined(EK_NO_PHYSICS)
   #include "physics/2d/ek_phys2d.c"
 #endif
@@ -156,6 +179,7 @@
 #include "ui/ek_ui_table.c"
 #include "ui/ek_ui_controls.c"
 #include "ui/ek_ui_keyboard.c"
+#include "ui/ek_ui_inspect.c"
 
 #if !defined(EK_BASE_ONLY)
 
@@ -202,15 +226,22 @@
   #include "render/ek_render.h"
   #include "render/ek_render.c"
   #include "render/ek_render_mesh.c"
+  #include "render/ek_render_splat.c"
+  #include "render/ek_render_program3d.c"
 
   // L4 API
   #include "ek.h"
   #include "api/ek_hot.h"
   #include "api/ek_automation.c"
+  #include "api/ek_frame_time.h"
   #include "api/ek_api.c"
+  #include "ek_extend.h"
+  #include "api/ek_extend_api.c"
   #include "api/ek_text_api.c"
   #include "api/ek_shapes_api.c"
+  #include "api/ek_kit_api.c"
   #include "api/ek_svg_api.c"
+  #include "api/ek_net_api.c"
   #include "api/ek_image_api.c"
   #include "ui/ek_ui_engine.c"
   #include "ui/ek_ui_files.c"
@@ -228,6 +259,8 @@
     #include "api/ek_latex_api.c"
   #endif
   #include "api/ek_model_api.c"
+  #include "api/ek_splat_api.c"
+  #include "api/ek_shader_api.c"
   #if !defined(EK_NO_PHYSICS)
     #include "api/ek_physics_api.c"
   #endif

@@ -21,3 +21,9 @@ tools/bin/*
 *.swp
 .DS_Store
 .cache/
+
+# programs made with ek, kept apart
+/apps/
+
+# Lean's build output (tools/verify)
+tools/verify/.lake/

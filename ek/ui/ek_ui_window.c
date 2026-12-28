@@ -183,6 +183,10 @@ void ek_ui_dock_window(ek_ui_t *ui, sp_str_t space, sp_str_t window, sp_str_t be
   if (w >= 0) ek_ui_dock_window_title(ui, w, window);
   s32 target = beside.len ? ek_ui_dock_leaf_of(ui, ek_ui_key_global(beside).v) : root;
   if (target < 0) target = root;
+  // A tab can't go into a split (beside isn't docked, and the root is one): into its first panel.
+  for (u32 depth = 0; side == EK_UI_DOCK_CENTER && ui->dock[target].split && depth < EK_UI_DOCK_NODES; depth++) {
+    target = (s32)ui->dock[target].child[0] - 1;
+  }
   ek_ui_dock_insert(ui, wk, (u32)target, side, ratio, false);
 }
 
@@ -194,6 +198,13 @@ bool ek_ui_window_show(ek_ui_t *ui, sp_str_t title) {
   ui->dock[leaf].active = wk;
   ui->dock_focus = wk;
   return true;
+}
+
+bool ek_ui_window_focused(ek_ui_t *ui, sp_str_t title) {
+  u64 wk = ek_ui_key_global(title).v;
+  if (ek_ui_dock_leaf_of(ui, wk) >= 0) return ui->dock_focus == wk;
+  u32 b = ek_ui_find(ui, (ek_ui_key_t){ wk });
+  return b && ui->boxes[b].raise && ui->boxes[b].raise == ui->top_raise;
 }
 
 // ---------------------------------------------------------------------------
@@ -641,6 +652,7 @@ static void ek_ui_dock_node_build(ek_ui_t *ui, u64 space, u32 i, ek_ui_size_t w,
       }
       if (o.menu) {
         ui->tab_menu_window = wk;
+        ui->tab_menu_space = space;
         ek_ui_popup_open(ui, sp_str_lit("##ek_tab_menu"), &(ek_ui_popup_t){ .anchor = o.menu_rect });
       }
       // Dragged 10 pixels: it stays here (an outline) until it is dropped somewhere.
@@ -705,11 +717,13 @@ void ek_ui_dockspace(ek_ui_t *ui, sp_str_t key, const ek_ui_box_desc_t *desc) {
     ek_ui_dock_node_build(ui, space, (u32)root, EK_UI_GROW(), EK_UI_GROW(), 0);
   }
   ek_ui_box_end(ui);
-  // A selected tab's menu.
-  if (ek_ui_popup_begin(ui, sp_str_lit("##ek_tab_menu"))) {
+  // A selected tab's menu: built by the dockspace holding the tab (one popup, however many dockspaces).
+  s32 menu_leaf = ek_ui_dock_leaf_of(ui, ui->tab_menu_window);
+  u64 menu_space = menu_leaf >= 0 ? ui->dock[menu_leaf].space : ui->tab_menu_space;
+  if (menu_space == space && ek_ui_popup_begin(ui, sp_str_lit("##ek_tab_menu"))) {
     u64 wk = ui->tab_menu_window;
     s32 wi = ek_ui_dock_window_find(ui, wk, false);
-    s32 leaf = ek_ui_dock_leaf_of(ui, wk);
+    s32 leaf = menu_leaf;
     if (ek_ui_menu_item(ui, sp_str_lit("Float"), &(ek_ui_menu_item_t){ .icon = EK_UI_ICON_SQUARE }) && leaf >= 0) {
       ek_rect_t r = ui->dock[leaf].panel_rect;
       ek_ui_dock_remove(ui, wk);
@@ -1012,8 +1026,8 @@ bool ek_ui_window_begin(ek_ui_t *ui, sp_str_t title, const ek_ui_window_t *desc)
     ek_ui_parent_push(ui, ek_ui_at(ui, n->content));
     wf->leaf = leaf;
     ek_ui_scroll_begin_key(ui, ek_ui_key_mix(key, "##docked"), title, &(ek_ui_box_desc_t){
-      .width = EK_UI_GROW(), .height = EK_UI_GROW(), .direction = EK_UI_COLUMN, .padding = EK_UI_PAD(t->padding),
-      .gap = t->gap, .scroll_y = !d.no_scroll, .clip = true });
+      .width = EK_UI_GROW(), .height = EK_UI_GROW(), .direction = EK_UI_COLUMN, .padding = EK_UI_PAD(d.no_padding ? 0.0f : t->padding),
+      .gap = d.no_padding ? 0.0f : t->gap, .scroll_y = !d.no_scroll, .clip = true });
     wf->kind = 2;
     return true;
   }
@@ -1036,8 +1050,16 @@ bool ek_ui_window_begin(ek_ui_t *ui, sp_str_t title, const ek_ui_window_t *desc)
   s32 raise = prev ? prev->raise : 0;
   bool open = prev && prev->open_set ? prev->open : ui->restore_open != 2;
   ui->restore_open = 0;
+  // Never past the screen: at most its width, and down to its bottom edge from where it is (the content scrolls).
+  const f32 edge = 8.0f;
+  f32 room_w = EK_MAX(ui->in.size.x * k - 2.0f * edge, 120.0f);
+  f32 room_h = EK_MAX(ui->in.size.y * k - EK_MAX(pos.y, 0.0f) - edge, 80.0f);
+  ek_ui_size_t width = size.x > 0.0f ? EK_UI_FIXED(size.x) : EK_UI_FIT(.min = EK_MIN(120.0f, room_w));
+  ek_ui_size_t height = size.y > 0.0f && open ? EK_UI_FIXED(size.y) : EK_UI_FIT();
+  width.max = room_w;
+  height.max = room_h;
   ek_ui_box_t *w = ek_ui_box_begin_key(ui, key, title, &(ek_ui_box_desc_t){
-    .width = size.x > 0.0f ? EK_UI_FIXED(size.x) : EK_UI_FIT(.min = 120), .height = size.y > 0.0f && open ? EK_UI_FIXED(size.y) : EK_UI_FIT(),
+    .width = width, .height = height,
     .direction = EK_UI_COLUMN, .radius = t->window_radius, .background = t->background, .border = t->border,
     .border_width = t->border_width, .shadow = t->shadow_size, .clip = true, .kind = EK_UI_KIND_WINDOW, .flags = EK_UI_POP_IN,
     .floating = { .kind = EK_UI_FLOAT_SCREEN, .offset = pos, .z = EK_UI_WINDOW_Z + d.z * 65536 + (dragged ? 60000 : raise) } });
@@ -1124,10 +1146,12 @@ bool ek_ui_window_begin(ek_ui_t *ui, sp_str_t title, const ek_ui_window_t *desc)
       ek_ui_box_end(ui);
     }
   }
+  // A window that fits its content scrolls too: it may be cut at the screen's edge.
   bool fixed_h = w->desc.height.kind == EK_UI_SIZE_FIXED;
   ek_ui_scroll_begin_key(ui, ek_ui_key_mix(key, "##content"), title, &(ek_ui_box_desc_t){
     .width = EK_UI_GROW(), .height = fixed_h ? EK_UI_GROW() : EK_UI_FIT(), .direction = EK_UI_COLUMN,
-    .padding = EK_UI_PAD(t->padding * 1.25f), .gap = t->gap, .scroll_y = fixed_h && !d.no_scroll, .clip = true });
+    .padding = EK_UI_PAD(d.no_padding ? 0.0f : t->padding * 1.25f), .gap = d.no_padding ? 0.0f : t->gap,
+    .scroll_y = !d.no_scroll, .clip = true });
   wf->kind = 0;
   return true;
 }

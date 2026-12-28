@@ -73,6 +73,14 @@ ek_request_t ek_save_write(ek_t *e, const char *name, const void *data, u64 size
   return ek_request_start(e, EK_IO_SAVE_WRITE, sp_cstr_as_str(name), (sp_mem_slice_t){ .data = (u8 *)data, .len = size });
 }
 
+ek_request_t ek_save_write_value(ek_t *e, const char *name, const ek_type_t *type, const void *value, u32 version) {
+  ek_temp_t t = ek_scratch_begin(NULL);
+  sp_mem_slice_t bytes = ek_reflect_save(t.arena, type, value, version);
+  ek_request_t r = ek_save_write(e, name, bytes.data, bytes.len);
+  ek_temp_end(t);
+  return r;
+}
+
 ek_request_t ek_save_read(ek_t *e, const char *name) {
   return ek_request_start(e, EK_IO_SAVE_READ, sp_cstr_as_str(name), (sp_mem_slice_t){0});
 }
@@ -134,6 +142,15 @@ ek_err_t ek_request_take(ek_t *e, ek_request_t r, ek_arena_t *arena, sp_mem_slic
     *out = (sp_mem_slice_t){ .data = copy, .len = result.len };
   }
   ek_request_release(e, slot);
+  return err;
+}
+
+ek_err_t ek_request_take_value(ek_t *e, ek_request_t r, const ek_type_t *type, void *value, u32 *version) {
+  ek_temp_t t = ek_scratch_begin(NULL);
+  sp_mem_slice_t bytes;
+  ek_err_t err = ek_request_take(e, r, t.arena, &bytes);
+  if (err == EK_OK) err = ek_reflect_load(type, value, bytes, version);
+  ek_temp_end(t);
   return err;
 }
 
@@ -244,4 +261,27 @@ ek_err_t ek_fs_working_dir(ek_t *e, ek_arena_t *arena, sp_str_t *out) {
 
 ek_err_t ek_fs_known_dir(ek_t *e, ek_arena_t *arena, ek_known_dir_t dir, sp_str_t *out) {
   return ek_platform_known_dir(e->platform, arena, dir, out);
+}
+
+bool ek_fs_open(ek_t *e, const char *path) {
+  EK_ASSERT(ek_lane_idx() == 0);
+  if (!path || !path[0]) return false;
+  return ek_platform_open_path(e->platform, sp_cstr_as_str(path));
+}
+
+bool ek_fs_open_terminal(ek_t *e, const char *dir) {
+  EK_ASSERT(ek_lane_idx() == 0);
+  if (!dir || !dir[0]) return false;
+  return ek_platform_open_terminal(e->platform, sp_cstr_as_str(dir));
+}
+
+ek_err_t ek_fs_trash(ek_t *e, const char *path) {
+  ek_temp_t t = ek_scratch_begin(NULL);
+  ek_err_t err = ek_platform_file_trash(e->platform, t.arena, sp_cstr_as_str(path));
+  ek_temp_end(t);
+  return err;
+}
+
+ek_err_t ek_fs_volumes(ek_t *e, ek_arena_t *arena, ek_volume_info_t **out, u32 *count) {
+  return ek_platform_volumes(e->platform, arena, out, count);
 }

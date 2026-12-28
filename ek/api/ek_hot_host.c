@@ -10,6 +10,7 @@
 
 typedef void ek_hot_frame_fn(ek_t *e, void *state);
 typedef void ek_hot_hook_fn(ek_t *e, void *state);
+typedef const ek_type_t *ek_hot_type_fn(void);
 
 #define EK_HOT_PATH_MAX 512u
 #define EK_HOT_OLD_MAX  64u
@@ -28,6 +29,7 @@ typedef struct {
   ek_hot_shutdown_fn *shutdown;
   ek_hot_hook_fn *before_reload;
   ek_hot_hook_fn *after_reload;
+  ek_hot_type_fn *state_type;
   u64 seq;
   s64 sentinel_mtime;
   u32 sentinel_ns;
@@ -105,6 +107,17 @@ static void ek_hot_queue_delete(ek_t *e, ek_hot_host_t *h, sp_str_t path) {
   }
 }
 
+// The new code's state from the old one's, when the struct changed: field by field, in new memory (the old stays where
+// it is until the arena goes: a few bytes a reload, and pointers to other things in it still hold).
+static void ek_hot_convert_state(ek_t *e, ek_hot_host_t *h, const ek_type_t *old_type, const ek_type_t *new_type) {
+  if (!h->game || ek_type_same_layout(old_type, new_type)) return;
+  void *state = ek_arena_push(ek_arena(e), new_type->size, new_type->align);
+  ek_reflect_convert(new_type, state, old_type, h->game);
+  h->game = state;
+  ek_hot_host_stop_loop(e); // its snapshot has the old struct
+  EK_LOG(EK_LOG_INFO, "hot", "{} changed ({} bytes, now {}): its fields came over by name", sp_fmt_cstr(new_type->name), sp_fmt_uint(old_type->size), sp_fmt_uint(new_type->size));
+}
+
 static bool ek_hot_load_module(ek_t *e, ek_hot_host_t *h, u64 new_seq, sp_str_t mod_name, bool is_reload) {
   c8 full[EK_HOT_PATH_MAX];
   u32 full_len = 0;
@@ -118,8 +131,11 @@ static bool ek_hot_load_module(ek_t *e, ek_hot_host_t *h, u64 new_seq, sp_str_t 
     full_len = joined.value.len;
   }
 
+  ek_temp_t kept = ek_scratch_begin(ek_hot_host_arena(e));
+  const ek_type_t *old_type = NULL; // copied: the original goes with the old module
   if (is_reload) {
     if (h->before_reload) h->before_reload(e, h->game);
+    if (h->state_type) old_type = ek_type_clone(kept.arena, h->state_type());
     ek_hot_host_prepare_unload(e);
     if (h->lib && !h->keep_images) {
       ek_platform_library_close(h->lib);
@@ -131,11 +147,13 @@ static bool ek_hot_load_module(ek_t *e, ek_hot_host_t *h, u64 new_seq, sp_str_t 
     h->shutdown = NULL;
     h->before_reload = NULL;
     h->after_reload = NULL;
+    h->state_type = NULL;
   }
 
   void *lib = ek_platform_library_open(full);
   if (!lib) {
     EK_LOG(EK_LOG_ERROR, "hot", "failed to open module {}", sp_fmt_cstr(full));
+    ek_temp_end(kept);
     return false;
   }
   ek_hot_init_fn *init = NULL;
@@ -147,10 +165,12 @@ static bool ek_hot_load_module(ek_t *e, ek_hot_host_t *h, u64 new_seq, sp_str_t 
       !ek_hot_sym(lib, "ek_game_shutdown", &shutdown) || init == ek_game_init) {
     EK_LOG(EK_LOG_ERROR, "hot", "module {} missing ek_game_init/frame/shutdown", sp_fmt_cstr(full));
     ek_platform_library_close(lib);
+    ek_temp_end(kept);
     return false;
   }
   ek_hot_sym(lib, "ek_game_before_reload", &before_reload);
   ek_hot_sym(lib, "ek_game_after_reload", &after_reload);
+  ek_hot_sym(lib, "ek_game_state_type", &h->state_type);
 
   h->lib = lib;
   h->init = init;
@@ -165,10 +185,12 @@ static bool ek_hot_load_module(ek_t *e, ek_hot_host_t *h, u64 new_seq, sp_str_t 
     h->reload_count++;
     ek_hot_host_mark_reloaded(e, true, h->reload_count);
     EK_LOG(EK_LOG_INFO, "hot", "reloaded {} (version {})", sp_fmt_str(mod_name), sp_fmt_uint(h->reload_count));
+    if (old_type && h->state_type) ek_hot_convert_state(e, h, old_type, h->state_type());
     if (h->after_reload) h->after_reload(e, h->game);
   } else {
     EK_LOG(EK_LOG_INFO, "hot", "loaded {}", sp_fmt_str(mod_name));
   }
+  ek_temp_end(kept);
   ek_hot_try_delete_old(e, h);
   return true;
 }

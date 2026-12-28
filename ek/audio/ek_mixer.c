@@ -25,6 +25,8 @@ typedef struct {
   u64 loop_start, loop_end;
   u64 at;         // start at this clock frame
   f32 gain, pan, pitch;
+  bool spatial;
+  f32 space_gain, space_pan, space_pitch;
   u64 step;       // 32.32 window frames per output frame
   f32 cur[2], target[2], inc[2];
   u32 ramp;       // frames left on the gain ramp
@@ -151,11 +153,15 @@ void ek_mixer_pan_mono(f32 pan, f32 *left, f32 *right) {
 
 static void ek_mix_targets(ek_mix_voice_t *v) {
   f32 g = (v->stopping || v->pausing || v->paused) ? 0.0f : EK_MAX(v->gain, 0.0f);
-  f32 l, r;
+  f32 l, r, pan = v->pan;
+  if (v->spatial) {
+    g *= v->space_gain;
+    pan += v->space_pan;
+  }
   if (v->channels == 1) {
-    ek_mixer_pan_mono(v->pan, &l, &r);
+    ek_mixer_pan_mono(pan, &l, &r);
   } else { // balance: the far side fades out
-    f32 p = EK_CLAMP(v->pan, -1.0f, 1.0f);
+    f32 p = EK_CLAMP(pan, -1.0f, 1.0f);
     l = p > 0.0f ? 1.0f - p : 1.0f;
     r = p < 0.0f ? 1.0f + p : 1.0f;
   }
@@ -180,6 +186,7 @@ static void ek_mix_ramp(ek_mix_voice_t *v, u32 frames) {
 static void ek_mix_step(ek_mixer_t *m, ek_mix_voice_t *v) {
   if (v->source == EK_MIX_SOURCE_FN) return;
   f32 pitch = v->pitch > 0.0f ? v->pitch : 1.0f;
+  if (v->spatial) pitch *= v->space_pitch;
   if (pitch == 1.0f && v->src_rate == m->rate) {
     v->step = 1ull << 32; // exact: the copy path
     return;
@@ -502,6 +509,10 @@ static void ek_mix_apply(ek_mixer_t *m, const ek_mix_cmd_t *c) {
         .gain = p->gain,
         .pan = p->pan,
         .pitch = p->pitch,
+        .spatial = p->spatial,
+        .space_gain = p->space_gain,
+        .space_pan = p->space_pan,
+        .space_pitch = p->space_pitch,
         .at = p->at,
         .loop_start = p->loop_start,
         .loop_end = p->loop_end,
@@ -562,6 +573,15 @@ static void ek_mix_apply(ek_mixer_t *m, const ek_mix_cmd_t *c) {
       if (!live) break;
       v->pan = c->value;
       if (!v->stopping && !v->pausing && !v->paused) ek_mix_ramp(v, m->declick);
+      break;
+    case EK_MIX_SPACE:
+      if (!live) break;
+      v->spatial = true;
+      v->space_gain = c->play.params.space_gain;
+      v->space_pan = c->play.params.space_pan;
+      v->space_pitch = c->play.params.space_pitch;
+      if (!v->stopping && !v->pausing && !v->paused) ek_mix_ramp(v, EK_MAX(v->ramp, m->declick));
+      ek_mix_step(m, v);
       break;
     case EK_MIX_PITCH:
       if (!live) break;

@@ -1,0 +1,60 @@
+# A fixed run of sample 33 (fluids), the panel off (it shows wall-clock numbers): the grid's dam break, the pour tool
+# dragged across the cave, then the particles (SPH) from the same start, their density with arrows, and the cells.
+# Then every other scene: the harbour (a crate dropped in, another dragged up out of the water, the pressure with the
+# water's push on each body), the smoke, fire with fuel poured into it and its temperature, the wind tunnel and its
+# vorticity. Everything simulates on the GPU without atomics (each bin gathers its own particles), and the bodies
+# read the water's push back a fixed two frames later: the same pixels on any lane count. Used by
+# tests/automation/run.sh.
+0 resize 1280 720
+0 scale 1
+0 dt 0.016666668
+0 key H
+0 mouse_enter 700 200
+40 screenshot "SHOT_a.png"
+41 mouse_down LEFT 700 200
+50 mouse_move 760 220
+60 mouse_move 820 240
+70 mouse_up LEFT 820 240
+90 screenshot "SHOT_b.png"
+91 key M
+150 screenshot "SHOT_c.png"
+151 key 2
+151 key A
+153 screenshot "SHOT_d.png"
+154 key 6
+156 screenshot "SHOT_e.png"
+157 key 1
+157 key A
+158 key Tab
+159 key T
+160 mouse_move 560 200
+161 mouse_down LEFT 560 200
+162 mouse_up LEFT 560 200
+163 key G
+164 mouse_move 416 436
+165 mouse_down LEFT 416 436
+175 mouse_move 416 380
+185 mouse_move 420 300
+195 mouse_up LEFT 420 300
+230 screenshot "SHOT_f.png"
+231 key 4
+232 key A
+233 screenshot "SHOT_g.png"
+234 key A
+235 key 1
+236 key Tab
+330 screenshot "SHOT_h.png"
+331 key Tab
+332 mouse_move 640 400
+333 mouse_down LEFT 640 400
+360 mouse_move 700 380
+380 mouse_up LEFT 700 380
+420 screenshot "SHOT_i.png"
+421 key 6
+422 screenshot "SHOT_j.png"
+423 key 1
+424 key Tab
+540 screenshot "SHOT_k.png"
+541 key 5
+542 screenshot "SHOT_l.png"
+543 quit

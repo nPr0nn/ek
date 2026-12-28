@@ -12,6 +12,9 @@ struct ek_3d_api {
   // The controllers' drags: whether the press that started one was ours (not the UI's).
   bool orbit_turning, orbit_panning;
   bool fly_looking;
+  // Dynamic resolution (ek_quality_t): one scale for the frame's dynamic scenes, updated at the frame's first.
+  ek_dynres_t dynres;
+  u64 dynres_frame, dynres_ns;
 };
 
 static bool ek_3d_ui_has_mouse(ek_t *e) {
@@ -196,6 +199,23 @@ void ek_camera3d_fly(ek_t *e, ek_camera3d_t *camera, f32 speed) {
 // ---------------------------------------------------------------------------
 // Scenes and lights
 
+// The dynamic resolution's scale this frame: from the GPU's frame time against the frame's budget (the frame target,
+// else 60 Hz: not the monitor's refresh, which the web guesses from frame intervals, so a slow page would see a slow
+// display and a big budget). Replays hold full size: their pixels must repeat.
+static f32 ek_3d_dynamic_scale(ek_t *e, ek_3d_api_t *a) {
+  if (e->automation.replaying) return 1.0f;
+  if (a->dynres_frame != e->frame_index + 1u) {
+    u64 now = ek_platform_time_ns();
+    f32 dt = a->dynres_ns ? (f32)((f64)(now - a->dynres_ns) * 1e-9) : 0.0f;
+    a->dynres_ns = now;
+    a->dynres_frame = e->frame_index + 1u;
+    f32 hz = ek_frame_target(e);
+    if (hz <= 0.0f) hz = 60.0f;
+    ek_dynres_update(&a->dynres, e->gpu ? ek_gpu_frame_time(e->gpu) : 0.0f, 1000.0f / hz, dt, 0.5f, 1.0f);
+  }
+  return a->dynres.scale > 0.0f ? a->dynres.scale : 1.0f;
+}
+
 // From ek_view_begin, after the 2D view is in place (it gives the target).
 static void ek_3d_view_begin(ek_t *e, const ek_view_t *view) {
   EK_ASSERT(ek_lane_idx() == 0);
@@ -221,6 +241,12 @@ static void ek_3d_view_begin(ek_t *e, const ek_view_t *view) {
   a->cam_right = (ek_vec3_t){ v.m[0][0], v.m[1][0], v.m[2][0] };
   a->cam_up = (ek_vec3_t){ v.m[0][1], v.m[1][1], v.m[2][1] };
   a->cam_forward = (ek_vec3_t){ -v.m[0][2], -v.m[1][2], -v.m[2][2] };
+  // The quality's values for the fields the game left at zero (ek_quality_t).
+  ek_quality_t quality = look->quality;
+  if (quality == EK_QUALITY_AUTO) quality = e->gpu && ek_gpu_integrated(e->gpu) ? EK_QUALITY_MEDIUM : EK_QUALITY_HIGH;
+  bool high = quality == EK_QUALITY_HIGH, low = quality == EK_QUALITY_LOW;
+  f32 scale = look->render_scale > 0.0f ? look->render_scale : high ? 1.0f : ek_3d_dynamic_scale(e, a);
+  e->stats_next.scale3d = ek_clampf(scale, 0.25f, 1.0f);
   ek_render_scene_begin(e->render, &(ek_render_scene_desc_t){
     .view = v,
     .projection = ek_camera3d_projection(view->camera3d, aspect),
@@ -228,15 +254,33 @@ static void ek_3d_view_begin(ek_t *e, const ek_view_t *view) {
     .ambient_ground = look->ambient_ground,
     .exposure = look->exposure,
     .shadow_distance = look->shadow_distance,
-    .shadow_size = look->shadow_size,
-    .shadow_cascades = look->shadow_cascades,
-    .samples = look->no_msaa ? 1u : 4u,
-    .scale = look->render_scale,
+    .shadow_size = look->shadow_size ? look->shadow_size : low ? 512u : 1024u,
+    .shadow_cascades = look->shadow_cascades ? look->shadow_cascades : high ? 4u : low ? 2u : 3u,
+    .shadow_softness = EK_MAX(look->shadow_softness, 0.0f),
+    .samples = look->no_msaa || !high ? 1u : 4u,
+    .scale = scale,
     .viewport = { x0, y0, x1 - x0, y1 - y0 },
     .environment = { look->environment.v },
     .environment_intensity = look->environment_intensity,
     .sky = look->sky,
     .sky_blur = look->sky_blur,
+    .bloom = ek_clampf(look->bloom, 0.0f, 4.0f),
+    .bloom_threshold = look->bloom_threshold,
+    .vignette = ek_clampf(look->vignette, 0.0f, 1.0f),
+    .grade = look->grade,
+    .outline = ek_clampf(look->outline, 0.0f, 16.0f),
+    .outline_color = look->outline_color,
+    .contact_shadows = ek_clampf(look->contact_shadows, 0.0f, 1.0f),
+    .contact_length = look->contact_length,
+    .occlusion = ek_clampf(look->occlusion, 0.0f, 4.0f),
+    .occlusion_radius = look->occlusion_radius,
+    .depth = look->depth,
+    .fog = EK_MAX(look->fog, 0.0f),
+    .fog_height = look->fog_height,
+    .fog_base = look->fog_base,
+    .fog_color = look->fog_color,
+    .fog_sun = look->fog_sun,
+    .fog_max = look->fog_max,
   });
 }
 
@@ -246,6 +290,10 @@ static void ek_3d_view_end(ek_t *e) {
   if (!a || a->scene_depth != e->view_depth) return;
   a->scene_depth = 0;
   ek_render_scene_end(e->render);
+}
+
+ek_texture_t ek_scene_depth(ek_t *e) {
+  return e->render ? (ek_texture_t){ ek_render_scene_depth(e->render).v } : (ek_texture_t){0};
 }
 
 void ek_light_pro(ek_t *e, const ek_light_t *light) {

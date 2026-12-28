@@ -1,0 +1,69 @@
+# A fixed run of sample 34 (radiance cascades), the panel off (it shows wall-clock numbers): the red lamp of the
+# Colours scene dragged across the room, a wall drawn freehand, one cascade level's light, the bilinear fix off, probes
+# every 2 px, the cascades alone (G) and back; then every other scene (the caustics alone in the prism's), and the
+# distance field. The cascades are all
+# GPU; the caustics are traced on the lanes in 16 fixed chunks: the same pixels on any lane count. Used by
+# tests/automation/run.sh. P three times picks probes every pixel, so a slow GPU doesn't step them coarser.
+0 resize 1280 720
+0 scale 1
+0 dt 0.016666668
+0 key H
+1 key P
+2 key P
+3 key P
+0 mouse_enter 640 360
+30 screenshot "SHOT_a.png"
+31 mouse_move 673 95
+32 mouse_down LEFT 673 95
+40 mouse_move 500 300
+50 mouse_move 300 600
+60 mouse_up LEFT 300 600
+70 screenshot "SHOT_b.png"
+71 key W
+72 mouse_move 700 650
+73 mouse_down LEFT 700 650
+76 mouse_move 760 600
+79 mouse_move 840 590
+82 mouse_move 900 630
+85 mouse_up LEFT 900 630
+90 screenshot "SHOT_c.png"
+91 key V
+91 key 3
+95 screenshot "SHOT_d.png"
+96 key 1
+96 key F
+100 screenshot "SHOT_e.png"
+101 key F
+101 key P
+105 screenshot "SHOT_f.png"
+106 key P
+106 key G
+107 key P
+107 screenshot "SHOT_n.png"
+108 key G
+108 key Tab
+140 screenshot "SHOT_g.png"
+141 key Tab
+180 screenshot "SHOT_h.png"
+181 key Tab
+230 screenshot "SHOT_i.png"
+231 key 5
+235 screenshot "SHOT_j.png"
+236 key 1
+237 key Tab
+280 screenshot "SHOT_k.png"
+281 key Tab
+320 screenshot "SHOT_l.png"
+321 key 4
+325 screenshot "SHOT_m.png"
+326 key 1
+327 key Tab
+345 screenshot "SHOT_o.png"
+346 key Tab
+365 screenshot "SHOT_p.png"
+366 key Tab
+380 screenshot "SHOT_q.png"
+381 key Tab
+405 screenshot "SHOT_r.png"
+406 key Tab
+430 screenshot "SHOT_s.png"

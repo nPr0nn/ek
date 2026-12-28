@@ -27,6 +27,9 @@ typedef struct {
 } platform_t;
 
 static const ek_rect_t platform_field = { 40, 470, 520, 40 };
+// Everything is laid out in a page this big, fitted to the window (any size, any content scale).
+#define PAGE_W 1280.0f
+#define PAGE_H 720.0f
 
 // A 64x64 icon: a disc with a ring, made here.
 static void platform_icon(ek_t *e, bool on) {
@@ -66,13 +69,17 @@ static void platform_text(ek_t *e, f32 x, f32 y, f32 size, ek_color_t c, sp_str_
 void ek_game_frame(ek_t *e, void *state) {
   platform_t *s = state;
   s->frames++;
-  ek_vec2_t mouse = ek_mouse_pos(e);
+  ek_camera2d_t page = ek_camera2d_fit((ek_vec2_t){ PAGE_W, PAGE_H }, (ek_vec2_t){ (f32)ek_screen_width(e), (f32)ek_screen_height(e) });
+  ek_vec2_t mouse = ek_camera2d_to_world(&page, ek_mouse_pos(e));
   bool over_field = mouse.x >= platform_field.x && mouse.x < platform_field.x + platform_field.width &&
                     mouse.y >= platform_field.y && mouse.y < platform_field.y + platform_field.height;
 
   // The text field: text input on only while it is being edited.
   if (ek_mouse_pressed(e, EK_MOUSE_LEFT)) {
-    if (over_field && !s->editing) ek_text_input_start(e, platform_field);
+    if (over_field && !s->editing) { // the field where it shows, for the input method's window
+      ek_vec2_t a = ek_camera2d_to_screen(&page, (ek_vec2_t){ platform_field.x, platform_field.y });
+      ek_text_input_start(e, (ek_rect_t){ a.x, a.y, platform_field.width * page.zoom, platform_field.height * page.zoom });
+    }
     if (!over_field && s->editing) ek_text_input_stop(e);
     s->editing = over_field;
   }
@@ -129,6 +136,7 @@ void ek_game_frame(ek_t *e, void *state) {
                    dim = EK_COLOR(150, 155, 170, 255);
   ek_draw_begin(e);
   ek_clear(e, EK_COLOR(22, 24, 30, 255));
+  ek_view_begin(e, &(ek_view_t){ .camera = &page });
   ek_draw_text_pro(e, sp_str_lit("Platform"), (ek_vec2_t){ 40, 24 },
                    &(ek_text_style_t){ .font = ek_font_builtin(e, EK_FONT_SANS_BOLD), .size = 32 });
 
@@ -196,7 +204,8 @@ void ek_game_frame(ek_t *e, void *state) {
   }
 
   ek_draw_text(e, "I icon   O opacity   M next monitor   F focus   U open a link   W wait for events   Esc quit",
-               (ek_vec2_t){ 40, (f32)w.height - 34 }, 15, dim);
+               (ek_vec2_t){ 40, PAGE_H - 34 }, 15, dim);
+  ek_view_end(e);
   ek_draw_end(e);
 }
 

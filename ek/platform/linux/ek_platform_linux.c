@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/utsname.h>
@@ -190,6 +191,10 @@ u64 ek_platform_time_ns(void) {
 bool ek_platform_frame_driven(void) {
   return false;
 }
+u64 ek_platform_frame_time_ns(ek_platform_t *p) {
+  (void)p;
+  return ek_platform_time_ns();
+}
 
 void ek_platform_sleep_ns(u64 ns) {
   struct timespec ts = { .tv_sec = (time_t)(ns / 1000000000ull), .tv_nsec = (long)(ns % 1000000000ull) };
@@ -354,6 +359,16 @@ bool ek_platform_thread_start(ek_thread_t *thread, ek_thread_fn_t *fn, void *arg
   }
   thread->os = (u64)handle;
   return true;
+}
+
+void ek_platform_thread_yields(void) {
+  setpriority(PRIO_PROCESS, 0, 10); // 0: the calling thread (Linux; POSIX says the process)
+}
+
+u64 ek_platform_thread_ran_ns(void) {
+  struct timespec t;
+  if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t)) return 0;
+  return (u64)t.tv_sec * 1000000000ull + (u64)t.tv_nsec;
 }
 
 void ek_platform_thread_join(ek_thread_t *thread) {
@@ -560,9 +575,11 @@ static ek_err_t ek_linux_errno(int e) {
   }
 }
 
-static ek_file_info_t ek_linux_info(sp_str_t name, const struct stat *st) {
+static ek_file_info_t ek_linux_info(sp_str_t name, const struct stat *st, bool is_symlink) {
   bool dir = S_ISDIR(st->st_mode);
-  return (ek_file_info_t){ .name = name, .is_dir = dir, .size = dir ? 0u : (u64)st->st_size,
+  bool hidden = name.len > 0 && name.data[0] == '.';
+  return (ek_file_info_t){ .name = name, .is_dir = dir, .is_symlink = is_symlink, .is_hidden = hidden,
+                           .mode = (u32)(st->st_mode & 07777u), .size = dir ? 0u : (u64)st->st_size,
                            .modified = (s64)st->st_mtim.tv_sec, .modified_ns = (u32)st->st_mtim.tv_nsec };
 }
 
@@ -572,9 +589,12 @@ ek_err_t ek_platform_file_info(ek_platform_t *p, ek_arena_t *arena, sp_str_t pat
   *out = (ek_file_info_t){0};
   c8 buf[EK_LINUX_PATH_MAX];
   if (!ek_linux_path(path, buf, sizeof(buf))) return EK_ERR_INVALID_ARGUMENT;
-  struct stat st;
-  if (stat(buf, &st) != 0) return ek_linux_errno(errno);
-  *out = ek_linux_info(ek_path_name(path), &st);
+  struct stat lst, st;
+  if (lstat(buf, &lst) != 0) return ek_linux_errno(errno);
+  bool symlink = S_ISLNK(lst.st_mode);
+  const struct stat *use = &lst;
+  if (symlink && stat(buf, &st) == 0) use = &st;
+  *out = ek_linux_info(ek_path_name(path), use, symlink);
   return EK_OK;
 }
 
@@ -590,7 +610,7 @@ ek_err_t ek_platform_data_info(ek_platform_t *p, ek_arena_t *arena, sp_str_t pat
   full[p->exe_dir_len + 1 + path.len] = '\0';
   struct stat st;
   if (stat(full, &st) != 0) return ek_linux_errno(errno);
-  *out = ek_linux_info(ek_path_name(path), &st);
+  *out = ek_linux_info(ek_path_name(path), &st, false);
   return EK_OK;
 }
 
@@ -682,6 +702,13 @@ ek_err_t ek_platform_dir_create(ek_platform_t *p, ek_arena_t *arena, sp_str_t pa
   return S_ISDIR(st.st_mode) ? EK_OK : EK_ERR_INVALID_ARGUMENT; // a file is in the way
 }
 
+typedef struct ek_linux_dir_chunk ek_linux_dir_chunk_t;
+struct ek_linux_dir_chunk {
+  ek_linux_dir_chunk_t *next;
+  u32 count;
+  ek_file_info_t items[256];
+};
+
 ek_err_t ek_platform_dir_list(ek_platform_t *p, ek_arena_t *arena, sp_str_t path, ek_file_info_t **out, u32 *count) {
   (void)p;
   *out = NULL;
@@ -690,27 +717,45 @@ ek_err_t ek_platform_dir_list(ek_platform_t *p, ek_arena_t *arena, sp_str_t path
   if (!ek_linux_path(path, buf, sizeof(buf))) return EK_ERR_INVALID_ARGUMENT;
   DIR *dir = opendir(buf);
   if (!dir) return ek_linux_errno(errno);
-  // Count, then fill: the array stays contiguous in the arena. Entries that
-  // appear in between are left for the next listing.
+  int dfd = dirfd(dir);
+  // Single pass (safe on any thread, including the IO thread which is not a lane):
+  // first 256 entries land on the stack; larger directories spill into a temporary arena.
+  ek_linux_dir_chunk_t first_chunk = {0};
+  ek_linux_dir_chunk_t *tail = &first_chunk;
+  ek_arena_t *spill = NULL;
   u32 total = 0;
   for (struct dirent *d; (d = readdir(dir));) {
-    if (strcmp(d->d_name, ".") != 0 && strcmp(d->d_name, "..") != 0) total++;
-  }
-  rewinddir(dir);
-  ek_file_info_t *list = EK_PUSH_ARRAY(arena, ek_file_info_t, total ? total : 1u);
-  u32 n = 0;
-  for (struct dirent *d; n < total && (d = readdir(dir));) {
-    if (strcmp(d->d_name, ".") == 0 || strcmp(d->d_name, "..") == 0) continue;
-    struct stat st;
-    if (fstatat(dirfd(dir), d->d_name, &st, 0) != 0) continue; // gone, or a dangling link
+    if (d->d_name[0] == '.' && (!d->d_name[1] || (d->d_name[1] == '.' && !d->d_name[2]))) continue;
+    struct stat lst, st;
+    if (fstatat(dfd, d->d_name, &lst, AT_SYMLINK_NOFOLLOW) != 0) continue;
+    bool symlink = S_ISLNK(lst.st_mode);
+    const struct stat *use = &lst;
+    if (symlink && fstatat(dfd, d->d_name, &st, 0) == 0) use = &st;
     sp_str_t name = sp_cstr_as_str(d->d_name);
     c8 *copy = ek_arena_push(arena, (u64)name.len + 1, 1);
-    sp_mem_copy(copy, name.data, name.len);
-    list[n++] = ek_linux_info((sp_str_t){ .data = copy, .len = name.len }, &st);
+    EK_MEM_COPY(copy, name.data, name.len);
+    if (tail->count == EK_ARRAY_COUNT(tail->items)) {
+      if (!spill) spill = ek_arena_create(EK_MB(16));
+      if (!spill) break;
+      ek_linux_dir_chunk_t *chunk = EK_PUSH(spill, ek_linux_dir_chunk_t);
+      tail->next = chunk;
+      tail = chunk;
+    }
+    tail->items[tail->count++] = ek_linux_info((sp_str_t){ .data = copy, .len = name.len }, use, symlink);
+    total++;
   }
   closedir(dir);
-  *out = list;
-  *count = n;
+  if (total) {
+    ek_file_info_t *list = EK_PUSH_ARRAY_NO_ZERO(arena, ek_file_info_t, total);
+    u32 at = 0;
+    for (ek_linux_dir_chunk_t *c = &first_chunk; c; c = c->next) {
+      EK_MEM_COPY(list + at, c->items, (u64)c->count * sizeof(ek_file_info_t));
+      at += c->count;
+    }
+    *out = list;
+    *count = total;
+  }
+  if (spill) ek_arena_destroy(spill);
   return EK_OK;
 }
 
@@ -788,6 +833,206 @@ ek_err_t ek_platform_known_dir(ek_platform_t *p, ek_arena_t *arena, ek_known_dir
   }
   ek_temp_end(t);
   *out = found.len ? found : ek_path_join(arena, home, sp_cstr_as_str(names[dir]));
+  return EK_OK;
+}
+
+static bool ek_linux_trash_uri_safe(u8 c) {
+  return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+         c == '/' || c == '-' || c == '_' || c == '.' || c == '~';
+}
+
+ek_err_t ek_platform_file_trash(ek_platform_t *p, ek_arena_t *arena, sp_str_t path) {
+  if (!path.len) return EK_ERR_INVALID_ARGUMENT;
+  ek_temp_t t = ek_scratch_begin(arena);
+  sp_str_t abs = path;
+  if (!ek_path_is_absolute(path)) {
+    sp_str_t cwd = {0};
+    ek_err_t cerr = ek_platform_working_dir(p, t.arena, &cwd);
+    if (cerr != EK_OK) { ek_temp_end(t); return cerr; }
+    abs = ek_path_normalize(t.arena, ek_path_join(t.arena, cwd, path));
+  } else {
+    abs = ek_path_normalize(t.arena, path);
+  }
+  c8 src[EK_LINUX_PATH_MAX];
+  if (!ek_linux_path(abs, src, sizeof(src))) { ek_temp_end(t); return EK_ERR_INVALID_ARGUMENT; }
+  struct stat st;
+  if (lstat(src, &st) != 0) { ek_err_t err = ek_linux_errno(errno); ek_temp_end(t); return err; }
+
+  const c8 *xdg = getenv("XDG_DATA_HOME");
+  sp_str_t data_base = {0};
+  if (xdg && xdg[0] == '/') {
+    data_base = sp_cstr_as_str(xdg);
+  } else {
+    const c8 *home = getenv("HOME");
+    if (!home || home[0] != '/') { ek_temp_end(t); return EK_ERR_NOT_FOUND; }
+    data_base = ek_path_join(t.arena, sp_cstr_as_str(home), sp_str_lit(".local/share"));
+  }
+  sp_str_t trash_root = ek_path_join(t.arena, data_base, sp_str_lit("Trash"));
+  sp_str_t files_dir = ek_path_join(t.arena, trash_root, sp_str_lit("files"));
+  sp_str_t info_dir = ek_path_join(t.arena, trash_root, sp_str_lit("info"));
+  ek_err_t err = ek_platform_dir_create(p, t.arena, files_dir);
+  if (err == EK_OK) err = ek_platform_dir_create(p, t.arena, info_dir);
+  if (err != EK_OK) { ek_temp_end(t); return err; }
+
+  sp_str_t base = ek_path_name(abs);
+  if (!base.len) { ek_temp_end(t); return EK_ERR_INVALID_ARGUMENT; }
+
+  // Percent-encode abs for the XDG Trash .trashinfo file.
+  c8 *enc = ek_arena_push(t.arena, (u64)abs.len * 3u + 1u, 1);
+  u32 enc_len = 0;
+  static const c8 hex[] = "0123456789ABCDEF";
+  for (u32 i = 0; i < abs.len; i++) {
+    u8 c = (u8)abs.data[i];
+    if (ek_linux_trash_uri_safe(c)) {
+      enc[enc_len++] = (c8)c;
+    } else {
+      enc[enc_len++] = '%';
+      enc[enc_len++] = hex[c >> 4];
+      enc[enc_len++] = hex[c & 0xFu];
+    }
+  }
+  time_t now = time(NULL);
+  struct tm tm_now;
+  localtime_r(&now, &tm_now);
+  c8 meta[EK_LINUX_PATH_MAX + 128];
+  sp_io_mem_writer_t mw;
+  sp_io_mem_writer_from_buffer(&mw, meta, sizeof(meta));
+  sp_str_t enc_str = { .data = enc, .len = enc_len };
+  sp_fmt_io(&mw.base, "[Trash Info]\nPath={}\nDeletionDate={:0>4}-{:0>2}-{:0>2}T{:0>2}:{:0>2}:{:0>2}\n",
+            sp_fmt_str(enc_str),
+            sp_fmt_int(tm_now.tm_year + 1900), sp_fmt_int(tm_now.tm_mon + 1), sp_fmt_int(tm_now.tm_mday),
+            sp_fmt_int(tm_now.tm_hour), sp_fmt_int(tm_now.tm_min), sp_fmt_int(tm_now.tm_sec));
+
+  // Atomically claim a unique .trashinfo slot, then move the target into files/.
+  int ifd = -1;
+  c8 info_path[EK_LINUX_PATH_MAX], dst_path[EK_LINUX_PATH_MAX];
+  for (u32 n = 0; n < 10000u; n++) {
+    c8 cand_name[512];
+    sp_io_mem_writer_t cw;
+    sp_io_mem_writer_from_buffer(&cw, cand_name, sizeof(cand_name));
+    if (n == 0) sp_fmt_io(&cw.base, "{}", sp_fmt_str(base));
+    else sp_fmt_io(&cw.base, "{}.{}", sp_fmt_str(base), sp_fmt_uint(n + 1u));
+    sp_str_t cname = { .data = cand_name, .len = (u32)cw.pos };
+
+    c8 info_name[528];
+    sp_io_mem_writer_t iw;
+    sp_io_mem_writer_from_buffer(&iw, info_name, sizeof(info_name));
+    sp_fmt_io(&iw.base, "{}.trashinfo", sp_fmt_str(cname));
+    sp_str_t ip = ek_path_join(t.arena, info_dir, (sp_str_t){ .data = info_name, .len = (u32)iw.pos });
+    sp_str_t dp = ek_path_join(t.arena, files_dir, cname);
+    if (!ek_linux_path(ip, info_path, sizeof(info_path)) || !ek_linux_path(dp, dst_path, sizeof(dst_path))) {
+      ek_temp_end(t);
+      return EK_ERR_INVALID_ARGUMENT;
+    }
+    ifd = open(info_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (ifd >= 0) break;
+    if (errno != EEXIST) { ek_err_t e2 = ek_linux_errno(errno); ek_temp_end(t); return e2; }
+  }
+  if (ifd < 0) { ek_temp_end(t); return EK_ERR_IO; }
+  err = ek_linux_write_all(ifd, (sp_mem_slice_t){ .data = (u8 *)meta, .len = mw.pos });
+  close(ifd);
+  if (err != EK_OK || rename(src, dst_path) != 0) {
+    ek_err_t rerr = err != EK_OK ? err : ek_linux_errno(errno);
+    unlink(info_path);
+    ek_temp_end(t);
+    return rerr;
+  }
+  ek_temp_end(t);
+  return EK_OK;
+}
+
+static bool ek_linux_real_fstype(sp_str_t fs) {
+  static const char *const keep[] = {
+    "ext2", "ext3", "ext4", "btrfs", "xfs", "f2fs", "zfs", "vfat", "fat", "msdos", "exfat",
+    "ntfs", "ntfs3", "fuseblk", "nfs", "nfs4", "cifs", "smb3", "fuse.sshfs", "fuse.rclone", "bcachefs",
+  };
+  for (u32 i = 0; i < EK_ARRAY_COUNT(keep); i++) {
+    if (sp_str_equal(fs, sp_cstr_as_str(keep[i]))) return true;
+  }
+  return false;
+}
+
+static sp_str_t ek_linux_unescape_mount(ek_arena_t *arena, sp_str_t raw) {
+  c8 *dst = ek_arena_push(arena, (u64)raw.len + 1u, 1);
+  u32 n = 0;
+  for (u32 i = 0; i < raw.len; i++) {
+    if (raw.data[i] == '\\' && i + 3 < raw.len &&
+        raw.data[i + 1] >= '0' && raw.data[i + 1] <= '7' &&
+        raw.data[i + 2] >= '0' && raw.data[i + 2] <= '7' &&
+        raw.data[i + 3] >= '0' && raw.data[i + 3] <= '7') {
+      dst[n++] = (c8)(((raw.data[i + 1] - '0') << 6) | ((raw.data[i + 2] - '0') << 3) | (raw.data[i + 3] - '0'));
+      i += 3;
+    } else {
+      dst[n++] = raw.data[i];
+    }
+  }
+  dst[n] = '\0';
+  return (sp_str_t){ .data = dst, .len = n };
+}
+
+ek_err_t ek_platform_volumes(ek_platform_t *p, ek_arena_t *arena, ek_volume_info_t **out, u32 *count) {
+  *out = NULL;
+  *count = 0;
+  ek_temp_t t = ek_scratch_begin(arena);
+  sp_mem_slice_t mounts = {0};
+  if (ek_platform_file_read(p, t.arena, sp_str_lit("/proc/mounts"), &mounts) != EK_OK) {
+    ek_temp_end(t);
+    return EK_ERR_IO;
+  }
+  ek_volume_info_t tmp[64];
+  u32 n = 0;
+  const c8 *s = (const c8 *)mounts.data;
+  u64 pos = 0;
+  while (pos < mounts.len && n < EK_ARRAY_COUNT(tmp)) {
+    u64 end = pos;
+    while (end < mounts.len && s[end] != '\n') end++;
+    // Fields: device mountpoint fstype options ...
+    u64 f0 = pos;
+    while (f0 < end && s[f0] != ' ') f0++;
+    u64 m0 = f0 < end ? f0 + 1 : end;
+    u64 m1 = m0;
+    while (m1 < end && s[m1] != ' ') m1++;
+    u64 t0 = m1 < end ? m1 + 1 : end;
+    u64 t1 = t0;
+    while (t1 < end && s[t1] != ' ') t1++;
+    pos = end + 1;
+    if (m1 <= m0 || t1 <= t0) continue;
+    sp_str_t fstype = { .data = s + t0, .len = (u32)(t1 - t0) };
+    if (!ek_linux_real_fstype(fstype)) continue;
+    sp_str_t mpath = ek_linux_unescape_mount(t.arena, (sp_str_t){ .data = s + m0, .len = (u32)(m1 - m0) });
+    if (!mpath.len) continue;
+    // Skip internal container/snap/boot/var-subvolume mounts.
+    if (sp_str_starts_with(mpath, sp_str_lit("/snap/")) ||
+        sp_str_starts_with(mpath, sp_str_lit("/var/")) ||
+        sp_str_starts_with(mpath, sp_str_lit("/boot")) ||
+        sp_str_starts_with(mpath, sp_str_lit("/.snapshots"))) continue;
+    bool dup = false;
+    for (u32 i = 0; i < n; i++) {
+      if (sp_str_equal(tmp[i].path, mpath)) { dup = true; break; }
+    }
+    if (dup) continue;
+    c8 mbuf[EK_LINUX_PATH_MAX];
+    if (!ek_linux_path(mpath, mbuf, sizeof(mbuf))) continue;
+    struct statfs vfs;
+    u64 total = 0, avail = 0;
+    if (statfs(mbuf, &vfs) == 0) {
+      u64 bsize = (u64)(vfs.f_frsize ? vfs.f_frsize : vfs.f_bsize);
+      total = (u64)vfs.f_blocks * bsize;
+      avail = (u64)vfs.f_bavail * bsize;
+    }
+    if (total == 0) continue;
+    sp_str_t pcopy = ek_path_join(arena, (sp_str_t){0}, mpath);
+    sp_str_t label = sp_str_equal(pcopy, sp_str_lit("/")) ? sp_str_lit("Root") : ek_path_name(pcopy);
+    if (!label.len) label = pcopy;
+    tmp[n++] = (ek_volume_info_t){ .path = pcopy, .label = label, .total = total, .free = avail };
+  }
+  ek_temp_end(t);
+  if (n) {
+    ek_volume_info_t *list = EK_PUSH_ARRAY(arena, ek_volume_info_t, n);
+    EK_MEM_COPY(list, tmp, (u64)n * sizeof(ek_volume_info_t));
+    *out = list;
+    *count = n;
+  }
   return EK_OK;
 }
 
@@ -1056,6 +1301,85 @@ bool ek_platform_open_url(ek_platform_t *p, sp_str_t url) {
   return true;
 }
 
+// Detached double-fork helper: grandchild gets its own session with /dev/null stdio so
+// launched desktop apps (mpv, obsidian, helix via gio, terminals) never block, inherit
+// our TTY, leak zombies, or exhaust a fixed child-tracking slot array.
+static bool ek_linux_spawn_detached(const c8 *dir, const c8 *const *try_argv0, const c8 *arg1, const c8 *arg2) {
+  pid_t first = fork();
+  if (first < 0) return false;
+  if (first == 0) {
+    setsid();
+    pid_t second = fork();
+    if (second != 0) _exit(second < 0 ? 127 : 0);
+    int devnull = open("/dev/null", O_RDWR);
+    if (devnull >= 0) {
+      dup2(devnull, STDIN_FILENO);
+      dup2(devnull, STDOUT_FILENO);
+      dup2(devnull, STDERR_FILENO);
+      if (devnull > 2) close(devnull);
+    }
+    if (dir && dir[0] && chdir(dir) != 0) _exit(127);
+    for (u32 i = 0; try_argv0[i]; i++) {
+      char *argv[4] = { (char *)try_argv0[i], (char *)arg1, (char *)arg2, NULL };
+      execvp(try_argv0[i], argv);
+    }
+    _exit(127);
+  }
+  int status = 0;
+  while (waitpid(first, &status, 0) < 0 && errno == EINTR) {}
+  return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+bool ek_platform_open_path(ek_platform_t *p, sp_str_t path) {
+  if (!p || !path.len) return false;
+  c8 pbuf[EK_LINUX_PATH_MAX];
+  if (!ek_linux_path(path, pbuf, sizeof(pbuf))) return false;
+  // Prefer `gio open` (same desktop launcher as Nautilus/Nemo: handles Terminal=true apps like
+  // Helix/nvim, mpv, obsidian, and %U/%F properly on Wayland/Hyprland), falling back to xdg-open.
+  pid_t first = fork();
+  if (first < 0) return false;
+  if (first == 0) {
+    setsid();
+    pid_t second = fork();
+    if (second != 0) _exit(second < 0 ? 127 : 0);
+    int devnull = open("/dev/null", O_RDWR);
+    if (devnull >= 0) {
+      dup2(devnull, STDIN_FILENO);
+      dup2(devnull, STDOUT_FILENO);
+      dup2(devnull, STDERR_FILENO);
+      if (devnull > 2) close(devnull);
+    }
+    char *gio_argv[] = { (char *)"gio", (char *)"open", pbuf, NULL };
+    execvp("gio", gio_argv);
+    char *xdg_argv[] = { (char *)"xdg-open", pbuf, NULL };
+    execvp("xdg-open", xdg_argv);
+    _exit(127);
+  }
+  int status = 0;
+  while (waitpid(first, &status, 0) < 0 && errno == EINTR) {}
+  return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+bool ek_platform_open_terminal(ek_platform_t *p, sp_str_t dir) {
+  if (!p || !dir.len) return false;
+  c8 dbuf[EK_LINUX_PATH_MAX];
+  if (!ek_linux_path(dir, dbuf, sizeof(dbuf))) return false;
+  const c8 *env_term = getenv("TERMINAL");
+  const c8 *cands[10];
+  u32 n = 0;
+  if (env_term && env_term[0]) cands[n++] = env_term;
+  cands[n++] = "xdg-terminal-exec";
+  cands[n++] = "ghostty";
+  cands[n++] = "alacritty";
+  cands[n++] = "kitty";
+  cands[n++] = "foot";
+  cands[n++] = "wezterm";
+  cands[n++] = "gnome-terminal";
+  cands[n++] = "xterm";
+  cands[n] = NULL;
+  return ek_linux_spawn_detached(dbuf, cands, NULL, NULL);
+}
+
 static void ek_linux_reap_url_children(ek_platform_t *p) {
   for (u32 i = 0; i < EK_ARRAY_COUNT(p->url_children); i++) {
     if (p->url_children[i] && waitpid(p->url_children[i], NULL, WNOHANG) != 0) p->url_children[i] = 0;
@@ -1064,6 +1388,13 @@ static void ek_linux_reap_url_children(ek_platform_t *p) {
 
 ek_err_t ek_platform_drop_read(ek_platform_t *p, sp_str_t path, ek_arena_t *arena, sp_mem_slice_t *out) {
   return ek_platform_file_read(p, arena, path, out);
+}
+u64 ek_platform_drop_size(ek_platform_t *p, sp_str_t path) {
+  ek_file_info_t info;
+  ek_temp_t temp = ek_scratch_begin(NULL);
+  ek_err_t err = ek_platform_file_info(p, temp.arena, path, &info);
+  ek_temp_end(temp);
+  return err == EK_OK ? info.size : 0u;
 }
 
 void ek_platform_poll_events(ek_platform_t *p) {

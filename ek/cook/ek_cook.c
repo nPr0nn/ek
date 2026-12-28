@@ -1,9 +1,10 @@
-// The asset cook, for now its model part: glTF 2.0 (.gltf with its buffers
-// and images, or .glb) to ek's cooked model (ek/asset/ek_model.h). The
-// builder compiles it for the machine it runs on and cooks a game's assets/
-// with it (ek_build_engine.c); by hand:
+// The asset cook: glTF 2.0 (.gltf with its buffers and images, or .glb) to
+// ek's cooked model (ek/asset/ek_model.h), and fonts drawn as text to TrueType
+// (ek/text/ek_grid_font.h). The builder compiles it for the machine it runs on
+// and cooks a game's assets/ with it (ek_build_engine.c); by hand:
 //
 //   out/tools/ek_cook model in.gltf|in.glb out.ekmodel
+//   out/tools/ek_cook font in.grid out.ttf halves
 //
 // Meshes come out packed (octahedral normals, tangents made from uvs where
 // the file has none), every primitive with its material, nodes in parent
@@ -21,6 +22,8 @@
 #include "render/ek_mesh.c"
 #include "asset/ek_model.h"
 #include "asset/ek_model.c"
+#include "text/ek_grid_font.h"
+#include "text/ek_grid_font.c"
 
 #define CGLTF_IMPLEMENTATION
 #include "cgltf/cgltf.h"
@@ -373,16 +376,31 @@ static int cook_model(ek_arena_t *arena, sp_str_t in, sp_str_t out_path) {
   return 0;
 }
 
+static int cook_font(ek_arena_t *arena, sp_str_t in, sp_str_t out_path, u32 halves) {
+  sp_mem_slice_t text = {0};
+  ek_err_t err = ek_platform_file_read(NULL, arena, in, &text);
+  if (err == EK_OK) {
+    sp_mem_slice_t ttf = ek_grid_font_cook(arena, (sp_str_t){ .data = (const c8 *)text.data, .len = (u32)text.len }, halves);
+    if (!ttf.len) return 1;
+    err = ek_platform_file_write_atomic(NULL, arena, out_path, ttf);
+  }
+  if (err != EK_OK) EK_LOG(EK_LOG_ERROR, "cook", "{} to {}: {}", sp_fmt_str(in), sp_fmt_str(out_path), sp_fmt_cstr(ek_err_name(err)));
+  return err != EK_OK;
+}
+
 int main(int argc, char **argv) {
-  if (argc != 4 || !sp_cstr_equal(argv[1], "model")) {
-    EK_LOG(EK_LOG_ERROR, "cook", "usage: ek_cook model in.gltf|in.glb out.ekmodel");
+  bool model = argc == 4 && sp_cstr_equal(argv[1], "model");
+  bool font = argc == 5 && sp_cstr_equal(argv[1], "font") && argv[4][0] >= '1' && argv[4][0] <= '9' && !argv[4][1];
+  if (!model && !font) {
+    EK_LOG(EK_LOG_ERROR, "cook", "usage: ek_cook model in.gltf|in.glb out.ekmodel, or ek_cook font in.grid out.ttf halves (1 .. 9)");
     return 2;
   }
   ek_arena_t *arena = ek_arena_create(EK_GB(16));
   // One lane: the mesh code's scratch arenas.
   ek_lane_group_t *lanes = ek_lane_group_create(arena, 1);
   ek_lane_enter(ek_lane_group_ctx(lanes, 0));
-  int status = cook_model(arena, sp_cstr_as_str(argv[2]), sp_cstr_as_str(argv[3]));
+  sp_str_t in = sp_cstr_as_str(argv[2]), out = sp_cstr_as_str(argv[3]);
+  int status = model ? cook_model(arena, in, out) : cook_font(arena, in, out, (u32)(argv[4][0] - '0'));
   ek_lane_enter(NULL);
   ek_lane_group_destroy(lanes);
   ek_arena_destroy(arena);

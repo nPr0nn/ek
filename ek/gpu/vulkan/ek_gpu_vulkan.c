@@ -19,7 +19,9 @@
 #include "gpu/vulkan/ek_vk_fns.c"
 #include "gpu/ek_gpu_pack.h"
 
-#define EK_VK_FRAMES_IN_FLIGHT 2u
+// Frame slots: a frame on the CPU and one on the GPU, and where frame memory is copied to the GPU's own a third, for
+// the one being copied (with two, a frame took (CPU + copy + draw) / 2; now the longest of them).
+#define EK_VK_FRAMES_IN_FLIGHT 3u // the most; ek_gpu_t.frame_slots are used
 #define EK_VK_MAX_SWAPCHAIN_IMAGES 16u
 #define EK_VK_MAX_SHADERS 256u
 #define EK_VK_MAX_PIPELINES 256u
@@ -29,7 +31,10 @@
 #define EK_VK_EMPTY_BUFFER 256u // what bindings 3 and 4 see with no global buffer
 #define EK_VK_TEXTURE_SETS 4096u  // distinct group 1 sets per frame, and as many group 2 sets
 #define EK_VK_SET_CACHE 256u      // a frame's group 1 (and group 2) sets, by hash of their handles
-#define EK_VK_DEFERRED 256u       // textures waiting for in-flight frames to finish
+#define EK_VK_BUFFER_SETS 1024u   // group 0 sets with bound buffers (ek_gpu_bind_buffers) per frame
+#define EK_VK_BUFFER_SET_CACHE 128u
+#define EK_VK_SET0_BINDINGS (5u + EK_GPU_BOUND_BUFFERS)
+#define EK_VK_DEFERRED (EK_VK_MAX_TEXTURES + EK_VK_MAX_BUFFERS) // destroyed ones waiting for frames in flight: all at once
 #define EK_VK_MAX_ENTRY_NAME 64u
 // Longest a frame waits for the GPU or the presentation engine. A compositor
 // that stops taking frames (window on a sleeping monitor, hidden, minimized)
@@ -47,6 +52,7 @@ typedef struct {
 
 typedef struct {
   VkPipeline pipeline;
+  bool compute;
 } ek_vk_pipeline_t;
 
 typedef struct {
@@ -61,6 +67,7 @@ typedef struct {
   u32 mips;              // levels (0 counts as 1: the swapchain's)
   ek_gpu_format_t format;
   u32 bindless; // its place in the bindless texture array, + 1 (0: none)
+  u64 bytes;
 } ek_vk_texture_t;
 
 typedef struct {
@@ -70,7 +77,7 @@ typedef struct {
 typedef struct {
   VkBuffer buffer;
   VkDeviceMemory memory;
-  u64 size;
+  u64 size, bytes; // as asked for, and what it takes
 } ek_vk_buffer_t;
 
 // A texture or buffer destroyed while frames may still read it.
@@ -79,18 +86,34 @@ typedef struct {
   VkImageView view;
   VkBuffer buffer;
   VkDeviceMemory memory;
-  u64 safe; // free once this many frames have been submitted and the oldest in flight waited on
+  u64 safe; // frames submitted when it was destroyed
   u32 bindless; // its place in the bindless texture array, + 1 (0: none): free again with it
+  u64 bytes;
 } ek_vk_deferred_t;
 
-// Group 1 is the texture slots then the depth texture; group 2 their samplers then the comparison sampler (the
-// layout Shokado gives textures and samplers: set by kind, numbered from 0).
-#define EK_VK_SLOT_BINDINGS (EK_GPU_TEXTURE_SLOTS + 1u)
+// Group 1 is the texture slots, the depth texture, then the raw slots; group 2 the slots' samplers then the comparison
+// sampler (the layout Shokado gives textures and samplers: set by kind, numbered from 0).
+#define EK_VK_SAMPLER_BINDINGS (EK_GPU_TEXTURE_SLOTS + 1u)
+#define EK_VK_TEXTURE_BINDINGS (EK_GPU_TEXTURE_SLOTS + 1u + EK_GPU_RAW_SLOTS)
 
 typedef struct {
-  u32 handles[EK_VK_SLOT_BINDINGS]; // textures and the depth texture, or samplers and the comparison sampler
+  u32 handles[EK_VK_TEXTURE_BINDINGS]; // textures, the depth texture and raw ones; or samplers and the comparison sampler
   VkDescriptorSet set;
 } ek_vk_set_cache_t;
+
+// A group 0 set with bound buffers (ek_gpu_bind_buffers), the rest as the frame's own set.
+typedef struct {
+  u32 handles[EK_GPU_BOUND_BUFFERS];
+  VkDescriptorSet set;
+} ek_vk_buffer_set_t;
+
+// GPU time: a timestamp before and after each pass, at most this many a frame (later passes go untimed). Passes, not
+// the command buffer: the last pass waits for the window's image, which is not the GPU's work (ek_gpu_frame_time).
+#define EK_VK_TIMESTAMPS 512u
+// The stages that read frame memory.
+#define EK_VK_FRAME_READERS                                                            \
+  (VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |       \
+   VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT)
 
 struct ek_gpu_cmd {
   ek_gpu_t *gpu;
@@ -107,6 +130,17 @@ struct ek_gpu_cmd {
   VkDescriptorSet bound_textures, bound_samplers;
   bool bound_bindless;
   bool warned_sets;
+  // Group 0: the frame's set, or one with bound buffers from the frame's pool (reset with it); the dynamic offsets
+  // of the last ek_gpu_bind.
+  VkDescriptorPool buffer_sets;
+  ek_vk_buffer_set_t buffer_cache[EK_VK_BUFFER_SET_CACHE];
+  VkDescriptorSet set_current;
+  u32 offsets[2];
+  bool warned_buffer_sets;
+  bool compute_waits; // the next dispatch waits for what came before (draws, the frame before): a barrier
+  u32 timestamps, timestamp_count; // this frame's first query in the pool, and those written
+  u32 zone;                        // what the next dispatches are timed as (ek_gpu_zone)
+  u8 span_zones[EK_VK_TIMESTAMPS / 2]; // each timed span's zone (passes: 0)
   // The pass in progress: its targets (colours, resolves, depth; left
   // sampleable at the end when they can be) and size.
   ek_gpu_texture_h targets[EK_GPU_MAX_COLOR_TARGETS * 2 + 1];
@@ -119,9 +153,19 @@ typedef struct {
   ek_gpu_cmd_t cmd;
   VkSemaphore image_acquired;
   VkFence done;
-  VkBuffer transient;
+  VkBuffer transient;              // frame memory as the CPU writes it
   VkDeviceMemory transient_memory;
+  // Its twin in the GPU's own memory, what shaders and index fetches read; the same buffer where the CPU and the GPU
+  // share memory. copy_cb copies what the frame used, on the copy queue: while the frame before still draws. (Shaders
+  // that read system memory over PCIe do it in the middle of drawing: the GPU then waits on the link.)
+  VkBuffer frame_buffer;
+  VkDeviceMemory frame_memory; // the twin's, if there is one
+  VkCommandPool copy_pool;     // the copy queue's
+  VkCommandBuffer copy_cb;
+  VkSemaphore copied;          // the copy queue's signal to the frame's commands
+  bool copy_timed;             // copy_times holds the slot's last copy
   VkBuffer global[EK_GPU_GLOBAL_BUFFERS]; // what this slot's set 0 bindings 3 and 4 point at
+  u32 timed;      // timestamps this slot's last frame wrote (two a pass), read when the slot comes round again
 } ek_vk_frame_t;
 
 struct ek_gpu {
@@ -135,12 +179,24 @@ struct ek_gpu {
   VkDevice device;
   u32 queue_family;
   VkQueue queue;
+  u32 timestamp_bits;       // the queue family's valid timestamp bits (0: none)
+  VkQueryPool timestamps;   // EK_VK_TIMESTAMPS a frame slot; VK_NULL_HANDLE without them
+  f32 timestamp_period;     // nanoseconds a tick
+  f32 frame_ms;             // the GPU time of the last frame read back
+  f32 zone_ms[EK_GPU_ZONES]; // its dispatches' part by zone (ek_gpu_zone)
+  bool integrated;          // an integrated GPU
   // Vulkan Video H.264 hardware encode (VK_KHR_video_encode_h264), probed at device init.
   bool video_encode_supported;
   bool present_wait_exts; // the picked device has VK_KHR_present_id and VK_KHR_present_wait
   bool stats_ext;         // the picked device has VK_KHR_pipeline_executable_properties
   u32 video_encode_family;
   VkQueue video_encode_queue;
+  // Frame memory's copies go through this queue (VK_NULL_HANDLE: the graphics queue); copy_times has two a frame slot.
+  VkQueue copy_queue;
+  u32 copy_family, copy_index; // UINT32_MAX: none
+  u32 copy_timestamp_bits;
+  VkQueryPool copy_times;
+  f32 copy_ms;
   bool video_transfer_dedicated;
   u32 video_transfer_family;
   u32 video_transfer_index;
@@ -173,6 +229,8 @@ struct ek_gpu {
   VkSemaphore render_done[EK_VK_MAX_SWAPCHAIN_IMAGES];
 
   ek_vk_frame_t frames[EK_VK_FRAMES_IN_FLIGHT];
+  u32 frame_slots;
+  bool frame_twins; // frame memory has a copy in the GPU's own (ek_vk_frame_t.frame_buffer)
   u32 frame;
   bool in_frame; // between ek_gpu_frame_begin and ek_gpu_frame_end
   f32 max_anisotropy; // 0: samplerAnisotropy is off
@@ -224,6 +282,8 @@ struct ek_gpu {
     u64 size;
     VkExtent2D extent;
     ek_gpu_texture_h texture;
+    ek_gpu_buffer_h source; // a buffer read (texture 0): source_size bytes of it from source_offset
+    u64 source_offset, source_size;
     u32 state; // ek_vk_read_state_t
     u32 generation;
     bool bgra, opaque, dropped; // dropped: freed while the GPU was still at it
@@ -268,6 +328,9 @@ struct ek_gpu {
   u64 present_shown;   // the newest id known to be on screen
   ek_vk_deferred_t deferred[EK_VK_DEFERRED];
   u32 deferred_count;
+
+  ek_gpu_memory_t memory;
+  u64 most; // ek_gpu_desc_t.most
 };
 
 static const c8 *ek_vk_result_name(VkResult r) {
@@ -430,6 +493,11 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL ek_vk_on_message(VkDebugUtilsMessageSeveri
                                                        void *user) {
   (void)types;
   (void)user;
+  // A vertex output no fragment input reads: valid, and how game programs (ek_render_program_create) work: they
+  // declare the sprite varyings they use.
+  if (data->pMessageIdName && sp_str_contains(sp_cstr_as_str(data->pMessageIdName), sp_str_lit("OutputNotConsumed"))) {
+    return VK_FALSE;
+  }
   ek_log_level_t level = severity >= VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT   ? EK_LOG_ERROR
                          : severity >= VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT ? EK_LOG_WARN
                                                                                        : EK_LOG_INFO;
@@ -667,9 +735,11 @@ static bool ek_vk_pick_device(ek_gpu_t *gpu, ek_arena_t *scratch, const ek_gpu_d
 
     // One queue family that both draws and presents, plus optional Vulkan Video encode & transfer queues.
     u32 family = UINT32_MAX;
+    u32 family_timestamps = 0;
     u32 vid_family = UINT32_MAX;
     u32 xfer_family = UINT32_MAX;
     u32 xfer_index = 0;
+    u32 copy_family = UINT32_MAX, copy_index = 0, copy_bits = 0;
     if (!missing) {
       u32 family_count = 0;
       vki->GetPhysicalDeviceQueueFamilyProperties2(pd, &family_count, NULL);
@@ -687,6 +757,7 @@ static bool ek_vk_pick_device(ek_gpu_t *gpu, ek_arena_t *scratch, const ek_gpu_d
       for (u32 q = 0; q < family_count && family == UINT32_MAX; q++) {
         if ((families[q].queueFamilyProperties.queueFlags & VK_QUEUE_GRAPHICS_BIT) && ek_vk_can_present(gpu, desc, pd, q)) {
           family = q;
+          family_timestamps = families[q].queueFamilyProperties.timestampValidBits;
         }
       }
       if (has_video_enc_exts && family != UINT32_MAX) {
@@ -712,6 +783,17 @@ static bool ek_vk_pick_device(ek_gpu_t *gpu, ek_arena_t *scratch, const ek_gpu_d
           }
         }
       }
+      // Frame memory's copies: a family that only copies, and a queue of it the video encoder's thread doesn't use.
+      for (u32 q = 0; q < family_count && copy_family == UINT32_MAX; q++) {
+        const VkQueueFamilyProperties *fp = &families[q].queueFamilyProperties;
+        VkQueueFlags other = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_VIDEO_DECODE_BIT_KHR | VK_QUEUE_VIDEO_ENCODE_BIT_KHR;
+        if (!(fp->queueFlags & VK_QUEUE_TRANSFER_BIT) || (fp->queueFlags & other)) continue;
+        u32 index = q == xfer_family ? 1u : 0u;
+        if (fp->queueCount <= index) continue;
+        copy_family = q;
+        copy_index = index;
+        copy_bits = fp->timestampValidBits;
+      }
       ek_temp_end(temp);
       if (family == UINT32_MAX) missing = "a queue that draws and presents to the window";
     }
@@ -736,6 +818,8 @@ static bool ek_vk_pick_device(ek_gpu_t *gpu, ek_arena_t *scratch, const ek_gpu_d
       best_score = score;
       gpu->physical = pd;
       gpu->queue_family = family;
+      gpu->timestamp_bits = family_timestamps;
+      gpu->integrated = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
       gpu->video_encode_supported = vid_family != UINT32_MAX;
       gpu->present_wait_exts = has_present_wait;
       gpu->stats_ext = has_stats;
@@ -743,6 +827,9 @@ static bool ek_vk_pick_device(ek_gpu_t *gpu, ek_arena_t *scratch, const ek_gpu_d
       gpu->video_transfer_dedicated = xfer_family != UINT32_MAX;
       gpu->video_transfer_family = xfer_family;
       gpu->video_transfer_index = xfer_index;
+      gpu->copy_family = copy_family;
+      gpu->copy_index = copy_index;
+      gpu->copy_timestamp_bits = copy_bits;
     }
   }
 
@@ -766,7 +853,7 @@ static bool ek_vk_create_device(ek_gpu_t *gpu) {
   const ek_vk_device_fns_t *vk = &gpu->vk;
   const ek_vk_instance_fns_t *vki = &gpu->vki;
   f32 priorities[2] = { 1.0f, 0.5f };
-  VkDeviceQueueCreateInfo queues[3];
+  VkDeviceQueueCreateInfo queues[4];
   u32 queue_count = 0;
   bool shared_xfer = gpu->video_encode_supported && gpu->video_transfer_dedicated &&
                      gpu->video_transfer_family == gpu->queue_family;
@@ -788,17 +875,26 @@ static bool ek_vk_create_device(ek_gpu_t *gpu) {
       queues[queue_count++] = (VkDeviceQueueCreateInfo){
         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
         .queueFamilyIndex = gpu->video_transfer_family,
-        .queueCount = 1u,
+        .queueCount = gpu->video_transfer_family == gpu->copy_family ? 2u : 1u, // ours is the second
         .pQueuePriorities = priorities,
       };
     }
+  }
+  if (gpu->copy_family != UINT32_MAX && !gpu->copy_index) {
+    queues[queue_count++] = (VkDeviceQueueCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+      .queueFamilyIndex = gpu->copy_family,
+      .queueCount = 1u,
+      .pQueuePriorities = priorities,
+    };
   }
   VkPhysicalDeviceVulkan11Features f11 = {
     .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
     .shaderDrawParameters = VK_TRUE,
   };
   // Bindless textures: descriptor indexing (core in 1.2, optional), with update-after-bind arrays big enough.
-  VkPhysicalDeviceVulkan12Features f12 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &f11 };
+  VkPhysicalDeviceVulkan12Features f12 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &f11,
+                                           .hostQueryReset = VK_TRUE }; // every 1.3 device has it: the copies' times
   if (gpu->bindless) {
     VkPhysicalDeviceVulkan12Features have12 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
     VkPhysicalDeviceFeatures2 query = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &have12 };
@@ -900,6 +996,7 @@ static bool ek_vk_create_device(ek_gpu_t *gpu) {
                                                                     : "present wait: one frame queued at most"));
   }
   vk->GetDeviceQueue(gpu->device, gpu->queue_family, 0, &gpu->queue);
+  if (gpu->copy_family != UINT32_MAX) vk->GetDeviceQueue(gpu->device, gpu->copy_family, gpu->copy_index, &gpu->copy_queue);
   if (gpu->video_encode_supported) {
     vk->GetDeviceQueue(gpu->device, gpu->video_encode_family, 0, &gpu->video_encode_queue);
     if (gpu->video_transfer_dedicated) {
@@ -983,41 +1080,72 @@ static bool ek_vk_pick_host_memory(ek_gpu_t *gpu, u32 type_bits, u32 *out) {
   return false;
 }
 
+static void ek_vk_free_deferred(ek_gpu_t *gpu, u64 age);
+
+// The memory of a buffer or a texture. Where there is none, what was destroyed and waits for its frames goes first.
+// counter: gpu->memory.buffers or .textures.
+static VkDeviceMemory ek_vk_allocate(ek_gpu_t *gpu, const VkMemoryRequirements *req, u64 *counter) {
+  const ek_vk_device_fns_t *vk = &gpu->vk;
+  VkDeviceMemory memory = VK_NULL_HANDLE;
+  u32 type = 0;
+  if (!ek_vk_pick_memory(gpu, req->memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &type) &&
+      !ek_vk_pick_memory(gpu, req->memoryTypeBits, 0, &type)) {
+    return VK_NULL_HANDLE;
+  }
+  VkMemoryAllocateInfo alloc = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req->size,
+                                 .memoryTypeIndex = type };
+  for (u32 tries = 0; tries < 2; tries++) {
+    bool room = !gpu->most || gpu->memory.buffers + gpu->memory.textures + req->size <= gpu->most;
+    if (room && vk->AllocateMemory(gpu->device, &alloc, NULL, &memory) == VK_SUCCESS) {
+      *counter += req->size;
+      gpu->memory.peak = EK_MAX(gpu->memory.peak, gpu->memory.buffers + gpu->memory.textures + gpu->memory.uploads);
+      return memory;
+    }
+    if (!gpu->deferred_count || gpu->in_frame) break; // the frame being recorded may use them yet
+    EK_VK_CHECK(vk->DeviceWaitIdle(gpu->device));
+    ek_vk_free_deferred(gpu, 0);
+  }
+  gpu->memory.refused++;
+  return VK_NULL_HANDLE;
+}
+
 // A storage (and index) buffer in device memory (any memory if none is
-// device-local), zero-filled before it returns.
+// device-local); before it returns it is zero-filled, or starts with a copy of
+// `from` (the rest is undefined).
 static void ek_vk_upload_end(ek_gpu_t *gpu);
 static VkCommandBuffer ek_vk_upload_begin(ek_gpu_t *gpu);
-static bool ek_vk_buffer_make(ek_gpu_t *gpu, u64 size, ek_vk_buffer_t *out) {
+static void ek_vk_upload_barrier(const ek_vk_device_fns_t *vk, VkCommandBuffer cb, bool before);
+static bool ek_vk_buffer_make(ek_gpu_t *gpu, u64 size, const ek_vk_buffer_t *from, ek_vk_buffer_t *out) {
   const ek_vk_device_fns_t *vk = &gpu->vk;
   *out = (ek_vk_buffer_t){0};
   VkBufferCreateInfo info = {
     .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
     .size = size,
-    .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+    .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+             VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, // reads copy out of it
     .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
   };
   if (vk->CreateBuffer(gpu->device, &info, NULL, &out->buffer) != VK_SUCCESS) return false;
   VkMemoryRequirements req;
   vk->GetBufferMemoryRequirements(gpu->device, out->buffer, &req);
-  u32 type = 0;
-  if (!ek_vk_pick_memory(gpu, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &type) &&
-      !ek_vk_pick_memory(gpu, req.memoryTypeBits, 0, &type)) {
-    vk->DestroyBuffer(gpu->device, out->buffer, NULL);
-    *out = (ek_vk_buffer_t){0};
-    return false;
-  }
-  VkMemoryAllocateInfo alloc = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size,
-                                 .memoryTypeIndex = type };
-  if (vk->AllocateMemory(gpu->device, &alloc, NULL, &out->memory) != VK_SUCCESS ||
-      vk->BindBufferMemory(gpu->device, out->buffer, out->memory, 0) != VK_SUCCESS) {
+  out->memory = ek_vk_allocate(gpu, &req, &gpu->memory.buffers);
+  if (!out->memory || vk->BindBufferMemory(gpu->device, out->buffer, out->memory, 0) != VK_SUCCESS) {
+    if (out->memory) gpu->memory.buffers -= req.size;
     vk->DestroyBuffer(gpu->device, out->buffer, NULL);
     vk->FreeMemory(gpu->device, out->memory, NULL);
     *out = (ek_vk_buffer_t){0};
     return false;
   }
   out->size = size;
+  out->bytes = req.size;
   VkCommandBuffer cb = ek_vk_upload_begin(gpu);
-  vk->CmdFillBuffer(cb, out->buffer, 0, VK_WHOLE_SIZE, 0);
+  if (from) {
+    ek_vk_upload_barrier(vk, cb, true); // what frames before uploaded to it
+    VkBufferCopy region = { .size = from->size };
+    vk->CmdCopyBuffer(cb, from->buffer, out->buffer, 1, &region);
+  } else {
+    vk->CmdFillBuffer(cb, out->buffer, 0, VK_WHOLE_SIZE, 0);
+  }
   ek_vk_upload_end(gpu);
   return true;
 }
@@ -1090,18 +1218,19 @@ static u32 ek_vk_bindless_add(ek_gpu_t *gpu, VkImageView view) {
 // a storage binding at any allocation's offset stays inside it.
 static bool ek_vk_create_bindings(ek_gpu_t *gpu) {
   const ek_vk_device_fns_t *vk = &gpu->vk;
-  VkDescriptorSetLayoutBinding bindings[] = {
-    { .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, .descriptorCount = 1,
-      .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT },
-    { .binding = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, .descriptorCount = 1,
-      .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT },
-    { .binding = 2, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1,
-      .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT },
-    { .binding = 3, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1,
-      .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT },
-    { .binding = 4, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1,
-      .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT },
-  };
+  // Set 0: the uniform and storage bindings over transient memory, the whole of it, the global buffers, then the
+  // bound buffers; every stage sees them (compute too).
+  VkDescriptorSetLayoutBinding bindings[EK_VK_SET0_BINDINGS];
+  for (u32 i = 0; i < EK_VK_SET0_BINDINGS; i++) {
+    bindings[i] = (VkDescriptorSetLayoutBinding){
+      .binding = i,
+      .descriptorType = i == 0   ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
+                        : i == 1 ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC
+                                 : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+      .descriptorCount = 1,
+      .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT,
+    };
+  }
   VkDescriptorSetLayoutCreateInfo set_info = {
     .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
     .bindingCount = (u32)EK_ARRAY_COUNT(bindings),
@@ -1111,22 +1240,26 @@ static bool ek_vk_create_bindings(ek_gpu_t *gpu) {
     EK_LOG(EK_LOG_ERROR, "gpu", "could not create the descriptor set layout");
     return false;
   }
-  // Set 1: 8 sampled images and the depth texture (binding 8); set 2: their 8 samplers and the comparison sampler.
-  VkDescriptorSetLayoutBinding texture_bindings[EK_VK_SLOT_BINDINGS], sampler_bindings[EK_VK_SLOT_BINDINGS];
-  for (u32 i = 0; i < EK_VK_SLOT_BINDINGS; i++) {
+  // Set 1: 8 sampled images, the depth texture (binding 8) and the raw ones; set 2: the 8 samplers and the comparison
+  // sampler.
+  VkDescriptorSetLayoutBinding texture_bindings[EK_VK_TEXTURE_BINDINGS], sampler_bindings[EK_VK_SAMPLER_BINDINGS];
+  for (u32 i = 0; i < EK_VK_TEXTURE_BINDINGS; i++) {
     texture_bindings[i] = (VkDescriptorSetLayoutBinding){
       .binding = i, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
     };
+  }
+  for (u32 i = 0; i < EK_VK_SAMPLER_BINDINGS; i++) {
     sampler_bindings[i] = (VkDescriptorSetLayoutBinding){
       .binding = i, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
     };
   }
   VkDescriptorSetLayoutCreateInfo texture_info = {
     .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-    .bindingCount = EK_VK_SLOT_BINDINGS,
+    .bindingCount = EK_VK_TEXTURE_BINDINGS,
     .pBindings = texture_bindings,
   };
   VkDescriptorSetLayoutCreateInfo sampler_info = texture_info;
+  sampler_info.bindingCount = EK_VK_SAMPLER_BINDINGS;
   sampler_info.pBindings = sampler_bindings;
   if (vk->CreateDescriptorSetLayout(gpu->device, &texture_info, NULL, &gpu->texture_layout) != VK_SUCCESS ||
       vk->CreateDescriptorSetLayout(gpu->device, &sampler_info, NULL, &gpu->sampler_layout) != VK_SUCCESS) {
@@ -1150,7 +1283,7 @@ static bool ek_vk_create_bindings(ek_gpu_t *gpu) {
   VkDescriptorPoolSize sizes[] = {
     { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, EK_VK_FRAMES_IN_FLIGHT },
     { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, EK_VK_FRAMES_IN_FLIGHT },
-    { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, (1u + EK_GPU_GLOBAL_BUFFERS) * EK_VK_FRAMES_IN_FLIGHT },
+    { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, (1u + EK_GPU_GLOBAL_BUFFERS + EK_GPU_BOUND_BUFFERS) * EK_VK_FRAMES_IN_FLIGHT },
   };
   VkDescriptorPoolCreateInfo pool_info = {
     .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
@@ -1163,12 +1296,12 @@ static bool ek_vk_create_bindings(ek_gpu_t *gpu) {
     return false;
   }
 
-  if (!ek_vk_buffer_make(gpu, EK_VK_EMPTY_BUFFER, &gpu->empty)) {
+  if (!ek_vk_buffer_make(gpu, EK_VK_EMPTY_BUFFER, NULL, &gpu->empty)) {
     EK_LOG(EK_LOG_ERROR, "gpu", "could not create the empty global buffer");
     return false;
   }
   VkDeviceSize size = EK_GPU_TRANSIENT_BYTES + EK_GPU_STORAGE_RANGE;
-  for (u32 i = 0; i < EK_VK_FRAMES_IN_FLIGHT; i++) {
+  for (u32 i = 0; i < gpu->frame_slots; i++) {
     ek_vk_frame_t *f = &gpu->frames[i];
     VkBufferCreateInfo buffer_info = {
       .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
@@ -1202,10 +1335,39 @@ static bool ek_vk_create_bindings(ek_gpu_t *gpu) {
       return false;
     }
     f->cmd.transient_data = mapped;
+    gpu->memory.uploads += req.size;
+    f->frame_buffer = f->transient;
+    if (gpu->frame_twins) {
+      buffer_info.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                          VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+      u32 families[2] = { gpu->queue_family, gpu->copy_family };
+      if (gpu->copy_queue) { // no ownership to hand over every frame
+        buffer_info.sharingMode = VK_SHARING_MODE_CONCURRENT;
+        buffer_info.queueFamilyIndexCount = 2;
+        buffer_info.pQueueFamilyIndices = families;
+      }
+      VkBuffer twin = VK_NULL_HANDLE;
+      if (vk->CreateBuffer(gpu->device, &buffer_info, NULL, &twin) == VK_SUCCESS) {
+        vk->GetBufferMemoryRequirements(gpu->device, twin, &req);
+        alloc.allocationSize = req.size;
+        bool ok = ek_vk_pick_memory(gpu, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &alloc.memoryTypeIndex) &&
+                  vk->AllocateMemory(gpu->device, &alloc, NULL, &f->frame_memory) == VK_SUCCESS &&
+                  vk->BindBufferMemory(gpu->device, twin, f->frame_memory, 0) == VK_SUCCESS;
+        if (ok) {
+          f->frame_buffer = twin;
+          gpu->memory.uploads += req.size;
+        } else { // no room for it: shaders read system memory
+          EK_LOG(EK_LOG_WARN, "gpu", "no device memory for frame {}'s data: many sprites will draw slowly", sp_fmt_uint(i));
+          vk->DestroyBuffer(gpu->device, twin, NULL);
+          vk->FreeMemory(gpu->device, f->frame_memory, NULL);
+          f->frame_memory = VK_NULL_HANDLE;
+        }
+      }
+    }
 
     VkDescriptorPoolSize texture_sizes[] = {
-      { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, EK_VK_TEXTURE_SETS * (EK_GPU_TEXTURE_SLOTS + 1u) },
-      { VK_DESCRIPTOR_TYPE_SAMPLER, EK_VK_TEXTURE_SETS * (EK_GPU_TEXTURE_SLOTS + 1u) },
+      { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, EK_VK_TEXTURE_SETS * EK_VK_TEXTURE_BINDINGS },
+      { VK_DESCRIPTOR_TYPE_SAMPLER, EK_VK_TEXTURE_SETS * EK_VK_SAMPLER_BINDINGS },
     };
     VkDescriptorPoolCreateInfo texture_pool_info = {
       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
@@ -1215,6 +1377,21 @@ static bool ek_vk_create_bindings(ek_gpu_t *gpu) {
     };
     if (vk->CreateDescriptorPool(gpu->device, &texture_pool_info, NULL, &f->cmd.texture_sets) != VK_SUCCESS) {
       EK_LOG(EK_LOG_ERROR, "gpu", "could not create frame {} texture descriptor pool", sp_fmt_uint(i));
+      return false;
+    }
+    VkDescriptorPoolSize buffer_sizes[] = {
+      { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, EK_VK_BUFFER_SETS },
+      { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, EK_VK_BUFFER_SETS },
+      { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, EK_VK_BUFFER_SETS * (1u + EK_GPU_GLOBAL_BUFFERS + EK_GPU_BOUND_BUFFERS) },
+    };
+    VkDescriptorPoolCreateInfo buffer_pool_info = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+      .maxSets = EK_VK_BUFFER_SETS,
+      .poolSizeCount = (u32)EK_ARRAY_COUNT(buffer_sizes),
+      .pPoolSizes = buffer_sizes,
+    };
+    if (vk->CreateDescriptorPool(gpu->device, &buffer_pool_info, NULL, &f->cmd.buffer_sets) != VK_SUCCESS) {
+      EK_LOG(EK_LOG_ERROR, "gpu", "could not create frame {} buffer descriptor pool", sp_fmt_uint(i));
       return false;
     }
 
@@ -1228,9 +1405,9 @@ static bool ek_vk_create_bindings(ek_gpu_t *gpu) {
       EK_LOG(EK_LOG_ERROR, "gpu", "could not allocate frame {} descriptor set", sp_fmt_uint(i));
       return false;
     }
-    VkDescriptorBufferInfo uniform = { f->transient, 0, EK_GPU_UNIFORM_RANGE };
-    VkDescriptorBufferInfo storage = { f->transient, 0, EK_GPU_STORAGE_RANGE };
-    VkDescriptorBufferInfo frame = { f->transient, 0, EK_GPU_TRANSIENT_BYTES };
+    VkDescriptorBufferInfo uniform = { f->frame_buffer, 0, EK_GPU_UNIFORM_RANGE };
+    VkDescriptorBufferInfo storage = { f->frame_buffer, 0, EK_GPU_STORAGE_RANGE };
+    VkDescriptorBufferInfo frame = { f->frame_buffer, 0, EK_GPU_TRANSIENT_BYTES };
     VkDescriptorBufferInfo global = { gpu->empty.buffer, 0, VK_WHOLE_SIZE };
     for (u32 g = 0; g < EK_GPU_GLOBAL_BUFFERS; g++) f->global[g] = gpu->empty.buffer;
     VkWriteDescriptorSet writes[] = {
@@ -1244,7 +1421,16 @@ static bool ek_vk_create_bindings(ek_gpu_t *gpu) {
         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, .pBufferInfo = &uniform },
       { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = f->cmd.set, .dstBinding = 1, .descriptorCount = 1,
         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, .pBufferInfo = &storage },
+      { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = f->cmd.set, .dstBinding = 5, .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &global },
+      { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = f->cmd.set, .dstBinding = 6, .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &global },
+      { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = f->cmd.set, .dstBinding = 7, .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &global },
+      { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = f->cmd.set, .dstBinding = 8, .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &global },
     };
+    _Static_assert(EK_GPU_BOUND_BUFFERS == 4u, "bindings 5 to 8 above");
     vk->UpdateDescriptorSets(gpu->device, (u32)EK_ARRAY_COUNT(writes), writes, 0, NULL);
   }
   return true;
@@ -1252,7 +1438,13 @@ static bool ek_vk_create_bindings(ek_gpu_t *gpu) {
 
 static bool ek_vk_create_frames(ek_gpu_t *gpu) {
   const ek_vk_device_fns_t *vk = &gpu->vk;
-  for (u32 i = 0; i < EK_VK_FRAMES_IN_FLIGHT; i++) {
+  u32 type = 0;
+  VkPhysicalDeviceMemoryProperties memory;
+  gpu->vki.GetPhysicalDeviceMemoryProperties(gpu->physical, &memory);
+  gpu->frame_twins = ek_vk_pick_host_memory(gpu, ~0u, &type) &&
+                     !(memory.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+  gpu->frame_slots = gpu->frame_twins ? 3u : 2u;
+  for (u32 i = 0; i < gpu->frame_slots; i++) {
     ek_vk_frame_t *f = &gpu->frames[i];
     VkCommandPoolCreateInfo pool_info = {
       .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
@@ -1276,11 +1468,35 @@ static bool ek_vk_create_frames(ek_gpu_t *gpu) {
       .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
       .commandBufferCount = 1,
     };
-    if (vk->AllocateCommandBuffers(gpu->device, &cb_info, &f->cmd.cb) != VK_SUCCESS) {
+    bool ok = vk->AllocateCommandBuffers(gpu->device, &cb_info, &f->cmd.cb) == VK_SUCCESS;
+    if (gpu->copy_queue) {
+      pool_info.queueFamilyIndex = gpu->copy_family;
+      ok = ok && vk->CreateCommandPool(gpu->device, &pool_info, NULL, &f->copy_pool) == VK_SUCCESS &&
+           vk->CreateSemaphore(gpu->device, &sem_info, NULL, &f->copied) == VK_SUCCESS;
+      cb_info.commandPool = f->copy_pool;
+    }
+    if (!ok || vk->AllocateCommandBuffers(gpu->device, &cb_info, &f->copy_cb) != VK_SUCCESS) {
       EK_LOG(EK_LOG_ERROR, "gpu", "could not allocate frame {} command buffer", sp_fmt_uint(i));
       return false;
     }
     f->cmd.gpu = gpu;
+  }
+  if (gpu->timestamp_bits) { // GPU frame time; without it ek_gpu_frame_time says 0
+    VkPhysicalDeviceProperties props;
+    gpu->vki.GetPhysicalDeviceProperties(gpu->physical, &props);
+    VkQueryPoolCreateInfo query_info = { .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP,
+                                         .queryCount = EK_VK_TIMESTAMPS * EK_VK_FRAMES_IN_FLIGHT };
+    if (props.limits.timestampPeriod > 0.0f && vk->CreateQueryPool(gpu->device, &query_info, NULL, &gpu->timestamps) == VK_SUCCESS) {
+      gpu->timestamp_period = props.limits.timestampPeriod;
+    } else {
+      gpu->timestamps = VK_NULL_HANDLE;
+    }
+    query_info.queryCount = 2u * EK_VK_FRAMES_IN_FLIGHT;
+    bool whole = (gpu->copy_queue ? gpu->copy_timestamp_bits : gpu->timestamp_bits) == 64u; // two ticks subtract
+    if (gpu->timestamps && whole &&
+        vk->CreateQueryPool(gpu->device, &query_info, NULL, &gpu->copy_times) != VK_SUCCESS) {
+      gpu->copy_times = VK_NULL_HANDLE;
+    }
   }
 
   VkCommandPoolCreateInfo upload_pool_info = {
@@ -1385,6 +1601,7 @@ ek_gpu_t *ek_gpu_init(ek_arena_t *arena, ek_arena_t *scratch, const ek_gpu_desc_
   gpu->headless = desc->headless;
   gpu->no_pacing = desc->no_pacing;
   gpu->shader_stats = desc->shader_stats; // wanted: ek_vk_create_device keeps it where the device has it
+  gpu->most = desc->most;
   gpu->bindless = !desc->no_bindless; // wanted: ek_vk_create_device keeps it where the device has what it takes
   gpu->present = desc->present;
   gpu->present_mode = VK_PRESENT_MODE_MAX_ENUM_KHR; // none yet: the first swapchain logs its mode
@@ -1593,7 +1810,7 @@ static bool ek_vk_offscreen_build(ek_gpu_t *gpu, u32 width, u32 height) {
   gpu->requested_width = width;
   gpu->requested_height = height;
   VkExtent2D extent = { width, height };
-  for (u32 i = 0; i < EK_VK_FRAMES_IN_FLIGHT; i++) {
+  for (u32 i = 0; i < gpu->frame_slots; i++) {
     VkImageCreateInfo image_info = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
       .imageType = VK_IMAGE_TYPE_2D,
@@ -1664,14 +1881,20 @@ void ek_gpu_shutdown(ek_gpu_t *gpu) {
     vk->DeviceWaitIdle(gpu->device);
     ek_vk_swapchain_release_images(gpu);
     if (gpu->swapchain) vk->DestroySwapchainKHR(gpu->device, gpu->swapchain, NULL); // not loaded when headless
-    for (u32 i = 0; i < EK_VK_FRAMES_IN_FLIGHT; i++) {
+    for (u32 i = 0; i < gpu->frame_slots; i++) {
       ek_vk_frame_t *f = &gpu->frames[i];
       vk->DestroyFence(gpu->device, f->done, NULL);
       vk->DestroySemaphore(gpu->device, f->image_acquired, NULL);
       vk->DestroyCommandPool(gpu->device, f->pool, NULL); // frees its command buffer
+      vk->DestroyCommandPool(gpu->device, f->copy_pool, NULL);
+      vk->DestroySemaphore(gpu->device, f->copied, NULL);
+      if (f->frame_buffer != f->transient) vk->DestroyBuffer(gpu->device, f->frame_buffer, NULL);
+      vk->FreeMemory(gpu->device, f->frame_memory, NULL);
       vk->DestroyBuffer(gpu->device, f->transient, NULL);
       vk->FreeMemory(gpu->device, f->transient_memory, NULL); // unmaps it
     }
+    if (gpu->timestamps) vk->DestroyQueryPool(gpu->device, gpu->timestamps, NULL);
+    if (gpu->copy_times) vk->DestroyQueryPool(gpu->device, gpu->copy_times, NULL);
     vk->DestroyBuffer(gpu->device, gpu->readback, NULL);
     vk->FreeMemory(gpu->device, gpu->readback_memory, NULL);
     for (u32 i = 0; i < 4u; i++) {
@@ -1709,7 +1932,10 @@ void ek_gpu_shutdown(ek_gpu_t *gpu) {
     vk->FreeMemory(gpu->device, gpu->staging_memory, NULL);
     vk->DestroyFence(gpu->device, gpu->upload_fence, NULL);
     vk->DestroyCommandPool(gpu->device, gpu->upload_pool, NULL);
-    for (u32 i = 0; i < EK_VK_FRAMES_IN_FLIGHT; i++) vk->DestroyDescriptorPool(gpu->device, gpu->frames[i].cmd.texture_sets, NULL);
+    for (u32 i = 0; i < gpu->frame_slots; i++) {
+      vk->DestroyDescriptorPool(gpu->device, gpu->frames[i].cmd.texture_sets, NULL);
+      vk->DestroyDescriptorPool(gpu->device, gpu->frames[i].cmd.buffer_sets, NULL);
+    }
     vk->DestroyDescriptorSetLayout(gpu->device, gpu->texture_layout, NULL);
     vk->DestroyDescriptorSetLayout(gpu->device, gpu->sampler_layout, NULL);
     vk->DestroyDescriptorPool(gpu->device, gpu->descriptor_pool, NULL); // frees the sets
@@ -2022,8 +2248,48 @@ ek_gpu_pipeline_h ek_gpu_pipeline_create(ek_gpu_t *gpu, const ek_gpu_pipeline_de
     EK_LOG(EK_LOG_ERROR, "gpu", "vkCreateGraphicsPipelines failed: {}", sp_fmt_cstr(ek_vk_result_name(r)));
     return (ek_gpu_pipeline_h){0};
   }
-  gpu->pipelines[ek_handle_index(handle)].pipeline = pipeline;
+  gpu->pipelines[ek_handle_index(handle)] = (ek_vk_pipeline_t){ .pipeline = pipeline };
   if (gpu->shader_stats) ek_vk_log_shader_stats(gpu, pipeline, desc);
+  return (ek_gpu_pipeline_h){ handle };
+}
+
+static VkPipelineLayout ek_vk_bind_layout(ek_gpu_t *gpu);
+
+ek_gpu_pipeline_h ek_gpu_compute_pipeline_create(ek_gpu_t *gpu, const ek_gpu_compute_desc_t *desc) {
+  const ek_vk_device_fns_t *vk = &gpu->vk;
+  c8 entry[EK_VK_MAX_ENTRY_NAME];
+  if (!ek_pool_alive(&gpu->shader_pool, desc->compute.shader.v)) {
+    EK_LOG(EK_LOG_ERROR, "gpu", "compute pipeline shader is not a live shader");
+    return (ek_gpu_pipeline_h){0};
+  }
+  if (!ek_vk_entry_name(desc->compute.entry, entry)) {
+    EK_LOG(EK_LOG_ERROR, "gpu", "pipeline entry point name must be 1 to {} bytes", sp_fmt_uint(EK_VK_MAX_ENTRY_NAME - 1));
+    return (ek_gpu_pipeline_h){0};
+  }
+  VkShaderModule module = ek_vk_shader_entry(gpu, desc->compute.shader, desc->compute.entry);
+  if (module == VK_NULL_HANDLE) {
+    EK_LOG(EK_LOG_ERROR, "gpu", "compute shader has no entry point {}", sp_fmt_str(desc->compute.entry));
+    return (ek_gpu_pipeline_h){0};
+  }
+  VkComputePipelineCreateInfo info = {
+    .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+    .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+               .module = module, .pName = entry },
+    .layout = ek_vk_bind_layout(gpu), // the layout group 0 is bound through (its sets 0 to 2 are every pipeline's)
+  };
+  u32 handle = ek_pool_alloc(&gpu->pipeline_pool);
+  if (!handle) {
+    EK_LOG(EK_LOG_ERROR, "gpu", "pipeline pool full ({} pipelines)", sp_fmt_uint(EK_VK_MAX_PIPELINES));
+    return (ek_gpu_pipeline_h){0};
+  }
+  VkPipeline pipeline = VK_NULL_HANDLE;
+  VkResult r = vk->CreateComputePipelines(gpu->device, VK_NULL_HANDLE, 1, &info, NULL, &pipeline);
+  if (r != VK_SUCCESS) {
+    ek_pool_free(&gpu->pipeline_pool, handle);
+    EK_LOG(EK_LOG_ERROR, "gpu", "vkCreateComputePipelines failed: {}", sp_fmt_cstr(ek_vk_result_name(r)));
+    return (ek_gpu_pipeline_h){0};
+  }
+  gpu->pipelines[ek_handle_index(handle)] = (ek_vk_pipeline_t){ .pipeline = pipeline, .compute = true };
   return (ek_gpu_pipeline_h){ handle };
 }
 
@@ -2040,8 +2306,6 @@ void ek_gpu_pipeline_destroy(ek_gpu_t *gpu, ek_gpu_pipeline_h pipeline) {
 
 // ---------------------------------------------------------------------------
 // Textures and samplers
-
-static void ek_vk_free_deferred(ek_gpu_t *gpu, bool all);
 
 // The upload command buffer: recorded, submitted and waited on in one go.
 static VkCommandBuffer ek_vk_upload_begin(ek_gpu_t *gpu) {
@@ -2072,6 +2336,7 @@ static bool ek_vk_staging_reserve(ek_gpu_t *gpu, u64 size) {
   vk->FreeMemory(gpu->device, gpu->staging_memory, NULL);
   gpu->staging = VK_NULL_HANDLE;
   gpu->staging_memory = VK_NULL_HANDLE;
+  gpu->memory.uploads -= gpu->staging_size;
   gpu->staging_size = 0;
   u64 want = EK_MAX(size, (u64)EK_MB(4));
   VkBufferCreateInfo info = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = want,
@@ -2094,6 +2359,7 @@ static bool ek_vk_staging_reserve(ek_gpu_t *gpu, u64 size) {
   }
   gpu->staging_data = mapped;
   gpu->staging_size = want;
+  gpu->memory.uploads += want;
   return true;
 }
 
@@ -2139,17 +2405,11 @@ ek_gpu_texture_h ek_gpu_texture_create(ek_gpu_t *gpu, const ek_gpu_texture_desc_
   VkDeviceMemory memory = VK_NULL_HANDLE;
   VkImageView view = VK_NULL_HANDLE;
   u32 handle = 0;
+  VkMemoryRequirements req = {0};
   if (vk->CreateImage(gpu->device, &image_info, NULL, &image) != VK_SUCCESS) goto fail;
-  VkMemoryRequirements req;
   vk->GetImageMemoryRequirements(gpu->device, image, &req);
-  u32 type = 0;
-  if (!ek_vk_pick_memory(gpu, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &type) &&
-      !ek_vk_pick_memory(gpu, req.memoryTypeBits, 0, &type)) {
-    goto fail;
-  }
-  VkMemoryAllocateInfo alloc = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size,
-                                 .memoryTypeIndex = type };
-  if (vk->AllocateMemory(gpu->device, &alloc, NULL, &memory) != VK_SUCCESS) goto fail;
+  memory = ek_vk_allocate(gpu, &req, &gpu->memory.textures);
+  if (!memory) goto fail;
   if (vk->BindImageMemory(gpu->device, image, memory, 0) != VK_SUCCESS) goto fail;
   VkImageViewCreateInfo view_info = {
     .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
@@ -2167,7 +2427,7 @@ ek_gpu_texture_h ek_gpu_texture_create(ek_gpu_t *gpu, const ek_gpu_texture_desc_
   ek_vk_texture_t *tex = &gpu->textures[ek_handle_index(handle)];
   *tex = (ek_vk_texture_t){ .image = image, .view = view, .extent = { desc->width, desc->height },
                             .layout = VK_IMAGE_LAYOUT_UNDEFINED, .memory = memory, .format = desc->format,
-                            .depth = depth, .samples = samples, .mips = mips };
+                            .depth = depth, .samples = samples, .mips = mips, .bytes = req.size };
   if (samples <= 1) tex->bindless = ek_vk_bindless_add(gpu, view);
   if (msaa) return (ek_gpu_texture_h){ handle }; // undefined until its first pass clears it
   // Transparent black (depth 0), ready to sample.
@@ -2191,6 +2451,7 @@ fail:
   vk->DestroyImageView(gpu->device, view, NULL);
   vk->DestroyImage(gpu->device, image, NULL);
   vk->FreeMemory(gpu->device, memory, NULL);
+  if (memory) gpu->memory.textures -= req.size;
   return (ek_gpu_texture_h){0};
 }
 
@@ -2231,19 +2492,29 @@ bool ek_gpu_texture_write_pro(ek_gpu_t *gpu, ek_gpu_texture_h texture, u32 level
   return true;
 }
 
+// Queues a destroyed texture or buffer until no frame can read it. A full queue waits for the GPU; what was destroyed
+// since the frame being recorded began stays all the same, as its commands may use it.
+static void ek_vk_defer(ek_gpu_t *gpu, const ek_vk_deferred_t *what) {
+  if (gpu->deferred_count == EK_VK_DEFERRED) {
+    EK_VK_CHECK(gpu->vk.DeviceWaitIdle(gpu->device));
+    ek_vk_free_deferred(gpu, gpu->in_frame ? 1u : 0u);
+  }
+  if (gpu->deferred_count == EK_VK_DEFERRED) {
+    EK_LOG(EK_LOG_ERROR, "gpu", "over {} textures and buffers destroyed in one frame: this one's memory is lost", sp_fmt_uint(EK_VK_DEFERRED));
+    return;
+  }
+  gpu->deferred[gpu->deferred_count] = *what;
+  gpu->deferred[gpu->deferred_count++].safe = gpu->frames_submitted;
+}
+
 void ek_gpu_texture_destroy(ek_gpu_t *gpu, ek_gpu_texture_h texture) {
-  const ek_vk_device_fns_t *vk = &gpu->vk;
   if (!texture.v) return;
   EK_ASSERT(ek_pool_alive(&gpu->texture_pool, texture.v));
   ek_vk_texture_t *tex = ek_vk_texture(gpu, texture);
   EK_ASSERT(!tex->swapchain);
-  if (gpu->deferred_count == EK_VK_DEFERRED) { // a burst of destroys: wait them all out
-    EK_VK_CHECK(vk->DeviceWaitIdle(gpu->device));
-    ek_vk_free_deferred(gpu, true);
-  }
-  gpu->deferred[gpu->deferred_count++] = (ek_vk_deferred_t){
-    .image = tex->image, .view = tex->view, .memory = tex->memory, .safe = gpu->frames_submitted, .bindless = tex->bindless,
-  };
+  ek_vk_defer(gpu, &(ek_vk_deferred_t){
+    .image = tex->image, .view = tex->view, .memory = tex->memory, .bindless = tex->bindless, .bytes = tex->bytes,
+  });
   *tex = (ek_vk_texture_t){0};
   ek_pool_free(&gpu->texture_pool, texture.v);
 }
@@ -2327,6 +2598,8 @@ void ek_gpu_sampler_destroy(ek_gpu_t *gpu, ek_gpu_sampler_h sampler) {
 // ---------------------------------------------------------------------------
 // Frames
 
+ek_gpu_memory_t ek_gpu_memory(const ek_gpu_t *gpu) { return gpu->memory; }
+
 ek_gpu_buffer_h ek_gpu_buffer_create(ek_gpu_t *gpu, u64 size) {
   if (!size || size % 4u) {
     EK_LOG(EK_LOG_ERROR, "gpu", "buffer of {} bytes: the size must be a positive multiple of 4", sp_fmt_uint(size));
@@ -2337,7 +2610,7 @@ ek_gpu_buffer_h ek_gpu_buffer_create(ek_gpu_t *gpu, u64 size) {
     EK_LOG(EK_LOG_ERROR, "gpu", "buffer pool full ({} buffers)", sp_fmt_uint(EK_VK_MAX_BUFFERS));
     return (ek_gpu_buffer_h){0};
   }
-  if (!ek_vk_buffer_make(gpu, size, &gpu->buffers[ek_handle_index(handle)])) {
+  if (!ek_vk_buffer_make(gpu, size, NULL, &gpu->buffers[ek_handle_index(handle)])) {
     EK_LOG(EK_LOG_ERROR, "gpu", "could not create a {}-byte buffer", sp_fmt_uint(size));
     ek_pool_free(&gpu->buffer_pool, handle);
     return (ek_gpu_buffer_h){0};
@@ -2364,22 +2637,33 @@ bool ek_gpu_buffer_write(ek_gpu_t *gpu, ek_gpu_buffer_h buffer, u64 offset, cons
   return true;
 }
 
+// Frees a buffer's memory once no frame reads it any more.
+static void ek_vk_buffer_retire(ek_gpu_t *gpu, const ek_vk_buffer_t *b) {
+  ek_vk_defer(gpu, &(ek_vk_deferred_t){ .buffer = b->buffer, .memory = b->memory, .bytes = b->bytes });
+}
+
+bool ek_gpu_buffer_grow(ek_gpu_t *gpu, ek_gpu_buffer_h buffer, u64 size) {
+  EK_ASSERT(!gpu->in_frame && ek_pool_alive(&gpu->buffer_pool, buffer.v));
+  ek_vk_buffer_t *b = &gpu->buffers[ek_handle_index(buffer.v)], larger;
+  EK_ASSERT(size % 4u == 0 && size >= b->size);
+  EK_VK_CHECK(gpu->vk.QueueWaitIdle(gpu->queue)); // frames in flight may write it
+  if (!ek_vk_buffer_make(gpu, size, b, &larger)) {
+    EK_LOG(EK_LOG_WARN, "gpu", "no room for a buffer to grow to {} bytes", sp_fmt_uint(size));
+    return false;
+  }
+  ek_vk_buffer_retire(gpu, b);
+  *b = larger; // each frame's set gets it at the frame's next start
+  return true;
+}
+
 void ek_gpu_buffer_destroy(ek_gpu_t *gpu, ek_gpu_buffer_h buffer) {
-  const ek_vk_device_fns_t *vk = &gpu->vk;
   if (!buffer.v) return;
   EK_ASSERT(ek_pool_alive(&gpu->buffer_pool, buffer.v));
   for (u32 g = 0; g < EK_GPU_GLOBAL_BUFFERS; g++) {
     if (gpu->global[g].v == buffer.v) gpu->global[g] = (ek_gpu_buffer_h){0};
   }
   ek_vk_buffer_t *b = &gpu->buffers[ek_handle_index(buffer.v)];
-  if (gpu->deferred_count == EK_VK_DEFERRED) {
-    EK_VK_CHECK(vk->DeviceWaitIdle(gpu->device));
-    ek_vk_free_deferred(gpu, true);
-  }
-  // Slots whose set still points at it get the empty buffer at their next start.
-  gpu->deferred[gpu->deferred_count++] = (ek_vk_deferred_t){
-    .buffer = b->buffer, .memory = b->memory, .safe = gpu->frames_submitted,
-  };
+  ek_vk_buffer_retire(gpu, b); // slots whose set still points at it get the empty buffer at their next start
   *b = (ek_vk_buffer_t){0};
   ek_pool_free(&gpu->buffer_pool, buffer.v);
 }
@@ -2392,18 +2676,26 @@ void ek_gpu_set_global_buffer(ek_gpu_t *gpu, u32 slot, ek_gpu_buffer_h buffer) {
 
 static ek_gpu_cmd_t *ek_vk_frame_start(ek_gpu_t *gpu, ek_vk_frame_t *f);
 
-// Frees destroyed textures no frame in flight can still read: the slot's
-// fence just waited on covers every frame up to frames_submitted - 2.
-static void ek_vk_free_deferred(ek_gpu_t *gpu, bool all) {
+// Frees what was destroyed at least age submitted frames ago. frame_slots: no frame in flight reads it (the fence a
+// slot just waited on covers the frames before). After DeviceWaitIdle: 0, or 1 while a frame is being recorded.
+static void ek_vk_free_deferred(ek_gpu_t *gpu, u64 age) {
   const ek_vk_device_fns_t *vk = &gpu->vk;
   u32 kept = 0;
   for (u32 i = 0; i < gpu->deferred_count; i++) {
     ek_vk_deferred_t *d = &gpu->deferred[i];
-    if (all || gpu->frames_submitted >= d->safe + EK_VK_FRAMES_IN_FLIGHT) {
+    if (gpu->frames_submitted >= d->safe + age) {
       vk->DestroyImageView(gpu->device, d->view, NULL);
       vk->DestroyImage(gpu->device, d->image, NULL);
       vk->DestroyBuffer(gpu->device, d->buffer, NULL);
       vk->FreeMemory(gpu->device, d->memory, NULL);
+      // The next buffer may get the very same handle: no slot may take it for the one its set points at.
+      for (u32 f = 0; f < EK_VK_FRAMES_IN_FLIGHT && d->buffer; f++) {
+        for (u32 g = 0; g < EK_GPU_GLOBAL_BUFFERS; g++) {
+          if (gpu->frames[f].global[g] == d->buffer) gpu->frames[f].global[g] = VK_NULL_HANDLE;
+        }
+      }
+      if (d->buffer) gpu->memory.buffers -= d->bytes;
+      else gpu->memory.textures -= d->bytes;
       if (d->bindless) gpu->bindless_free[gpu->bindless_free_count++] = (u16)(d->bindless - 1u); // no frame reads it now
     } else {
       gpu->deferred[kept++] = *d;
@@ -2474,11 +2766,16 @@ static ek_gpu_cmd_t *ek_vk_frame_start(ek_gpu_t *gpu, ek_vk_frame_t *f) {
   if (gpu->shot_in_flight && &gpu->frames[gpu->shot_slot] == f) gpu->shot_in_flight = false;
   EK_VK_CHECK(vk->ResetFences(gpu->device, 1, &f->done));
   EK_VK_CHECK(vk->ResetDescriptorPool(gpu->device, f->cmd.texture_sets, 0));
+  EK_VK_CHECK(vk->ResetDescriptorPool(gpu->device, f->cmd.buffer_sets, 0));
+  EK_MEM_ZERO(f->cmd.buffer_cache, sizeof(f->cmd.buffer_cache));
+  f->cmd.set_current = f->cmd.set;
+  f->cmd.offsets[0] = f->cmd.offsets[1] = 0;
+  f->cmd.compute_waits = true; // the frame before may still read what this one's compute writes
   EK_MEM_ZERO(f->cmd.texture_cache, sizeof(f->cmd.texture_cache));
   EK_MEM_ZERO(f->cmd.sampler_cache, sizeof(f->cmd.sampler_cache));
   f->cmd.bound_textures = f->cmd.bound_samplers = VK_NULL_HANDLE;
   f->cmd.bound_bindless = false;
-  ek_vk_free_deferred(gpu, false);
+  ek_vk_free_deferred(gpu, gpu->frame_slots);
   // The slot's set is idle (its fence was waited on): point bindings 3 and
   // 4 at the current global buffers.
   for (u32 g = 0; g < EK_GPU_GLOBAL_BUFFERS; g++) {
@@ -2498,6 +2795,30 @@ static ek_gpu_cmd_t *ek_vk_frame_start(ek_gpu_t *gpu, ek_vk_frame_t *f) {
     .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
   };
   EK_VK_CHECK(vk->BeginCommandBuffer(f->cmd.cb, &begin));
+  if (gpu->timestamps) {
+    u32 first = (u32)(f - gpu->frames) * EK_VK_TIMESTAMPS;
+    if (f->timed >= 2) { // the slot's fence was waited on: its passes' times are in
+      u64 ticks[EK_VK_TIMESTAMPS];
+      if (vk->GetQueryPoolResults(gpu->device, gpu->timestamps, first, f->timed, sizeof(ticks), ticks, sizeof(u64),
+                                  VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+        u64 mask = gpu->timestamp_bits >= 64 ? ~(u64)0 : ((u64)1 << gpu->timestamp_bits) - 1u, sum = 0;
+        u64 zones[EK_GPU_ZONES] = {0};
+        for (u32 q = 0; q + 1 < f->timed; q += 2) {
+          u64 span = (ticks[q + 1] - ticks[q]) & mask;
+          sum += span;
+          zones[f->cmd.span_zones[q / 2]] += span;
+        }
+        f64 ms = (f64)gpu->timestamp_period * 1e-6;
+        gpu->frame_ms = (f32)((f64)sum * ms);
+        for (u32 z = 1; z < EK_GPU_ZONES; z++) gpu->zone_ms[z] = (f32)((f64)zones[z] * ms);
+      }
+    }
+    vk->CmdResetQueryPool(f->cmd.cb, gpu->timestamps, first, EK_VK_TIMESTAMPS);
+    f->timed = 0;
+    f->cmd.timestamps = first;
+    f->cmd.timestamp_count = 0;
+    f->cmd.zone = 0;
+  }
   return &f->cmd;
 }
 
@@ -2591,13 +2912,12 @@ void ek_gpu_set_present(ek_gpu_t *gpu, ek_gpu_present_t present) {
   gpu->swapchain_dirty = true;
 }
 
-u64 ek_gpu_frame_pace(ek_gpu_t *gpu) {
+u64 ek_gpu_frame_pace(ek_gpu_t *gpu, u32 queued) {
   const ek_vk_device_fns_t *vk = &gpu->vk;
   if (!gpu->present_wait || !gpu->present_last) return 0;
-  // One frame may wait to be shown: the one before the last must be on screen.
-  if (!gpu->no_pacing && gpu->present_last > gpu->present_shown + 1u) {
-    VkResult r = vk->WaitForPresentKHR(gpu->device, gpu->swapchain, gpu->present_last - 1u, EK_VK_FRAME_WAIT_NS);
-    if (r == VK_SUCCESS) gpu->present_shown = gpu->present_last - 1u;
+  if (!gpu->no_pacing && gpu->present_last > gpu->present_shown + queued) {
+    VkResult r = vk->WaitForPresentKHR(gpu->device, gpu->swapchain, gpu->present_last - queued, EK_VK_FRAME_WAIT_NS);
+    if (r == VK_SUCCESS) gpu->present_shown = gpu->present_last - queued;
     else if (r != VK_TIMEOUT && r != VK_SUBOPTIMAL_KHR) gpu->present_wait = false; // lost or out of date: stop pacing
   }
   // Newer ones already there, without waiting.
@@ -2709,6 +3029,36 @@ static void ek_vk_copy_out(ek_gpu_cmd_t *cmd, ek_vk_texture_t *tex, VkBuffer buf
   vk->CmdPipelineBarrier2(cmd->cb, &dep);
 }
 
+// One copy of a buffer range into a host buffer (after compute's writes: its barrier covers copies), visible to the
+// CPU once the frame's fence says so.
+static void ek_vk_copy_buffer_out(ek_gpu_cmd_t *cmd, VkBuffer src, u64 offset, u64 size, VkBuffer dst) {
+  const ek_vk_device_fns_t *vk = &cmd->gpu->vk;
+  VkMemoryBarrier2 before = {
+    .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+    .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+    .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+    .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+    .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT,
+  };
+  VkDependencyInfo dep0 = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &before };
+  vk->CmdPipelineBarrier2(cmd->cb, &dep0);
+  VkBufferCopy region = { .srcOffset = offset, .dstOffset = 0, .size = size };
+  vk->CmdCopyBuffer(cmd->cb, src, dst, 1, &region);
+  VkBufferMemoryBarrier2 to_host = {
+    .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+    .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+    .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+    .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
+    .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT,
+    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+    .buffer = dst,
+    .size = VK_WHOLE_SIZE,
+  };
+  VkDependencyInfo dep = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .bufferMemoryBarrierCount = 1, .pBufferMemoryBarriers = &to_host };
+  vk->CmdPipelineBarrier2(cmd->cb, &dep);
+}
+
 // --- texture reads ---
 
 typedef enum { EK_VK_READ_FREE = 0, EK_VK_READ_ASKED, EK_VK_READ_COPYING, EK_VK_READ_FAILED } ek_vk_read_state_t;
@@ -2719,9 +3069,14 @@ typedef enum { EK_VK_READ_FREE = 0, EK_VK_READ_ASKED, EK_VK_READ_COPYING, EK_VK_
 // (the top rows of a window capture came back black on a busy machine).
 static bool ek_vk_read_done(ek_gpu_t *gpu, u32 i) {
   const ek_vk_device_fns_t *vk = &gpu->vk;
-  if (gpu->frames_submitted > gpu->reads[i].submit_id + EK_VK_FRAMES_IN_FLIGHT) return true;
+  if (gpu->frames_submitted > gpu->reads[i].submit_id + gpu->frame_slots) return true;
   if (gpu->in_frame && gpu->frame == gpu->reads[i].frame_slot) return true; // its fence was waited on
   if (gpu->frames_submitted <= gpu->reads[i].submit_id) return false;       // not submitted yet
+  // In the second frame after its own it is always done, whatever the number of slots: games feed readbacks to
+  // their simulation at that age, and replays repeat only if it never varies. Three slots have to wait for it.
+  if (gpu->frames_submitted >= gpu->reads[i].submit_id + 2u) {
+    return vk->WaitForFences(gpu->device, 1, &gpu->frames[gpu->reads[i].frame_slot].done, VK_TRUE, EK_VK_FRAME_WAIT_NS) == VK_SUCCESS;
+  }
   return vk->GetFenceStatus(gpu->device, gpu->frames[gpu->reads[i].frame_slot].done) == VK_SUCCESS;
 }
 
@@ -2729,6 +3084,22 @@ static void ek_vk_record_reads(ek_gpu_t *gpu, ek_gpu_cmd_t *cmd) {
   for (u32 i = 0; i < EK_GPU_READS; i++) {
     if (gpu->reads[i].dropped && ek_vk_read_done(gpu, i)) gpu->reads[i].dropped = false, gpu->reads[i].state = EK_VK_READ_FREE;
     if (gpu->reads[i].state != EK_VK_READ_ASKED) continue;
+    if (gpu->reads[i].source.v) {
+      if (!ek_pool_alive(&gpu->buffer_pool, gpu->reads[i].source.v) ||
+          !ek_vk_host_buffer(gpu, &gpu->reads[i].buffer, &gpu->reads[i].memory, &gpu->reads[i].data, &gpu->reads[i].size,
+                             gpu->reads[i].source_size)) {
+        gpu->reads[i].state = EK_VK_READ_FAILED;
+        continue;
+      }
+      ek_vk_copy_buffer_out(cmd, gpu->buffers[ek_handle_index(gpu->reads[i].source.v)].buffer, gpu->reads[i].source_offset,
+                            gpu->reads[i].source_size, gpu->reads[i].buffer);
+      gpu->reads[i].extent = (VkExtent2D){ (u32)(gpu->reads[i].source_size / 4u), 1 };
+      gpu->reads[i].bgra = gpu->reads[i].opaque = false;
+      gpu->reads[i].submit_id = gpu->frames_submitted;
+      gpu->reads[i].frame_slot = gpu->frame;
+      gpu->reads[i].state = EK_VK_READ_COPYING;
+      continue;
+    }
     bool window = !gpu->reads[i].texture.v;
     if (window && !gpu->acquired) continue; // the next frame that has an image
     if (window ? !gpu->can_read_back : !ek_pool_alive(&gpu->texture_pool, gpu->reads[i].texture.v)) {
@@ -2763,6 +3134,24 @@ u32 ek_gpu_texture_read(ek_gpu_t *gpu, ek_gpu_texture_h texture) {
     if (gpu->reads[i].state != EK_VK_READ_FREE || gpu->reads[i].dropped) continue;
     gpu->reads[i].state = EK_VK_READ_ASKED;
     gpu->reads[i].texture = texture;
+    gpu->reads[i].source = (ek_gpu_buffer_h){0};
+    gpu->reads[i].generation = gpu->reads[i].generation % 0xFFFFu + 1u;
+    return i + 1u + gpu->reads[i].generation * 256u;
+  }
+  return 0;
+}
+
+u32 ek_gpu_buffer_read(ek_gpu_t *gpu, ek_gpu_buffer_h buffer, u64 offset, u64 size) {
+  if (!ek_pool_alive(&gpu->buffer_pool, buffer.v)) return 0;
+  const ek_vk_buffer_t *b = &gpu->buffers[ek_handle_index(buffer.v)];
+  if (!size || size % 4u || offset % 4u || offset > b->size || size > b->size - offset || size / 4u > UINT32_MAX) return 0;
+  for (u32 i = 0; i < EK_GPU_READS; i++) {
+    if (gpu->reads[i].state != EK_VK_READ_FREE || gpu->reads[i].dropped) continue;
+    gpu->reads[i].state = EK_VK_READ_ASKED;
+    gpu->reads[i].texture = (ek_gpu_texture_h){0};
+    gpu->reads[i].source = buffer;
+    gpu->reads[i].source_offset = offset;
+    gpu->reads[i].source_size = size;
     gpu->reads[i].generation = gpu->reads[i].generation % 0xFFFFu + 1u;
     return i + 1u + gpu->reads[i].generation * 256u;
   }
@@ -2788,6 +3177,11 @@ bool ek_gpu_read_take(ek_gpu_t *gpu, u32 ticket, u8 *rgba) {
   u32 w, h, i = ek_vk_read_slot(gpu, ticket);
   if (ek_gpu_read_poll(gpu, ticket, &w, &h) != EK_GPU_READ_READY) return false;
   const u8 *src = gpu->reads[i].data; // coherent memory: no invalidate needed
+  if (!gpu->reads[i].bgra && !gpu->reads[i].opaque) { // buffers: as they are
+    EK_MEM_COPY(rgba, src, (u64)w * h * 4u);
+    gpu->reads[i].state = EK_VK_READ_FREE;
+    return true;
+  }
   for (u64 k = 0; k < (u64)w * h * 4u; k += 4u) {
     rgba[k] = src[k + (gpu->reads[i].bgra ? 2u : 0u)];
     rgba[k + 1u] = src[k + 1u];
@@ -2836,7 +3230,7 @@ bool ek_gpu_readback_acquire(ek_gpu_t *gpu, ek_gpu_readback_t *out, bool wait) {
   *out = (ek_gpu_readback_t){0};
   if (!gpu->rb_count) return false;
   u32 slot = gpu->rb_head;
-  bool done = gpu->frames_submitted > gpu->rb[slot].submit_id + EK_VK_FRAMES_IN_FLIGHT || // as ek_vk_read_done
+  bool done = gpu->frames_submitted > gpu->rb[slot].submit_id + gpu->frame_slots || // as ek_vk_read_done
               (gpu->in_frame && gpu->frame == gpu->rb[slot].frame_slot);
   if (!done) {
     VkFence fence = gpu->frames[gpu->rb[slot].frame_slot].done;
@@ -2868,6 +3262,83 @@ void ek_gpu_readback_discard(ek_gpu_t *gpu) {
   gpu->rb_head = gpu->rb_tail = gpu->rb_count = 0;
 }
 
+static void ek_vk_close_timing(ek_gpu_cmd_t *cmd);
+
+// Frame memory into its twin: recorded when the frame's commands are complete (how much they use is known then), run
+// before them. False: there is none, shaders read what the CPU wrote.
+static bool ek_vk_copy_frame(ek_gpu_t *gpu, ek_vk_frame_t *f) {
+  const ek_vk_device_fns_t *vk = &gpu->vk;
+  u64 used = EK_MIN(sp_atomic_u64_load(&f->cmd.transient_used, SP_ATOMIC_RELAXED), EK_GPU_TRANSIENT_BYTES);
+  if (f->frame_buffer == f->transient || !used) return false;
+  if (gpu->copy_queue) EK_VK_CHECK(vk->ResetCommandPool(gpu->device, f->copy_pool, 0)); // else the frame's pool, reset with it
+  VkCommandBufferBeginInfo begin = {
+    .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+    .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+  };
+  EK_VK_CHECK(vk->BeginCommandBuffer(f->copy_cb, &begin));
+  if (gpu->copy_times) { // the slot's last copy ended before its fence
+    u32 query = (u32)(f - gpu->frames) * 2u;
+    u64 ticks[2];
+    if (f->copy_timed && vk->GetQueryPoolResults(gpu->device, gpu->copy_times, query, 2, sizeof(ticks), ticks, sizeof(u64),
+                                                 VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+      gpu->copy_ms = (f32)((f64)(ticks[1] - ticks[0]) * (f64)gpu->timestamp_period * 1e-6);
+    }
+    vk->ResetQueryPool(gpu->device, gpu->copy_times, query, 2);
+    vk->CmdWriteTimestamp2(f->copy_cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, gpu->copy_times, query);
+  }
+  VkBufferCopy region = { .size = used };
+  vk->CmdCopyBuffer(f->copy_cb, f->transient, f->frame_buffer, 1, &region);
+  if (gpu->copy_times) {
+    vk->CmdWriteTimestamp2(f->copy_cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, gpu->copy_times, (u32)(f - gpu->frames) * 2u + 1u);
+    f->copy_timed = true;
+  }
+  if (!gpu->copy_queue) { // the semaphore does this between queues
+    VkMemoryBarrier2 barrier = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+      .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+      .dstStageMask = EK_VK_FRAME_READERS,
+      .dstAccessMask = VK_ACCESS_2_INDEX_READ_BIT | VK_ACCESS_2_UNIFORM_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+    };
+    VkDependencyInfo dep = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &barrier };
+    vk->CmdPipelineBarrier2(f->copy_cb, &dep);
+  }
+  EK_VK_CHECK(vk->EndCommandBuffer(f->copy_cb));
+  return true;
+}
+
+// What waits for a frame's image and its frame memory, and the command buffers to submit: the copy goes to its own
+// queue here, or before the frame's commands on theirs.
+typedef struct {
+  VkSemaphoreSubmitInfo waits[2];
+  u32 wait_count;
+  VkCommandBufferSubmitInfo cbs[2];
+  u32 cb_count;
+} ek_vk_submit_t;
+
+static ek_vk_submit_t ek_vk_submit_begin(ek_gpu_t *gpu, ek_vk_frame_t *f) {
+  ek_vk_submit_t s = {0};
+  if (ek_vk_copy_frame(gpu, f)) {
+    VkCommandBufferSubmitInfo copy = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = f->copy_cb };
+    if (gpu->copy_queue) {
+      VkSemaphoreSubmitInfo signal = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+        .semaphore = f->copied,
+        .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+      };
+      VkSubmitInfo2 submit = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .commandBufferInfoCount = 1, .pCommandBufferInfos = &copy,
+                               .signalSemaphoreInfoCount = 1, .pSignalSemaphoreInfos = &signal };
+      EK_VK_CHECK(gpu->vk.QueueSubmit2(gpu->copy_queue, 1, &submit, VK_NULL_HANDLE));
+      signal.stageMask = EK_VK_FRAME_READERS;
+      s.waits[s.wait_count++] = signal;
+    } else {
+      s.cbs[s.cb_count++] = copy;
+    }
+  }
+  s.cbs[s.cb_count++] = (VkCommandBufferSubmitInfo){ .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = f->cmd.cb };
+  return s;
+}
+
 void ek_gpu_frame_end(ek_gpu_t *gpu, ek_gpu_cmd_t *cmd) {
   const ek_vk_device_fns_t *vk = &gpu->vk;
   ek_vk_frame_t *f = &gpu->frames[gpu->frame];
@@ -2875,23 +3346,26 @@ void ek_gpu_frame_end(ek_gpu_t *gpu, ek_gpu_cmd_t *cmd) {
   EK_ASSERT(!cmd->in_pass);
 
   gpu->in_frame = false;
+  ek_vk_close_timing(cmd); // a run of dispatches at the end
+  f->timed = cmd->timestamp_count;
   u32 index = gpu->image_index;
   if (gpu->acquired && gpu->shot_requested) ek_vk_record_screenshot(gpu, cmd, index);
   if (gpu->acquired && gpu->rb_requested) ek_vk_record_readback(gpu, cmd, index);
   ek_vk_record_reads(gpu, cmd);
+  ek_vk_submit_t s = ek_vk_submit_begin(gpu, f);
   if (gpu->headless || !gpu->acquired) {
     EK_VK_CHECK(vk->EndCommandBuffer(cmd->cb));
-    VkCommandBufferSubmitInfo only = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cmd->cb };
-    VkSubmitInfo2 submit = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .commandBufferInfoCount = 1, .pCommandBufferInfos = &only };
+    VkSubmitInfo2 submit = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .waitSemaphoreInfoCount = s.wait_count,
+                             .pWaitSemaphoreInfos = s.waits, .commandBufferInfoCount = s.cb_count, .pCommandBufferInfos = s.cbs };
     EK_VK_CHECK(vk->QueueSubmit2(gpu->queue, 1, &submit, f->done));
-    gpu->frame = (gpu->frame + 1) % EK_VK_FRAMES_IN_FLIGHT;
+    gpu->frame = (gpu->frame + 1) % gpu->frame_slots;
     gpu->frames_submitted++;
     return;
   }
   ek_vk_transition(&cmd->gpu->vk, cmd->cb, ek_vk_texture(gpu, gpu->images[index]), VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
   EK_VK_CHECK(vk->EndCommandBuffer(cmd->cb));
 
-  VkSemaphoreSubmitInfo wait = {
+  s.waits[s.wait_count++] = (VkSemaphoreSubmitInfo){
     .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
     .semaphore = f->image_acquired,
     .stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
@@ -2901,16 +3375,12 @@ void ek_gpu_frame_end(ek_gpu_t *gpu, ek_gpu_cmd_t *cmd) {
     .semaphore = gpu->render_done[index],
     .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
   };
-  VkCommandBufferSubmitInfo cb_info = {
-    .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
-    .commandBuffer = cmd->cb,
-  };
   VkSubmitInfo2 submit = {
     .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
-    .waitSemaphoreInfoCount = 1,
-    .pWaitSemaphoreInfos = &wait,
-    .commandBufferInfoCount = 1,
-    .pCommandBufferInfos = &cb_info,
+    .waitSemaphoreInfoCount = s.wait_count,
+    .pWaitSemaphoreInfos = s.waits,
+    .commandBufferInfoCount = s.cb_count,
+    .pCommandBufferInfos = s.cbs,
     .signalSemaphoreInfoCount = 1,
     .pSignalSemaphoreInfos = &signal,
   };
@@ -2935,8 +3405,24 @@ void ek_gpu_frame_end(ek_gpu_t *gpu, ek_gpu_cmd_t *cmd) {
     EK_FATAL("gpu", "vkQueuePresentKHR failed: {}", sp_fmt_cstr(ek_vk_result_name(r)));
   }
 
-  gpu->frame = (gpu->frame + 1) % EK_VK_FRAMES_IN_FLIGHT;
+  gpu->frame = (gpu->frame + 1) % gpu->frame_slots;
   gpu->frames_submitted++;
+}
+
+f32 ek_gpu_copy_time(ek_gpu_t *gpu) {
+  return gpu->copy_ms;
+}
+
+f32 ek_gpu_frame_time(ek_gpu_t *gpu) {
+  return gpu->frame_ms;
+}
+
+f32 ek_gpu_zone_time(ek_gpu_t *gpu, u32 zone) {
+  return zone && zone < EK_GPU_ZONES ? gpu->zone_ms[zone] : 0.0f;
+}
+
+bool ek_gpu_integrated(ek_gpu_t *gpu) {
+  return gpu->integrated;
 }
 
 ek_gpu_texture_h ek_gpu_swapchain_texture(ek_gpu_t *gpu) {
@@ -2957,9 +3443,10 @@ sp_str_t ek_gpu_shader_extension(ek_gpu_t *gpu) {
 // Commands
 
 ek_gpu_transient_t ek_gpu_transient_alloc(ek_gpu_cmd_t *cmd, u64 size) {
-  u64 aligned = (size + EK_GPU_TRANSIENT_ALIGN - 1) & ~(u64)(EK_GPU_TRANSIENT_ALIGN - 1);
-  u64 offset = sp_atomic_u64_add(&cmd->transient_used, aligned, SP_ATOMIC_RELAXED);
-  if (aligned == 0 || offset + aligned > EK_GPU_TRANSIENT_BYTES) {
+  // A size past the frame's memory fails before it is rounded (near 2^64 the rounding wraps, and so would the sum).
+  u64 aligned = size <= EK_GPU_TRANSIENT_BYTES ? (size + EK_GPU_TRANSIENT_ALIGN - 1) & ~(u64)(EK_GPU_TRANSIENT_ALIGN - 1) : 0;
+  u64 offset = aligned ? sp_atomic_u64_add(&cmd->transient_used, aligned, SP_ATOMIC_RELAXED) : 0;
+  if (aligned == 0 || offset > EK_GPU_TRANSIENT_BYTES - aligned) {
     EK_LOG(EK_LOG_ERROR, "gpu", "transient memory full: {} bytes asked, {} per frame", sp_fmt_uint(size),
            sp_fmt_uint(EK_GPU_TRANSIENT_BYTES));
     return (ek_gpu_transient_t){0};
@@ -2973,28 +3460,155 @@ static VkPipelineLayout ek_vk_bind_layout(ek_gpu_t *gpu) {
   return gpu->bindless ? gpu->bindless_pipeline_layout : gpu->pipeline_layout;
 }
 
-void ek_gpu_bind(ek_gpu_cmd_t *cmd, ek_gpu_transient_t uniform, ek_gpu_transient_t storage) {
+// Group 0 as it stands (the current set, the last offsets), for draws inside a pass or dispatches outside.
+static void ek_vk_bind_set0(ek_gpu_cmd_t *cmd) {
   const ek_vk_device_fns_t *vk = &cmd->gpu->vk;
+  vk->CmdBindDescriptorSets(cmd->cb, cmd->in_pass ? VK_PIPELINE_BIND_POINT_GRAPHICS : VK_PIPELINE_BIND_POINT_COMPUTE,
+                            ek_vk_bind_layout(cmd->gpu), 0, 1, &cmd->set_current, 2, cmd->offsets);
+}
+
+void ek_gpu_bind(ek_gpu_cmd_t *cmd, ek_gpu_transient_t uniform, ek_gpu_transient_t storage) {
   EK_ASSERT(uniform.size <= EK_GPU_UNIFORM_RANGE && storage.size <= EK_GPU_STORAGE_RANGE);
-  u32 offsets[2] = { (u32)uniform.offset, (u32)storage.offset };
-  vk->CmdBindDescriptorSets(cmd->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, ek_vk_bind_layout(cmd->gpu), 0, 1, &cmd->set, 2,
-                          offsets);
+  cmd->offsets[0] = (u32)uniform.offset;
+  cmd->offsets[1] = (u32)storage.offset;
+  ek_vk_bind_set0(cmd);
+}
+
+void ek_gpu_bind_buffers(ek_gpu_cmd_t *cmd, const ek_gpu_buffer_h buffers[EK_GPU_BOUND_BUFFERS]) {
+  const ek_vk_device_fns_t *vk = &cmd->gpu->vk;
+  ek_gpu_t *gpu = cmd->gpu;
+  u32 key[EK_GPU_BOUND_BUFFERS], any = 0, hash = 2166136261u;
+  for (u32 i = 0; i < EK_GPU_BOUND_BUFFERS; i++) {
+    EK_ASSERT(!buffers[i].v || ek_pool_alive(&gpu->buffer_pool, buffers[i].v));
+    key[i] = buffers[i].v;
+    any |= key[i];
+    hash = (hash ^ key[i]) * 16777619u;
+  }
+  VkDescriptorSet set = cmd->set;
+  if (any) {
+    ek_vk_buffer_set_t *c = &cmd->buffer_cache[hash % EK_VK_BUFFER_SET_CACHE];
+    if (c->set && sp_mem_is_equal(c->handles, key, sizeof(key))) {
+      set = c->set;
+    } else {
+      VkDescriptorSetAllocateInfo alloc = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                                            .descriptorPool = cmd->buffer_sets, .descriptorSetCount = 1,
+                                            .pSetLayouts = &gpu->set_layout };
+      if (vk->AllocateDescriptorSets(gpu->device, &alloc, &set) != VK_SUCCESS) {
+        if (!cmd->warned_buffer_sets) {
+          cmd->warned_buffer_sets = true;
+          EK_LOG(EK_LOG_ERROR, "gpu", "more than {} sets of bound buffers in a frame; later binds are dropped",
+                 sp_fmt_uint(EK_VK_BUFFER_SETS));
+        }
+        return;
+      }
+      // The frame's own bindings 0 to 4, then the buffers.
+      VkCopyDescriptorSet copy = { .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET, .srcSet = cmd->set, .srcBinding = 0,
+                                   .dstSet = set, .dstBinding = 0, .descriptorCount = 1 };
+      VkCopyDescriptorSet copies[5];
+      for (u32 b = 0; b < 5; b++) {
+        copies[b] = copy;
+        copies[b].srcBinding = copies[b].dstBinding = b;
+      }
+      VkDescriptorBufferInfo infos[EK_GPU_BOUND_BUFFERS];
+      VkWriteDescriptorSet writes[EK_GPU_BOUND_BUFFERS];
+      for (u32 i = 0; i < EK_GPU_BOUND_BUFFERS; i++) {
+        infos[i] = (VkDescriptorBufferInfo){ key[i] ? gpu->buffers[ek_handle_index(key[i])].buffer : gpu->empty.buffer, 0,
+                                             VK_WHOLE_SIZE };
+        writes[i] = (VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set,
+                                            .dstBinding = 5u + i, .descriptorCount = 1,
+                                            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &infos[i] };
+      }
+      vk->UpdateDescriptorSets(gpu->device, EK_GPU_BOUND_BUFFERS, writes, 5, copies);
+      c->set = set;
+      EK_MEM_COPY(c->handles, key, sizeof(key));
+    }
+  }
+  if (set == cmd->set_current) return;
+  cmd->set_current = set;
+  ek_vk_bind_set0(cmd);
+}
+
+// Closes a timed span left open (a run of dispatches): timestamps come in pairs, begin and end.
+static void ek_vk_close_timing(ek_gpu_cmd_t *cmd) {
+  if (!(cmd->timestamp_count & 1u)) return;
+  cmd->gpu->vk.CmdWriteTimestamp2(cmd->cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, cmd->gpu->timestamps,
+                                  cmd->timestamps + cmd->timestamp_count++);
+}
+
+// Compute's ordering (ek_gpu_dispatch): before a run of dispatches, what came earlier (draws reading what compute
+// will write, copies writing what it will read) finishes; after each, its writes reach every later reader.
+static void ek_vk_compute_barrier(ek_gpu_cmd_t *cmd, bool before) {
+  const ek_vk_device_fns_t *vk = &cmd->gpu->vk;
+  VkMemoryBarrier2 barrier = {
+    .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+    .srcStageMask = before ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+    .srcAccessMask = before ? VK_ACCESS_2_MEMORY_WRITE_BIT : VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+    .dstStageMask = before ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+                           : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+                               VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
+                               VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_COPY_BIT,
+    .dstAccessMask = before ? VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
+                            : VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+                                VK_ACCESS_2_INDEX_READ_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
+                                VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT, // uploads after it too
+  };
+  VkDependencyInfo dep = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &barrier };
+  vk->CmdPipelineBarrier2(cmd->cb, &dep);
+}
+
+void ek_gpu_zone(ek_gpu_cmd_t *cmd, u32 zone) {
+  EK_ASSERT(zone < EK_GPU_ZONES);
+  cmd->zone = zone < EK_GPU_ZONES ? zone : 0u;
+}
+
+// What comes before a dispatch: the barrier it waits at, and its zone's timestamp.
+static void ek_vk_dispatch_begin(ek_gpu_cmd_t *cmd) {
+  const ek_vk_device_fns_t *vk = &cmd->gpu->vk;
+  EK_ASSERT(!cmd->in_pass && cmd->gpu->in_frame);
+  if (cmd->compute_waits) {
+    ek_vk_compute_barrier(cmd, true);
+    cmd->compute_waits = false;
+  }
+  // A run of dispatches is timed like a pass: opened here, closed by another zone's, the next pass or the frame's end.
+  if ((cmd->timestamp_count & 1u) && cmd->span_zones[cmd->timestamp_count / 2u] != cmd->zone) ek_vk_close_timing(cmd);
+  if (cmd->gpu->timestamps && !(cmd->timestamp_count & 1u) && cmd->timestamp_count + 2u <= EK_VK_TIMESTAMPS) {
+    cmd->span_zones[cmd->timestamp_count / 2u] = (u8)cmd->zone;
+    vk->CmdWriteTimestamp2(cmd->cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, cmd->gpu->timestamps,
+                           cmd->timestamps + cmd->timestamp_count++);
+  }
+}
+
+void ek_gpu_dispatch(ek_gpu_cmd_t *cmd, u32 x, u32 y, u32 z) {
+  if (!x || !y || !z) return;
+  ek_vk_dispatch_begin(cmd);
+  cmd->gpu->vk.CmdDispatch(cmd->cb, x, y, z);
+  ek_vk_compute_barrier(cmd, false);
+}
+
+void ek_gpu_dispatch_indirect(ek_gpu_cmd_t *cmd, ek_gpu_buffer_h buffer, u64 offset) {
+  EK_ASSERT(ek_pool_alive(&cmd->gpu->buffer_pool, buffer.v) && !(offset & 3u));
+  ek_vk_dispatch_begin(cmd);
+  cmd->gpu->vk.CmdDispatchIndirect(cmd->cb, cmd->gpu->buffers[ek_handle_index(buffer.v)].buffer, offset);
+  ek_vk_compute_barrier(cmd, false);
 }
 
 // Earlier frames' shader reads (and earlier uploads) finish before the copy;
 // the copy finishes before later shader reads. One memory barrier each way:
 // queue order makes the first one cover frames already submitted.
 static void ek_vk_upload_barrier(const ek_vk_device_fns_t *vk, VkCommandBuffer cb, bool before) {
-  // Buffers are read by shaders and as indices.
+  // Buffers are read by shaders, as indices and as dispatch arguments.
   VkPipelineStageFlags2 readers = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
-                                  VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT;
+                                  VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                                  VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
   VkMemoryBarrier2 barrier = {
     .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
     .srcStageMask = before ? readers | VK_PIPELINE_STAGE_2_COPY_BIT : VK_PIPELINE_STAGE_2_COPY_BIT,
     .srcAccessMask = before ? VK_ACCESS_2_TRANSFER_WRITE_BIT : VK_ACCESS_2_TRANSFER_WRITE_BIT,
     .dstStageMask = before ? VK_PIPELINE_STAGE_2_COPY_BIT : readers,
-    .dstAccessMask = before ? VK_ACCESS_2_TRANSFER_WRITE_BIT
-                            : VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_INDEX_READ_BIT,
+    .dstAccessMask = before ? VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT // read: a buffer that grows
+                            : VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+                                  VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | // a dispatch may write what was just uploaded
+                                  VK_ACCESS_2_INDEX_READ_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
   };
   VkDependencyInfo dep = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &barrier };
   vk->CmdPipelineBarrier2(cb, &dep);
@@ -3028,19 +3642,32 @@ bool ek_gpu_texture_upload(ek_gpu_cmd_t *cmd, ek_gpu_texture_h texture, u32 x, u
 }
 
 bool ek_gpu_buffer_upload(ek_gpu_cmd_t *cmd, ek_gpu_buffer_h buffer, u64 offset, ek_gpu_transient_t src) {
+  return ek_gpu_buffer_upload_regions(cmd, buffer, &(ek_gpu_buffer_region_t){ .src = src, .offset = offset }, 1);
+}
+
+bool ek_gpu_buffer_upload_regions(ek_gpu_cmd_t *cmd, ek_gpu_buffer_h buffer, const ek_gpu_buffer_region_t *regions,
+                                  u32 count) {
   const ek_vk_device_fns_t *vk = &cmd->gpu->vk;
   ek_gpu_t *gpu = cmd->gpu;
   EK_ASSERT(!cmd->in_pass && gpu->in_frame);
   EK_ASSERT(ek_pool_alive(&gpu->buffer_pool, buffer.v));
   ek_vk_buffer_t *b = &gpu->buffers[ek_handle_index(buffer.v)];
-  if (!src.data || !src.size || src.size % 4u || offset % 4u || offset > b->size || src.size > b->size - offset) {
-    return false;
+  for (u32 i = 0; i < count; i++) {
+    u64 size = regions[i].src.size, offset = regions[i].offset;
+    if (!regions[i].src.data || !size || size % 4u || offset % 4u || offset > b->size || size > b->size - offset) return false;
   }
+  if (!count) return true;
   ek_vk_frame_t *f = &gpu->frames[gpu->frame];
-  ek_vk_upload_barrier(&cmd->gpu->vk, cmd->cb, true);
-  VkBufferCopy region = { .srcOffset = src.offset, .dstOffset = offset, .size = src.size };
-  vk->CmdCopyBuffer(cmd->cb, f->transient, b->buffer, 1, &region);
-  ek_vk_upload_barrier(&cmd->gpu->vk, cmd->cb, false);
+  ek_vk_upload_barrier(vk, cmd->cb, true);
+  VkBufferCopy copies[128];
+  for (u32 i = 0, n = 0; i < count; i++) {
+    copies[n++] = (VkBufferCopy){ .srcOffset = regions[i].src.offset, .dstOffset = regions[i].offset, .size = regions[i].src.size };
+    if (n == EK_ARRAY_COUNT(copies) || i + 1u == count) {
+      vk->CmdCopyBuffer(cmd->cb, f->transient, b->buffer, n, copies);
+      n = 0;
+    }
+  }
+  ek_vk_upload_barrier(vk, cmd->cb, false);
   return true;
 }
 
@@ -3108,6 +3735,8 @@ void ek_gpu_pass_begin(ek_gpu_cmd_t *cmd, const ek_gpu_pass_desc_t *desc) {
   cmd->extent = extent;
   cmd->bound_textures = cmd->bound_samplers = VK_NULL_HANDLE;
   cmd->bound_bindless = false;
+  cmd->set_current = cmd->set; // no bound buffers
+  cmd->offsets[0] = cmd->offsets[1] = 0;
   VkRenderingInfo info = {
     .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
     .renderArea = { { 0, 0 }, extent },
@@ -3116,6 +3745,12 @@ void ek_gpu_pass_begin(ek_gpu_cmd_t *cmd, const ek_gpu_pass_desc_t *desc) {
     .pColorAttachments = colors,
     .pDepthAttachment = desc->depth.texture.v ? &depth : NULL,
   };
+  ek_vk_close_timing(cmd); // a run of dispatches before it
+  if (cmd->gpu->timestamps && cmd->timestamp_count + 2u <= EK_VK_TIMESTAMPS) { // after the work before (and waits)
+    cmd->span_zones[cmd->timestamp_count / 2u] = 0;
+    vk->CmdWriteTimestamp2(cmd->cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, cmd->gpu->timestamps,
+                           cmd->timestamps + cmd->timestamp_count++);
+  }
   vk->CmdBeginRendering(cmd->cb, &info);
 
   // Vulkan's clip space is y-down; a negative-height viewport makes it y-up
@@ -3139,6 +3774,12 @@ void ek_gpu_pass_end(ek_gpu_cmd_t *cmd) {
   EK_ASSERT(cmd->in_pass);
   vk->CmdEndRendering(cmd->cb);
   cmd->in_pass = false;
+  cmd->set_current = cmd->set;
+  cmd->compute_waits = true; // its draws read what a later dispatch may write
+  if (cmd->timestamp_count & 1u) {
+    vk->CmdWriteTimestamp2(cmd->cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, cmd->gpu->timestamps,
+                           cmd->timestamps + cmd->timestamp_count++);
+  }
   // Texture targets are left ready to sample (ek_gpu.h's promise); swapchain
   // images and multisampled targets stay as they are.
   for (u32 i = 0; i < cmd->target_count; i++) {
@@ -3158,13 +3799,13 @@ void ek_gpu_bind_textures(ek_gpu_cmd_t *cmd, const ek_gpu_texture_h textures[EK_
 
 // A frame's set of one kind (group 1 textures, group 2 samplers) for these handles: found by hash, else made.
 static VkDescriptorSet ek_vk_slot_set(ek_gpu_cmd_t *cmd, ek_vk_set_cache_t *cache, VkDescriptorSetLayout layout,
-                                      const u32 key[EK_VK_SLOT_BINDINGS], bool samplers) {
+                                      const u32 *key, u32 count, bool samplers) {
   const ek_vk_device_fns_t *vk = &cmd->gpu->vk;
   ek_gpu_t *gpu = cmd->gpu;
   u32 hash = 2166136261u;
-  for (u32 i = 0; i < EK_VK_SLOT_BINDINGS; i++) hash = (hash ^ key[i]) * 16777619u;
+  for (u32 i = 0; i < count; i++) hash = (hash ^ key[i]) * 16777619u;
   ek_vk_set_cache_t *c = &cache[hash % EK_VK_SET_CACHE];
-  if (c->set && sp_mem_is_equal(c->handles, key, sizeof(c->handles))) return c->set;
+  if (c->set && sp_mem_is_equal(c->handles, key, count * sizeof(u32))) return c->set;
   VkDescriptorSetAllocateInfo alloc = {
     .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
     .descriptorPool = cmd->texture_sets,
@@ -3180,14 +3821,14 @@ static VkDescriptorSet ek_vk_slot_set(ek_gpu_cmd_t *cmd, ek_vk_set_cache_t *cach
     }
     return VK_NULL_HANDLE;
   }
-  VkDescriptorImageInfo infos[EK_VK_SLOT_BINDINGS];
-  VkWriteDescriptorSet writes[EK_VK_SLOT_BINDINGS];
-  for (u32 i = 0; i < EK_VK_SLOT_BINDINGS; i++) {
+  VkDescriptorImageInfo infos[EK_VK_TEXTURE_BINDINGS];
+  VkWriteDescriptorSet writes[EK_VK_TEXTURE_BINDINGS];
+  for (u32 i = 0; i < count; i++) {
     if (samplers) {
       infos[i] = (VkDescriptorImageInfo){ .sampler = gpu->samplers[ek_handle_index(key[i])].sampler };
     } else {
       ek_vk_texture_t *tex = ek_vk_texture(gpu, (ek_gpu_texture_h){ key[i] });
-      EK_ASSERT(i == EK_GPU_TEXTURE_SLOTS || (!tex->depth && tex->samples <= 1));
+      EK_ASSERT(tex->samples <= 1 && (i >= EK_GPU_TEXTURE_SLOTS || !tex->depth));
       infos[i] = (VkDescriptorImageInfo){ .imageView = tex->view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
     }
     writes[i] = (VkWriteDescriptorSet){
@@ -3199,9 +3840,9 @@ static VkDescriptorSet ek_vk_slot_set(ek_gpu_cmd_t *cmd, ek_vk_set_cache_t *cach
       .pImageInfo = &infos[i],
     };
   }
-  vk->UpdateDescriptorSets(gpu->device, EK_VK_SLOT_BINDINGS, writes, 0, NULL);
+  vk->UpdateDescriptorSets(gpu->device, count, writes, 0, NULL);
   c->set = set;
-  EK_MEM_COPY(c->handles, key, sizeof(c->handles));
+  EK_MEM_COPY(c->handles, key, count * sizeof(u32));
   return set;
 }
 
@@ -3209,7 +3850,7 @@ void ek_gpu_bind_textures_pro(ek_gpu_cmd_t *cmd, const ek_gpu_texture_bindings_t
   const ek_vk_device_fns_t *vk = &cmd->gpu->vk;
   EK_ASSERT(cmd->in_pass);
   ek_gpu_t *gpu = cmd->gpu;
-  u32 textures[EK_VK_SLOT_BINDINGS], samplers[EK_VK_SLOT_BINDINGS];
+  u32 textures[EK_VK_TEXTURE_BINDINGS], samplers[EK_VK_SAMPLER_BINDINGS];
   for (u32 i = 0; i < EK_GPU_TEXTURE_SLOTS; i++) {
     EK_ASSERT(ek_pool_alive(&gpu->texture_pool, bindings->textures[i].v) &&
               ek_pool_alive(&gpu->sampler_pool, bindings->samplers[i].v));
@@ -3222,8 +3863,13 @@ void ek_gpu_bind_textures_pro(ek_gpu_cmd_t *cmd, const ek_gpu_texture_bindings_t
   EK_ASSERT(ek_vk_texture(gpu, depth)->depth && ek_vk_texture(gpu, depth)->samples <= 1);
   textures[EK_GPU_TEXTURE_SLOTS] = depth.v;
   samplers[EK_GPU_TEXTURE_SLOTS] = depth_sampler.v;
-  VkDescriptorSet t = ek_vk_slot_set(cmd, cmd->texture_cache, gpu->texture_layout, textures, false);
-  VkDescriptorSet s = ek_vk_slot_set(cmd, cmd->sampler_cache, gpu->sampler_layout, samplers, true);
+  for (u32 i = 0; i < EK_GPU_RAW_SLOTS; i++) {
+    ek_gpu_texture_h raw = bindings->raw[i].v ? bindings->raw[i] : gpu->default_depth;
+    EK_ASSERT(ek_pool_alive(&gpu->texture_pool, raw.v));
+    textures[EK_GPU_TEXTURE_SLOTS + 1u + i] = raw.v;
+  }
+  VkDescriptorSet t = ek_vk_slot_set(cmd, cmd->texture_cache, gpu->texture_layout, textures, EK_VK_TEXTURE_BINDINGS, false);
+  VkDescriptorSet s = ek_vk_slot_set(cmd, cmd->sampler_cache, gpu->sampler_layout, samplers, EK_VK_SAMPLER_BINDINGS, true);
   if (!t || !s) return;
   // Samplers change rarely: most binds are one set.
   if (t != cmd->bound_textures && s != cmd->bound_samplers) {
@@ -3283,9 +3929,10 @@ void ek_gpu_set_scissor(ek_gpu_cmd_t *cmd, s32 x, s32 y, u32 width, u32 height) 
 
 void ek_gpu_set_pipeline(ek_gpu_cmd_t *cmd, ek_gpu_pipeline_h pipeline) {
   const ek_vk_device_fns_t *vk = &cmd->gpu->vk;
-  EK_ASSERT(cmd->in_pass);
   EK_ASSERT(ek_pool_alive(&cmd->gpu->pipeline_pool, pipeline.v));
-  vk->CmdBindPipeline(cmd->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, cmd->gpu->pipelines[ek_handle_index(pipeline.v)].pipeline);
+  const ek_vk_pipeline_t *p = &cmd->gpu->pipelines[ek_handle_index(pipeline.v)];
+  EK_ASSERT(p->compute == !cmd->in_pass && "render pipelines inside passes, compute pipelines outside");
+  vk->CmdBindPipeline(cmd->cb, p->compute ? VK_PIPELINE_BIND_POINT_COMPUTE : VK_PIPELINE_BIND_POINT_GRAPHICS, p->pipeline);
 }
 
 void ek_gpu_draw(ek_gpu_cmd_t *cmd, u32 vertex_count, u32 instance_count, u32 first_vertex, u32 first_instance) {
@@ -3299,7 +3946,7 @@ void ek_gpu_set_index_buffer(ek_gpu_cmd_t *cmd, ek_gpu_buffer_h buffer, u64 offs
   const ek_vk_device_fns_t *vk = &cmd->gpu->vk;
   EK_ASSERT(cmd->in_pass && offset % 4u == 0);
   ek_gpu_t *gpu = cmd->gpu;
-  VkBuffer b = gpu->frames[gpu->frame].transient;
+  VkBuffer b = gpu->frames[gpu->frame].frame_buffer;
   if (buffer.v) {
     EK_ASSERT(ek_pool_alive(&gpu->buffer_pool, buffer.v));
     b = gpu->buffers[ek_handle_index(buffer.v)].buffer;

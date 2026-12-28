@@ -24,12 +24,18 @@
 //                (ek_gpu_set_global_buffer): persistent data every draw
 //                can read, such as glyph curves
 //     binding 4: read-only storage buffer, global buffer 1 (mesh vertices)
+//     bindings 5 to 8: the bound buffers (ek_gpu_bind_buffers): storage
+//                buffers read-only in render pipelines, read-write in compute
+//                ones (Bento's [[storage(4)]] to [[storage(7)]])
 //   (shaders/ek_shared.slang declares them). This is the per-draw slot of the
-//   design's binding convention.
-// - Group (set) 1 is EK_GPU_TEXTURE_SLOTS textures (bindings 0..7) and their
-//   samplers (8..15), then a depth texture (16) and a comparison sampler
-//   (17) for shadow maps; set with ek_gpu_bind_textures(_pro). Groups 2 and
-//   3 come with materials.
+//   design's binding convention. Compute pipelines see the same group 0;
+//   they write only to the bound buffers, never to transient memory.
+// - Group (set) 1 is EK_GPU_TEXTURE_SLOTS textures (bindings 0..7), a depth
+//   texture (8) for shadow maps, and EK_GPU_RAW_SLOTS raw textures (9, 10):
+//   read texel by texel, never filtered, so a scene's depth can be read there
+//   while a shadow map sits in the depth slot. Group 2 is the textures'
+//   samplers (0..7) and a comparison sampler (8). Set both with
+//   ek_gpu_bind_textures(_pro). Group 3 holds the bindless arrays.
 // - Triangles facing the viewer wind counter-clockwise (in y-up clip space).
 // - Pipelines pull their own vertices from storage buffers (no vertex
 //   layouts); in indexed draws SV_VertexID is the index (base_vertex is 0:
@@ -60,6 +66,7 @@ typedef struct { u32 v; } ek_gpu_buffer_h;
 // most any Vulkan device asks for).
 #define EK_GPU_TRANSIENT_BYTES EK_MB(64) // WebGPU's default binding limit is 128 MB: binding 2 fits
 #define EK_GPU_TEXTURE_SLOTS   8u        // WebGPU guarantees 16 textures and 16 samplers per stage
+#define EK_GPU_RAW_SLOTS       2u        // textures read by texel, never filtered (ek_gpu_texture_bindings_t.raw)
 #define EK_GPU_TRANSIENT_ALIGN 256u
 #define EK_GPU_UNIFORM_RANGE   8192u // Vulkan guarantees 16 KB, WebGPU 64 KB: a 3D scene's lights and shadow views fit
 #define EK_GPU_STORAGE_RANGE   EK_MB(1)
@@ -162,6 +169,9 @@ typedef struct {
   // Log the driver's statistics of each pipeline's compiled shaders (registers, instructions, spills: whatever it
   // reports) where it can (Vulkan: VK_KHR_pipeline_executable_properties). EK_SHADER_STATS=1; to compare shaders.
   bool shader_stats;
+  // Buffers and textures past this many bytes together are refused (0: whatever the GPU gives). EK_GPU_MOST, in MB: to
+  // see what a program does on a GPU without room.
+  u64 most;
 } ek_gpu_desc_t;
 
 typedef struct {
@@ -252,6 +262,11 @@ typedef struct {
   bool bindless; // group 3 is the bindless arrays (ek_gpu_bindless); its shaders leave groups 1 and 2 alone
 } ek_gpu_pipeline_desc_t;
 
+// A compute pipeline: one entry point. It sees group 0 (and no textures).
+typedef struct {
+  ek_gpu_stage_t compute;
+} ek_gpu_compute_desc_t;
+
 // A piece of the frame's transient memory. data is CPU-writable until
 // ek_gpu_frame_end; offset is what ek_gpu_bind takes. data is NULL when the
 // frame's transient memory ran out.
@@ -297,9 +312,26 @@ typedef struct {
   ek_gpu_sampler_h samplers[EK_GPU_TEXTURE_SLOTS];
   ek_gpu_texture_h depth;         // a single-sampled DEPTH32_FLOAT texture
   ek_gpu_sampler_h depth_sampler; // a comparison sampler
+  // Any single-sampled texture, depth included, for shaders that index texels
+  // (tex[x, y]: no sampler). 0: a 1x1 texture at depth 0.
+  ek_gpu_texture_h raw[EK_GPU_RAW_SLOTS];
 } ek_gpu_texture_bindings_t;
 
 #define EK_GPU_GLOBAL_BUFFERS 2u
+#define EK_GPU_BOUND_BUFFERS 4u // group 0 bindings 5 to 8 (ek_gpu_bind_buffers)
+
+// The memory of the buffers and textures made here, those waiting to be freed included; the driver's own and the
+// window's images come on top.
+typedef struct {
+  u64 buffers, textures;
+  u64 uploads; // transient memory, and what carries it to the GPU
+  u64 peak;    // the most of all three together so far
+  // Buffers and textures the GPU had no room for so far. On WebGPU the news comes some frames later: until then the
+  // handle is a live one, and nothing can be drawn with it.
+  u32 refused;
+  bool lost;   // the device is gone and nothing will be drawn any more (WebGPU: the page has to start again)
+} ek_gpu_memory_t;
+ek_gpu_memory_t ek_gpu_memory(const ek_gpu_t *gpu);
 
 // The driver's loader (Vulkan: the loader library), opened once for the process and kept: ek_gpu_window_kinds and
 // ek_gpu_init take it, and it closes after ek_gpu_shutdown. Opening and closing it again would unload the drivers and
@@ -317,6 +349,7 @@ void      ek_gpu_shutdown(ek_gpu_t *gpu); // waits for the GPU to finish first
 ek_gpu_shader_h   ek_gpu_shader_create(ek_gpu_t *gpu, const ek_gpu_shader_desc_t *desc);
 void              ek_gpu_shader_destroy(ek_gpu_t *gpu, ek_gpu_shader_h shader);
 ek_gpu_pipeline_h ek_gpu_pipeline_create(ek_gpu_t *gpu, const ek_gpu_pipeline_desc_t *desc);
+ek_gpu_pipeline_h ek_gpu_compute_pipeline_create(ek_gpu_t *gpu, const ek_gpu_compute_desc_t *desc);
 void              ek_gpu_pipeline_destroy(ek_gpu_t *gpu, ek_gpu_pipeline_h pipeline);
 
 // Textures start as transparent black (RGBA zero) and ready to sample.
@@ -341,15 +374,20 @@ ek_gpu_sampler_h ek_gpu_sampler_create(ek_gpu_t *gpu, const ek_gpu_sampler_desc_
 void             ek_gpu_sampler_destroy(ek_gpu_t *gpu, ek_gpu_sampler_h sampler);
 
 // Storage buffers: persistent, in GPU memory, zeroed at creation; shaders
-// read them as global buffers (group 0 bindings 3 and 4), and any of them
-// can hold indices (ek_gpu_set_index_buffer). Filled with
-// ek_gpu_buffer_upload. size is a multiple of 4.
+// read them as global buffers (group 0 bindings 3 and 4) or bound buffers
+// (bindings 5 to 8, which compute shaders write), and any of them can hold
+// indices (ek_gpu_set_index_buffer). Filled with ek_gpu_buffer_upload or by
+// compute shaders. size is a multiple of 4.
 ek_gpu_buffer_h ek_gpu_buffer_create(ek_gpu_t *gpu, u64 size);
 // Writes size bytes at offset (both multiples of 4). Lane 0, outside passes;
 // a frame being recorded sees the new bytes. Like ek_gpu_texture_write it may
 // wait for the GPU: for loading, not every frame (ek_gpu_buffer_upload is
 // the in-frame way). False when the range doesn't fit.
 bool            ek_gpu_buffer_write(ek_gpu_t *gpu, ek_gpu_buffer_h buffer, u64 offset, const void *data, u64 size);
+// Makes a buffer larger, keeping its handle and contents (the new part is undefined). Lane 0, between frames; it may
+// wait for the GPU, and both sizes take memory while the old one is copied. False when there is no room: the buffer
+// stays as it was. size: at least the current one, a multiple of 4.
+bool            ek_gpu_buffer_grow(ek_gpu_t *gpu, ek_gpu_buffer_h buffer, u64 size);
 // Frames still in flight may use it: the backend frees it once they finish.
 void            ek_gpu_buffer_destroy(ek_gpu_t *gpu, ek_gpu_buffer_h buffer);
 // Global buffer slot (0 or 1: group 0 binding 3 or 4) from the next
@@ -370,13 +408,27 @@ void            ek_gpu_set_global_buffer(ek_gpu_t *gpu, u32 slot, ek_gpu_buffer_
 // memory and before the first pass.
 //
 // ek_gpu_frame_end submits, and presents when the image was acquired.
-// Before a frame reads its input: waits (at most ~100 ms) until the frame before the last one is on screen, so one
-// frame at most waits to be shown and the input is read as late as the display allows. Without it a driver may queue
+// Before a frame reads its input: waits (at most ~100 ms) until at most queued frames wait to be shown, so the input
+// is read as late as the display allows. 1: the frame before the last is on screen; the next has about one refresh for
+// its work, the CPU's and the GPU's, and one that takes longer is missed. 2: one more refresh, and one more of delay. Without it a driver may queue
 // as many frames as the swapchain has images (Mesa through XWayland: 3, about 50 ms at 60 Hz). Vulkan with
 // VK_KHR_present_wait; elsewhere it returns at once. Returns the newest present known to be on screen (0: none known),
 // counted like ek_gpu_frame_presented.
-u64           ek_gpu_frame_pace(ek_gpu_t *gpu);
+u64           ek_gpu_frame_pace(ek_gpu_t *gpu, u32 queued);
 u64           ek_gpu_frame_presented(ek_gpu_t *gpu); // the last frame presented, 1, 2, ... (0: unknown)
+// Milliseconds the GPU spent in a recent frame's passes and runs of compute dispatches (the newest whose times are
+// back: two or three frames ago; waits for the window's image left out), or 0 where the device can't time them.
+// Vulkan timestamps, WebGPU's timestamp-query (Chromium rounds them to 0.1 ms).
+f32           ek_gpu_frame_time(ek_gpu_t *gpu);
+// Copying a recent frame's frame memory to the GPU's own, in ms: beside the drawing, on its own queue, so not in
+// ek_gpu_frame_time. 0 where the CPU and the GPU share memory (and on WebGPU).
+f32           ek_gpu_copy_time(ek_gpu_t *gpu);
+// The part of it spent in one zone's dispatches (ek_gpu_zone); 0 for zone 0 (not kept) or a zone the frame didn't use.
+#define EK_GPU_ZONES 32u
+f32           ek_gpu_zone_time(ek_gpu_t *gpu, u32 zone);
+// True on an integrated GPU (one sharing the CPU's memory and power: laptops, most phones). WebGPU doesn't say:
+// true there, the web's common case.
+bool          ek_gpu_integrated(ek_gpu_t *gpu);
 ek_gpu_cmd_t *ek_gpu_frame_begin(ek_gpu_t *gpu);
 bool          ek_gpu_frame_acquire(ek_gpu_t *gpu, ek_gpu_cmd_t *cmd, u32 width, u32 height);
 void          ek_gpu_frame_end(ek_gpu_t *gpu, ek_gpu_cmd_t *cmd);
@@ -427,6 +479,9 @@ void ek_gpu_readback_discard(ek_gpu_t *gpu);
 #define EK_GPU_READS 8u
 typedef enum { EK_GPU_READ_PENDING = 0, EK_GPU_READ_READY, EK_GPU_READ_FAILED } ek_gpu_read_t;
 u32           ek_gpu_texture_read(ek_gpu_t *gpu, ek_gpu_texture_h texture);
+// The same for size bytes of a buffer from offset (both multiples of 4), as they are once the frame's commands ran
+// (compute results): poll gives width size / 4 and height 1, take copies the size bytes.
+u32           ek_gpu_buffer_read(ek_gpu_t *gpu, ek_gpu_buffer_h buffer, u64 offset, u64 size);
 ek_gpu_read_t ek_gpu_read_poll(ek_gpu_t *gpu, u32 ticket, u32 *width, u32 *height);
 bool          ek_gpu_read_take(ek_gpu_t *gpu, u32 ticket, u8 *rgba);
 void          ek_gpu_read_free(ek_gpu_t *gpu, u32 ticket);
@@ -471,14 +526,38 @@ ek_gpu_transient_t ek_gpu_transient_alloc(ek_gpu_cmd_t *cmd, u64 size);
 bool ek_gpu_texture_upload(ek_gpu_cmd_t *cmd, ek_gpu_texture_h texture, u32 x, u32 y, u32 width, u32 height,
                            ek_gpu_transient_t src);
 bool ek_gpu_buffer_upload(ek_gpu_cmd_t *cmd, ek_gpu_buffer_h buffer, u64 offset, ek_gpu_transient_t src);
+// Many ranges into one buffer behind a single pair of barriers, for a frame that streams hundreds of small pieces. The
+// ranges must not overlap. False, and nothing copied, when any range doesn't fit.
+typedef struct {
+  ek_gpu_transient_t src;
+  u64 offset; // in the buffer
+} ek_gpu_buffer_region_t;
+bool ek_gpu_buffer_upload_regions(ek_gpu_cmd_t *cmd, ek_gpu_buffer_h buffer, const ek_gpu_buffer_region_t *regions,
+                                  u32 count);
 
 void ek_gpu_pass_begin(ek_gpu_cmd_t *cmd, const ek_gpu_pass_desc_t *desc);
 void ek_gpu_pass_end(ek_gpu_cmd_t *cmd);
+// A render pipeline inside a pass, a compute pipeline outside one.
 void ek_gpu_set_pipeline(ek_gpu_cmd_t *cmd, ek_gpu_pipeline_h pipeline);
 // Binds per-draw data (see the top of this file): uniform at binding 0 and
 // storage at binding 1, each from its offset. A zero transient binds offset 0,
-// and so does every pass until its first ek_gpu_bind.
+// and so does every pass until its first ek_gpu_bind. Outside a pass it binds
+// for the following dispatches.
 void ek_gpu_bind(ek_gpu_cmd_t *cmd, ek_gpu_transient_t uniform, ek_gpu_transient_t storage);
+// Buffers at group 0 bindings 5 to 8, whole, for the following draws (inside a pass) or dispatches (outside); 0: a
+// small empty buffer. They stay until the next call, or until a pass begins or ends (each starts with none). Keep
+// the offsets of the last ek_gpu_bind.
+void ek_gpu_bind_buffers(ek_gpu_cmd_t *cmd, const ek_gpu_buffer_h buffers[EK_GPU_BOUND_BUFFERS]);
+// Runs the compute pipeline set (outside passes) over x * y * z workgroups. Its writes are seen by everything
+// recorded after it (later dispatches, draws, index reads, buffer reads); what was recorded before it finished
+// reading first.
+void ek_gpu_dispatch(ek_gpu_cmd_t *cmd, u32 x, u32 y, u32 z);
+// The same with x, y and z read on the GPU from three u32s of a buffer (offset: a multiple of 4), as an earlier
+// dispatch wrote them. Not a buffer bound to this dispatch (WebGPU refuses it).
+void ek_gpu_dispatch_indirect(ek_gpu_cmd_t *cmd, ek_gpu_buffer_h buffer, u64 offset);
+// What the dispatches from here on are timed as: 1 to EK_GPU_ZONES - 1, 0 (each frame's start) for none. A change
+// between dispatches costs two timestamps, and a frame has 256 timed spans (64 on the web): name stages, not single dispatches.
+void ek_gpu_zone(ek_gpu_cmd_t *cmd, u32 zone);
 // Groups 1 and 2 for the following draws: EK_GPU_TEXTURE_SLOTS textures and
 // their samplers (sets of their own: a change of textures alone binds one), all live and single-sampled colour textures (repeat one to fill
 // unused slots). Inside a pass; none may be a target of that pass. The plain

@@ -7,11 +7,12 @@
 // --crash checks the failure path instead: a worker traps while lane 0 waits
 // at a barrier, and lane 0 must stop within seconds rather than spin forever.
 // Exit status: the number of failed checks (or 1 if the run itself failed).
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { resolve } from 'node:path';
 
 const dir = resolve(process.argv.slice(2).find((a) => !a.startsWith('--')) ?? 'out/web');
+writeFileSync(`${dir}/js/package.json`, '{ "type": "module" }\n'); // Node before 20.19 takes .js for CommonJS
 const js = (name) => pathToFileURL(`${dir}/js/${name}`).href;
 const { createSharedMemory, initMainThread, startThreadPool } = await import(js('ek_threads.js'));
 const { BUILD } = await import(js('ek_build.js'));

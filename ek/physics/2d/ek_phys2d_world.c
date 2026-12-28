@@ -379,13 +379,19 @@ bool ek_phys2d_world_is_dynamic_continuous_enabled(const ek_phys2d_world_t *w) {
 void ek_phys2d_world_enable_warm_starting(ek_phys2d_world_t *w, bool enable) { if (w) w->enable_warm_starting = enable; }
 bool ek_phys2d_world_is_warm_starting_enabled(const ek_phys2d_world_t *w) { return w ? w->enable_warm_starting : false; }
 void ek_phys2d_world_set_custom_filter(ek_phys2d_world_t *w, ek_phys2d_custom_filter_fn_t *fn, void *ctx) {
-  if (!w) return; w->custom_filter_fn = fn; w->custom_filter_ctx = ctx;
+  if (!w) return;
+  w->custom_filter_fn = fn;
+  w->custom_filter_ctx = ctx;
 }
 void ek_phys2d_world_set_pre_solve(ek_phys2d_world_t *w, ek_phys2d_pre_solve_fn_t *fn, void *ctx) {
-  if (!w) return; w->pre_solve_fn = fn; w->pre_solve_ctx = ctx;
+  if (!w) return;
+  w->pre_solve_fn = fn;
+  w->pre_solve_ctx = ctx;
 }
 void ek_phys2d_world_set_pre_continuous(ek_phys2d_world_t *w, ek_phys2d_pre_continuous_fn_t *fn, void *ctx) {
-  if (!w) return; w->pre_continuous_fn = fn; w->pre_continuous_ctx = ctx;
+  if (!w) return;
+  w->pre_continuous_fn = fn;
+  w->pre_continuous_ctx = ctx;
 }
 void ek_phys2d_world_set_friction_mix(ek_phys2d_world_t *w, ek_phys_mix_fn_t *fn) {
   if (w) w->friction_mix_fn = fn ? fn : ek_phys_mix_friction_default;
@@ -1577,7 +1583,7 @@ ek_phys2d_shape_h ek_phys2d_shape_create_segment(ek_phys2d_world_t *w, ek_phys2d
   return segment ? ek_phys2d_shape_create_internal(w, body, desc, EK_PHYS2D_SHAPE_SEGMENT, segment) : EK_PHYS2D_NULL_SHAPE;
 }
 ek_phys2d_shape_h ek_phys2d_shape_create_polygon(ek_phys2d_world_t *w, ek_phys2d_body_h body, const ek_phys2d_shape_desc_t *desc, const ek_phys2d_polygon_t *polygon) {
-  return (polygon && polygon->count >= 3u) ? ek_phys2d_shape_create_internal(w, body, desc, EK_PHYS2D_SHAPE_POLYGON, polygon) : EK_PHYS2D_NULL_SHAPE;
+  return (polygon && polygon->count >= 3u && polygon->count <= EK_PHYS2D_MAX_POLY_VERTS) ? ek_phys2d_shape_create_internal(w, body, desc, EK_PHYS2D_SHAPE_POLYGON, polygon) : EK_PHYS2D_NULL_SHAPE;
 }
 
 // Ghost vertices: a ghost on top of its segment end is moved one unit out along the normal.
@@ -2058,12 +2064,13 @@ ek_phys2d_contact_data_t ek_phys2d_contact_get_data(const ek_phys2d_world_t *w, 
   if (!ek_phys2d_contact_valid(w, h) || w->locked) return (ek_phys2d_contact_data_t){ 0 };
   const ek_phys2d_contact_t *c = &w->contacts[ek_handle_index(h.v)];
   const ek_phys2d_contact_sim_t *cs = ek_phys2d_contact_get_sim_const(w, c);
-  return (ek_phys2d_contact_data_t){
+  ek_phys2d_contact_data_t data = {
     .contact = c->handle,
     .shape_a = w->shapes[c->shape_id_a].handle,
     .shape_b = w->shapes[c->shape_id_b].handle,
-    .manifold = cs ? cs->manifold : (ek_phys2d_manifold_t){ 0 },
   };
+  if (cs) data.manifold = cs->manifold;
+  return data;
 }
 
 // Chains

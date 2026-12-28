@@ -40,8 +40,10 @@ onMessage(async (/** @type {any} */ m) => {
     ek_js_log(/** @type {number} */ level, /** @type {number} */ ptr, /** @type {number} */ len) {
       const text = `[lane worker ${index}] ${str(ptr, len).replace(/\n$/, '')}`;
       const name = LOG_LEVELS[level] ?? 'info';
-      if (name === 'error' || name === 'fatal') console.error(text);
-      else if (name === 'warn') console.warn(text);
+      if (name === 'error' || name === 'fatal') {
+        console.error(text);
+        port.postMessage({ type: 'log-error', message: text });
+      } else if (name === 'warn') console.warn(text);
       else console.log(text);
     },
     ek_js_time_ms: () => performance.now() + offset,

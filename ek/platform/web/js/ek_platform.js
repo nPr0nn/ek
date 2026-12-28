@@ -30,9 +30,16 @@ function warn(message) {
   console.warn(`[warn] platform: ${message}`);
 }
 
+/** A new frame starts beside at most this many the GPU hasn't finished (none would leave it idle between frames). */
+const FRAMES_AHEAD = 1;
+/** Frames a game gets for its last saves once the GPU device is lost. */
+const FAREWELL_FRAMES = 120;
+
 /**
  * @param {HTMLCanvasElement} canvas
- * @param {{ onStop?: (error?: unknown) => void }} [options]
+ * @param {{ onStop?: (error?: unknown) => void, unfinished?: () => number, lost?: () => string,
+ *           onError?: (line: string) => void }} [options] unfinished: frames the GPU still works on; lost: why the
+ *   device is gone, '' while it isn't; onError: gets every error line of the log
  */
 export function createPlatform(canvas, options = {}) {
   /** @type {any} */
@@ -48,7 +55,8 @@ export function createPlatform(canvas, options = {}) {
 
   /** @type {Map<string, Uint8Array>} preloaded data files */
   const files = new Map();
-  /** @type {Map<string, Uint8Array>} files dropped on the canvas, by name, until the next drop */
+  const DROP_MOST = 256 * 1024 * 1024; // bytes (EK_WEB_DROP_MOST): larger files are not read, only their size is known
+  /** @type {Map<string, { size: number, bytes?: Uint8Array }>} files dropped on the canvas, by name, until the next drop */
   const dropped = new Map();
   /** @type {Map<string, string> | null} the keyboard layout (KeyboardEvent.code -> what it types), where browsers say */
   let layout = null;
@@ -86,8 +94,10 @@ export function createPlatform(canvas, options = {}) {
     ek_js_log(level, ptr, len) {
       const text = str(ptr, len).replace(/\n$/, '');
       const name = LOG_LEVELS[level] ?? 'info';
-      if (name === 'error' || name === 'fatal') console.error(text);
-      else if (name === 'warn') console.warn(text);
+      if (name === 'error' || name === 'fatal') {
+        console.error(text);
+        options.onError?.(text);
+      } else if (name === 'warn') console.warn(text);
       else if (name === 'debug') console.debug(text);
       else console.log(text);
     },
@@ -293,13 +303,13 @@ export function createPlatform(canvas, options = {}) {
     },
     /** @param {number} ptr @param {number} len */
     ek_js_drop_size(ptr, len) {
-      const file = dropped.get(str(ptr, len));
-      return file ? file.length : -1;
+      return dropped.get(str(ptr, len))?.size ?? -1;
     },
     /** @param {number} ptr @param {number} len @param {number} dst */
     ek_js_drop_copy(ptr, len, dst) {
-      const file = dropped.get(str(ptr, len));
+      const file = dropped.get(str(ptr, len))?.bytes;
       if (file) bytes().set(file, dst);
+      return file ? 1 : 0;
     },
 
     /**
@@ -312,7 +322,8 @@ export function createPlatform(canvas, options = {}) {
       const db = str(dbPtr, dbLen) || new URLSearchParams(location.search).get('sample') || 'game';
       const name = str(namePtr, nameLen);
       const data = op === 2 ? bytes().slice(dataPtr, dataPtr + dataLen) : null; // a copy, now
-      saveRequest(db, op, name, data).then(
+      if (op === 2) writes++;
+      saveRequest(db, op, name, data).finally(() => { if (op === 2) writes--; }).then(
         (result) => ioDone(slot, ERR.OK, result),
         (/** @type {any} */ e) => {
           const code = typeof e === 'number' ? e : e?.name === 'QuotaExceededError' ? ERR.OUT_OF_MEMORY : ERR.IO;
@@ -484,13 +495,17 @@ export function createPlatform(canvas, options = {}) {
     const y = e.offsetY * scale;
     dropped.clear();
     for (const file of Array.from(list)) {
-      file.arrayBuffer().then((buffer) => {
+      const read = file.size > DROP_MOST ? Promise.resolve(null) : file.arrayBuffer().catch((err) => {
+        warn(`could not read the dropped ${file.name} (${err})`);
+        return null;
+      });
+      read.then((buffer) => {
         if (!running) return;
-        dropped.set(file.name, new Uint8Array(buffer));
+        dropped.set(file.name, buffer ? { size: buffer.byteLength, bytes: new Uint8Array(buffer) } : { size: file.size });
         const name = encoder.encode(file.name).subarray(0, 1024);
         bytes().set(name, scratch);
         ex.ek_web_drop(p, name.length, x, y);
-      }).catch((err) => warn(`could not read the dropped ${file.name} (${err})`));
+      });
     }
   }
 
@@ -586,7 +601,8 @@ export function createPlatform(canvas, options = {}) {
     // While the hidden field is on it gets the keys' default actions (typing,
     // composing) and its own events carry the text.
     const inField = fieldActive && document.activeElement === field;
-    if (!browserKeeps(e) && !inField) e.preventDefault();
+    // Tab is ours even there: it would move the browser's focus off the canvas.
+    if (!browserKeeps(e) && (!inField || e.code === 'Tab')) e.preventDefault();
     const code = encoder.encode(e.code).subarray(0, 256);
     bytes().set(code, scratch);
     ex.ek_web_key(p, code.length, down ? 1 : 0, e.repeat ? 1 : 0, mods(e));
@@ -664,6 +680,11 @@ export function createPlatform(canvas, options = {}) {
     if (running) ex.ek_web_resize(p, canvas.width, canvas.height);
   });
 
+  let writes = 0; // saves on their way to the disk
+  let farewells = 0; // frames since the GPU device was lost
+  // ?EK_PRESENT_WAIT=0: frames queue as deep as the browser likes, to compare (tools/testing/input_delay.mjs).
+  const framesAhead = new URLSearchParams(location.search).get('EK_PRESENT_WAIT') === '0' ? Infinity : FRAMES_AHEAD;
+
   /** @param {unknown} [error] */
   function stop(error) {
     running = false;
@@ -672,9 +693,19 @@ export function createPlatform(canvas, options = {}) {
     options.onStop?.(error);
   }
 
-  function frame() {
+  // The GPU device is lost: the game loses the focus, which is when games save, and stops once its saves are on disk.
+  function farewell() {
+    if (!farewells++) ex.ek_web_focus(p, 0);
+    if (farewells > FAREWELL_FRAMES || (farewells > 3 && !writes)) {
+      stop(Object.assign(new Error(options.lost?.()), { name: 'DeviceLost' }));
+      return true;
+    }
+    return false;
+  }
+
+  /** @param {number} now the display's time for this frame: even, unlike the moment we are called */
+  function frame(now) {
     if (!running) return;
-    const now = performance.now();
     if (lastFrame) {
       intervals.push(now - lastFrame);
       if (intervals.length > 120) intervals.shift();
@@ -685,12 +716,19 @@ export function createPlatform(canvas, options = {}) {
       }
     }
     lastFrame = now;
+    const lost = options.lost?.();
+    if (lost && farewell()) return;
+    // Browsers let frames queue up before a busy GPU, and input is on screen only after all of them.
+    if (!lost && (options.unfinished?.() ?? 0) > framesAhead) {
+      requestAnimationFrame(frame);
+      return;
+    }
     if (devicePixelRatio !== lastScale) {
       lastScale = devicePixelRatio;
       ex.ek_web_scale(p, lastScale);
     }
     try {
-      if (!ex.ek_web_frame(p)) return stop();
+      if (!ex.ek_web_frame(p, now)) return stop();
     } catch (error) {
       console.error('[fatal] platform: the wasm module trapped:', error);
       return stop(error);

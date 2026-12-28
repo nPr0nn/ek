@@ -15,7 +15,7 @@
 // frames after the previous line. Lines may come in any order: each frame's
 // lines run in file order. Frame times default to 1/60 s.
 //
-//   dt <seconds>                    frame time from this frame on (exact floats: see ek_script_f32)
+//   dt <seconds>                    frame time from this frame on (exact floats: see ek_number.h)
 //   fps <n>                         dt 1/n
 //   key_down <KEY> [repeat] [mods <m>]
 //   key_up <KEY> [mods <m>]
@@ -93,12 +93,6 @@ void ek_script_write_header(ek_script_text_t *out, u32 width, u32 height, f32 sc
 // One frame: a dt line when dt differs from prev_dt (bit for bit), then
 // every event. Events this format can't express are skipped.
 void ek_script_write_frame(ek_script_text_t *out, u64 frame, f32 dt, f32 prev_dt, ek_events_t events);
-
-// Floats in scripts. ek_script_f32 writes the shortest decimal (up to 12
-// places) that ek_script_parse_f32 reads back to the same bits, or the bits
-// themselves (bits:XXXXXXXX), so recordings replay exactly.
-sp_str_t ek_script_f32(f32 value, c8 buf[32]);
-bool     ek_script_parse_f32(sp_str_t text, f32 *out);
 
 // The frame time scripts start with: 1/60 s.
 #define EK_SCRIPT_DEFAULT_DT ((f32)(1.0 / 60.0))

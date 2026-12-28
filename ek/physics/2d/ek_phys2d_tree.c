@@ -385,10 +385,9 @@ ek_phys2d_aabb_t ek_phys2d_tree_get_root_bounds(const ek_phys2d_tree_t *tree) {
 
 u64 ek_phys2d_tree_get_byte_count(const ek_phys2d_tree_t *tree) {
   if (!tree) return 0u;
-  return sizeof(ek_phys2d_tree_t) +
-         2ull * (u64)tree->node_capacity * sizeof(ek_phys2d_tree_node_t) +
-         (u64)tree->node_capacity * sizeof(s32) +
-         (u64)tree->proxy_capacity * (sizeof(ek_phys2d_tree_proxy_t) + sizeof(s32) + sizeof(ek_phys2d_tree_node_t) + sizeof(ek_vec2_t));
+  u64 a_node = 2u * sizeof(ek_phys2d_tree_node_t) + sizeof(s32);
+  u64 a_proxy = sizeof(ek_phys2d_tree_proxy_t) + sizeof(s32) + sizeof(ek_phys2d_tree_node_t) + sizeof(ek_vec2_t);
+  return sizeof(ek_phys2d_tree_t) + (u64)tree->node_capacity * a_node + (u64)tree->proxy_capacity * a_proxy;
 }
 
 u64 ek_phys2d_tree_get_user_data(const ek_phys2d_tree_t *tree, s32 proxy_id) {

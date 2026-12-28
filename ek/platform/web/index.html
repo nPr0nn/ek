@@ -13,11 +13,19 @@
     #panel h1 { font-size: 18px; margin: 0 0 16px; }
     #panel a { display: block; padding: 6px 0; color: #8cf; }
     #panel pre { white-space: pre-wrap; color: #f88; }
+    #notice { position: fixed; top: 8px; left: 50%; transform: translateX(-50%); max-width: min(720px, 90vw);
+              display: none; padding: 10px 36px 10px 14px; border-radius: 6px; background: #3a2f10ee; color: #fe9;
+              font-size: 13px; line-height: 1.4; }
+    #notice.shown { display: block; }
+    #notice code { color: #fff; font-size: 12px; user-select: all; }
+    #notice button { position: absolute; top: 6px; right: 8px; border: 0; background: none; color: #fe9;
+                     font-size: 16px; cursor: pointer; }
   </style>
 </head>
 <body>
   <canvas id="ek" tabindex="0"></canvas>
   <div id="panel"></div>
+  <div id="notice"><span></span><button title="close" aria-label="close">×</button></div>
   <script type="module">
     // ?sample=02_triangle loads out/web/02_triangle.wasm; no sample lists them.
     // Other query parameters act as environment variables (?EK_GPU=...,
@@ -33,16 +41,28 @@
     const panel = /** @type {HTMLDivElement} */ (document.getElementById('panel'));
     const sample = new URLSearchParams(location.search).get('sample');
 
-    /** @param {string} html */
-    function show(html) {
-      panel.innerHTML = html;
+    /**
+     * Fills the panel. Everything is set as text: the sample's name comes from the page's address, which anyone can write.
+     * @param {string} title @param {[text: string, href: string][]} links @param {string} [problem]
+     */
+    function show(title, links, problem) {
+      const h1 = document.createElement('h1');
+      h1.textContent = title;
+      const pre = document.createElement('pre');
+      pre.textContent = problem ?? '';
+      panel.replaceChildren(h1, ...(problem ? [pre] : []), ...links.map(([text, href]) => {
+        const a = document.createElement('a');
+        a.textContent = text;
+        a.href = href;
+        return a;
+      }));
       panel.classList.add('shown');
     }
 
     async function listSamples() {
       const response = await fetch('samples.txt');
       const names = response.ok ? (await response.text()).split('\n').filter(Boolean) : [];
-      show(`<h1>ek samples</h1>${names.map((n) => `<a href="?sample=${n}">${n}</a>`).join('')}`);
+      show('ek samples', names.map((n) => [n, `?sample=${encodeURIComponent(n)}`]));
     }
 
     async function run(name) {
@@ -50,9 +70,11 @@
       const platform = createPlatform(canvas, {
         onStop(error) {
           error ??= gpuWhy && new Error(gpuWhy);
-          if (error) show(`<h1>${name} stopped</h1><pre>${String(error)}</pre><a href="./">samples</a>`);
-          else show(`<h1>${name} finished</h1><a href="./">samples</a> <a href="">run again</a>`);
+          if (error) show(`${name} stopped`, [['samples', './'], ['run again', location.href]], String(error));
+          else show(`${name} finished`, [['samples', './'], ['run again', location.href]]);
         },
+        unfinished: () => gpu.unfinished(),
+        lost: () => gpu.lost(),
       });
       const threaded = threadsAvailable();
       const [gpu, module] = await Promise.all([
@@ -61,6 +83,15 @@
         platform.preload('./', name),
       ]);
       gpuWhy = gpu.why;
+      if (gpu.notice) {
+        const notice = /** @type {HTMLDivElement} */ (document.getElementById('notice'));
+        /** @type {HTMLSpanElement} */ (notice.firstElementChild).innerHTML = gpu.notice;
+        notice.classList.add('shown');
+        /** @type {HTMLButtonElement} */ (notice.lastElementChild).onclick = () => {
+          notice.classList.remove('shown');
+          canvas.focus();
+        };
+      }
       const shared = threaded ? createSharedMemory(BUILD.memoryPages) : null;
       const instance = await WebAssembly.instantiate(module, {
         env: { ...platform.imports, ...gpu.imports, ...(shared ? { memory: shared } : {}) },
@@ -86,7 +117,7 @@
       platform.start(instance, memory);
     }
 
-    if (sample) run(sample).catch((e) => { console.error(e); show(`<h1>could not start ${sample}</h1><pre>${e}</pre>`); });
+    if (sample) run(sample).catch((e) => { console.error(e); show(`could not start ${sample}`, [['samples', './']], String(e)); });
     else listSamples();
   </script>
 </body>

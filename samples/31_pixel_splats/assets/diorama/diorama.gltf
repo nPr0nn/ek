@@ -1,0 +1,118 @@
+{
+ "asset": {
+  "version": "2.0",
+  "generator": "ek samples/31_pixel_splats/make_diorama.py"
+ },
+ "scene": 0,
+ "scenes": [
+  {
+   "nodes": [
+    0
+   ]
+  }
+ ],
+ "nodes": [
+  {
+   "mesh": 0,
+   "name": "island"
+  }
+ ],
+ "meshes": [
+  {
+   "primitives": [
+    {
+     "attributes": {
+      "POSITION": 0,
+      "NORMAL": 1,
+      "COLOR_0": 2
+     },
+     "indices": 3,
+     "material": 0
+    }
+   ]
+  }
+ ],
+ "materials": [
+  {
+   "name": "painted",
+   "pbrMetallicRoughness": {
+    "baseColorFactor": [
+     1,
+     1,
+     1,
+     1
+    ],
+    "metallicFactor": 0.0,
+    "roughnessFactor": 0.9
+   }
+  }
+ ],
+ "buffers": [
+  {
+   "uri": "diorama.bin",
+   "byteLength": 464112
+  }
+ ],
+ "bufferViews": [
+  {
+   "buffer": 0,
+   "byteOffset": 0,
+   "byteLength": 126576,
+   "target": 34962
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 126576,
+   "byteLength": 126576,
+   "target": 34962
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 253152,
+   "byteLength": 168768,
+   "target": 34962
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 421920,
+   "byteLength": 42192,
+   "target": 34963
+  }
+ ],
+ "accessors": [
+  {
+   "bufferView": 0,
+   "componentType": 5126,
+   "count": 10548,
+   "type": "VEC3",
+   "min": [
+    -4.400884222122056,
+    -2.6,
+    -4.558430113026474
+   ],
+   "max": [
+    4.36442862388546,
+    2.3298286555405987,
+    4.492115529898136
+   ]
+  },
+  {
+   "bufferView": 1,
+   "componentType": 5126,
+   "count": 10548,
+   "type": "VEC3"
+  },
+  {
+   "bufferView": 2,
+   "componentType": 5126,
+   "count": 10548,
+   "type": "VEC4"
+  },
+  {
+   "bufferView": 3,
+   "componentType": 5125,
+   "count": 10548,
+   "type": "SCALAR"
+  }
+ ]
+}

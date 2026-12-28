@@ -1,0 +1,25 @@
+# Sample 36: the inspector changes a garden (night, a fifth flower, the first one's size dragged), it is saved, the
+# drag undone, copied, pasted back, then loaded again as it was saved.
+0 resize 1280 720
+0 scale 1
+10 mouse_move 925 163
+11 click left 925 163
+16 mouse_move 1003 256
+17 click left 1003 256
+22 mouse_move 1060 287
+23 click left 1060 287
+45 screenshot SHOT_open.png
+50 mouse_move 1083 411
+51 mouse_down left 1083 411
+53 mouse_move 1150 411
+55 mouse_up left 1150 411
+60 key_down LEFT_CTRL
+61 key S
+65 key C
+70 key Z
+75 key V
+80 key Z
+85 key L
+95 key_up LEFT_CTRL
+100 screenshot SHOT_end.png
+105 key ESCAPE

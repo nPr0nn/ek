@@ -1,0 +1,604 @@
+// Sample 33's picture (ek_shader_load(e, "fluid_view")): one texture draw over the cave, each art pixel one cell of the
+// view field the solvers wrote (ek_shader_set_buffers: field at storage(4), the cells' kinds at storage(5)). The
+// water look: a dark cave, rock in silhouette lit by the water near it, water tinted by its depth below the surface
+// with a bright line on top, light bands moving through it, the wall behind seen bent through it, foam where it runs
+// fast and spray as single pixels; then snapped to a small palette with a 4x4 Bayer dither. The other views colour
+// the water by one property each (density, velocity, pressure, vorticity, particles), with arrows on top if asked.
+// Gas scenes: smoke banded and dithered, lit from above; fire by temperature through a pixel fire palette, embers
+// rising, the wall bent by the heat; the wind tunnel's dye; their sixth view is the temperature. Bodies (cells of kind
+// BODY + shape) are pixel art in the shape's own frame, so they turn a cell at a time.
+// Params (f32s, main.c's view_params_t):
+//   0 w, 1 h, 2 time, 3 view (0 the look, 1 density, 2 velocity, 3 pressure, 4 vorticity, 5 particles/temperature)
+//   4 arrows, 5 method (0 grid, 1 particles), 6 speed scale (cells/s), 7 pressure scale
+//   8 glow, 9 light bands, 10 particle radius (cells), 11 vorticity scale (1/s)
+//   12 palette (0, 1), 13 density low, 14 density high, 15 refraction
+//   16 substance (0 water, 1 gas), 17 style (0 water, 1 smoke, 2 fire, 3 wind), 18 temperature scale,
+//   19 the shapes' first f32x4 in the field
+import std;
+import ek_sprite_shared;
+
+struct EffectIn {
+	[[constant(0)]]                     batch: f32x4,
+	[[storage(1)]]                      frame: [array; _]u32,
+	[[storage(4)]]                      field: [array; _]f32x4,
+	[[storage(5)]]                      cells: [array; _]u32,
+	[[location(0)]]                     uv:    f32x2,
+	[[location(1)]]                     color: f32x4,
+	[[location(4), interpolate(.Flat)]] data:  u32,
+}
+
+struct Painted {
+	[[color(0)]] color: f32x4,
+}
+
+const WET: f32 = 0.5;
+const SKY: u32 = 6;
+const BODY: u32 = 16;
+
+fn is_open(k: u32) -> b32 {
+	return k == 0 || k == SKY;
+}
+
+fn hash2(x: i32, y: i32) -> u32 {
+	let h = (x as u32) * 0x27D4EB2D ^ (y as u32) * 0x165667B1;
+	h = (h ^ (h >> 15)) * 0x2C1B3C6D;
+	return h ^ (h >> 12);
+}
+
+fn rand2(x: i32, y: i32) -> f32 {
+	return (hash2(x, y) >> 8) as f32 * (1.0 / 16777216.0);
+}
+
+fn rgb(hex: u32) -> f32x3 {
+	return f32x3 { ((hex >> 16) & 255) as f32, ((hex >> 8) & 255) as f32, (hex & 255) as f32 } * (1.0 / 255.0);
+}
+
+// a to b by t (std::mix wants a weight per component).
+fn mixc(a: f32x3, b: f32x3, t: f32) -> f32x3 {
+	return a + (b - a) * t;
+}
+
+// The 4x4 Bayer threshold of a pixel, 0..1.
+fn bayer(x: i32, y: i32) -> f32 {
+	let bx = (x as u32) & 3;
+	let by = (y as u32) & 3;
+	let b = ((bx ^ by) & 1) << 3 | (by & 1) << 2 | ((bx ^ by) & 2) | (by & 2) >> 1;
+	return (b as f32 + 0.5) / 16.0;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The field
+
+fn cell_index(w: i32, h: i32, x: i32, y: i32) -> u32 {
+	return (std::clamp(y, 0, h - 1) * w + std::clamp(x, 0, w - 1)) as u32;
+}
+
+fn at(field: &storage [array; _]f32x4, w: i32, h: i32, x: i32, y: i32) -> f32x4 {
+	if x < 0 || y < 0 || x >= w || y >= h {
+		return f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	}
+	return field[cell_index(w, h, x, y) * 2];
+}
+
+// Water to look at: holding WET or more, or thin water inside water (the grid's class 2, in the second value's w: air
+// carried down under a falling jet, a pocket rising).
+fn water_px(field: &storage [array; _]f32x4, w: i32, h: i32, x: i32, y: i32) -> b32 {
+	if x < 0 || y < 0 || x >= w || y >= h {
+		return false;
+	}
+	let c = cell_index(w, h, x, y);
+	return field[c * 2].x >= WET || field[c * 2 + 1].w > 1.5;
+}
+
+fn kind(cells: &storage [array; _]u32, w: i32, h: i32, x: i32, y: i32) -> u32 {
+	if x < 0 || y < 0 || x >= w || y >= h {
+		return 1;
+	}
+	return cells[cell_index(w, h, x, y)];
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Colours (sRGB)
+
+// Inferno (matplotlib's), a polynomial fit.
+fn inferno(t: f32) -> f32x3 {
+	let x = std::saturate(t);
+	let c0 = f32x3 { 0.00021894, 0.00165100, -0.01948090 };
+	let c1 = f32x3 { 0.10651342, 0.56395644, 3.93271239 };
+	let c2 = f32x3 { 11.60249308, -3.97285397, -15.94239411 };
+	let c3 = f32x3 { -41.70399613, 17.43639888, 44.35414520 };
+	let c4 = f32x3 { 77.16293570, -33.40235894, -81.80730926 };
+	let c5 = f32x3 { -71.31942824, 32.62606426, 73.20951986 };
+	let c6 = f32x3 { 25.13112622, -12.24266895, -23.07032500 };
+	return std::saturate(c0 + x * (c1 + x * (c2 + x * (c3 + x * (c4 + x * (c5 + x * c6))))));
+}
+
+// Dark in the middle, cyan below zero, amber above (t in -1..1); white past the ends.
+fn diverging(t: f32) -> f32x3 {
+	let s = std::sqrt(std::min(std::abs(t), 1.0));
+	let mid = rgb(0x10141F);
+	let c = t < 0.0 ? mixc(mid, rgb(0x2FC4FF), s) : mixc(mid, rgb(0xFF9A2E), s);
+	return mixc(c, f32x3 { 1.0, 1.0, 1.0 }, std::saturate(std::abs(t) - 1.0));
+}
+
+fn hue(h: f32) -> f32x3 {
+	let k = f32x3 { 0.0, 2.0 / 3.0, 1.0 / 3.0 };
+	return std::saturate(std::abs(std::fract(f32x3 { h, h, h } + k) * 6.0 - 3.0) - 1.0);
+}
+
+// The wall far behind: big dim blocks, the light falling off downwards (the wind tunnel's: a dark lab with a grid).
+fn background(p: f32x2, h: f32, style: u32) -> f32x3 {
+	if style == 3 {
+		let gx = std::floor(p.x) as i32 % 10 == 0 || std::floor(p.y) as i32 % 10 == 0;
+		return gx ? rgb(0x121826) : rgb(0x0A0E16);
+	}
+	let row = std::floor(p.y / 6.0);
+	let shift = (row as i32 & 1) == 1 ? 6.0 : 0.0;
+	let bx = std::floor((p.x + shift) / 12.0);
+	let lx = p.x + shift - bx * 12.0;
+	let ly = p.y - row * 6.0;
+	let mortar = lx < 1.0 || ly < 1.0;
+	let tint = rand2(bx as i32, row as i32);
+	let top = mixc(rgb(0x121A2E), rgb(0x0A0E1A), std::saturate(p.y / h));
+	let c = top * (0.85 + 0.3 * tint);
+	if mortar {
+		c = c * 0.55;
+	}
+	return c;
+}
+
+// The night through the roof's openings.
+fn sky(x: i32, y: i32, h: i32) -> f32x3 {
+	let c = mixc(rgb(0x0E1830), rgb(0x05070E), std::saturate(y as f32 / (h as f32 * 0.5)));
+	return rand2(x * 7 + 3, y * 13 + 1) > 0.985 ? rgb(0x8A9AB8) : c;
+}
+
+fn rock(cells: &storage [array; _]u32, w: i32, h: i32, x: i32, y: i32, k: u32, time: f32) -> f32x3 {
+	let open_up = is_open(kind(cells, w, h, x, y - 1));
+	let edge = open_up || is_open(kind(cells, w, h, x - 1, y)) || is_open(kind(cells, w, h, x + 1, y)) || is_open(kind(cells, w, h, x, y + 1));
+	if k == 4 { // a vent: an iron grate
+		let slot = (x & 1) == 0 && !open_up;
+		return open_up ? rgb(0x5A6070) : (slot ? rgb(0x14161C) : rgb(0x2E323E));
+	}
+	if k == 5 { // a burner: an iron bowl with coals on top
+		if open_up {
+			let flicker = rand2(x, (time * 9.0) as i32);
+			return flicker > 0.6 ? rgb(0xFFB43A) : (flicker > 0.25 ? rgb(0xE8661E) : rgb(0xA82E1C));
+		}
+		return (y & 1) == 0 ? rgb(0x3A2E2A) : rgb(0x2A201E);
+	}
+	if k == 2 { // built: small stones
+		let row = y >> 1;
+		let bx = (x + ((row & 1) * 2)) >> 2;
+		let mortar = (y & 1) == 0 && ((x + ((row & 1) * 2)) & 3) == 0;
+		let c = mixc(rgb(0x2A2433), rgb(0x3A3046), rand2(bx, row));
+		if mortar {
+			c = rgb(0x120F18);
+		}
+		return open_up ? rgb(0x6A5A7E) : c;
+	}
+	if k == 3 { // the pipe: copper gone green
+		let band = (y & 3) == 0 ? 0.6 : ((y & 3) == 1 ? 1.25 : 1.0);
+		return rgb(0x2F5A52) * band + (open_up ? rgb(0x30483F) : f32x3 { 0.0, 0.0, 0.0 });
+	}
+	let speck = rand2(x >> 1, y >> 1) > 0.82 ? 1.0 : 0.0;
+	let c = mixc(rgb(0x05060A), rgb(0x0C0F17), speck);
+	if edge {
+		c = rgb(0x1B2236);
+	}
+	if open_up {
+		c = rgb(0x2B3A55);
+	}
+	return c;
+}
+
+// How much water (or heat: the field's second f32x4) is near, for the glow on rock and wall: sparse taps out to 6
+// cells.
+fn glow_near(field: &storage [array; _]f32x4, w: i32, h: i32, x: i32, y: i32, heat: b32) -> f32 {
+	let g = 0.0;
+	let k: i32 = 0;
+	for ; k < 12; k += 1 {
+		let ring = 2 + (k >> 2) * 2;
+		let q = k & 3;
+		let dx = q == 0 ? ring : (q == 1 ? -ring : 0);
+		let dy = q == 2 ? ring : (q == 3 ? -ring : 0);
+		let px = x + dx;
+		let py = y + dy;
+		let inside = px >= 0 && py >= 0 && px < w && py < h;
+		let f = !inside ? 0.0 : (heat ? field[cell_index(w, h, px, py) * 2 + 1].x * 0.8 : field[cell_index(w, h, px, py) * 2].x);
+		g = g + std::saturate(f * 2.0 - 0.6) / (ring as f32);
+	}
+	return std::saturate(g * 0.9);
+}
+
+// A body's cell: pixel art in its shape's frame (the field's shape record), so it turns a cell at a time. Crates,
+// barrels, stone balls, planks, a boat's hull; a dark outline, lit along the top.
+fn body_color(field: &storage [array; _]f32x4, cells: &storage [array; _]u32, first: u32, w: i32, h: i32, x: i32, y: i32, k: u32) -> f32x3 {
+	let s = k - BODY;
+	let a = field[first + s * 4];
+	let b = field[first + s * 4 + 1];
+	let d = f32x2 { x as f32 + 0.5, y as f32 + 0.5 } - a.xy;
+	let l = f32x2 { d.x * a.z + d.y * a.w, -d.x * a.w + d.y * a.z };
+	let m = b.w as u32;
+	let c = rgb(0x8A5A32);
+	if m == 0 { // a crate
+		let edge = std::min(b.x - std::abs(l.x), b.y - std::abs(l.y));
+		let row = std::floor((l.y + b.y) / 3.0);
+		c = (row as i32 & 1) == 0 ? rgb(0x9A6438) : rgb(0x8A5A32);
+		if std::fract((l.y + b.y) / 3.0) < 0.3 {
+			c = rgb(0x4A2E1A);
+		}
+		if std::abs(l.x / b.x - l.y / b.y) < 0.22 {
+			c = rgb(0x6A4428);
+		}
+		if edge < 2.0 {
+			c = rgb(0x5A3A22);
+		}
+	} else if m == 1 { // a barrel
+		let r = std::length(l);
+		let stave = std::floor((l.x + b.z) / 3.0);
+		c = (stave as i32 & 1) == 0 ? rgb(0x8A5A32) : rgb(0x7A4E2A);
+		if std::abs(std::abs(l.y) - b.z * 0.5) < 1.0 {
+			c = rgb(0x3A3A44);
+		}
+		if r > b.z - 1.3 {
+			c = rgb(0x3A2414);
+		}
+	} else if m == 2 { // a stone ball
+		let r = std::length(l);
+		c = rand2(std::floor(l.x * 0.5) as i32 + 50, std::floor(l.y * 0.5) as i32 + 50) > 0.7 ? rgb(0x6A6E78) : rgb(0x52565F);
+		if std::dot(l, f32x2 { -0.707, -0.707 }) > b.z * 0.45 {
+			c = rgb(0x9AA0AA);
+		}
+		if r > b.z - 1.3 {
+			c = rgb(0x2A2E38);
+		}
+	} else if m == 3 { // a plank
+		c = rgb(0x9A6A3A);
+		if std::fract(l.y * 0.5 + std::sin(l.x * 0.35) * 0.4) < 0.25 {
+			c = rgb(0x7A4E2A);
+		}
+		if std::abs(l.x) > b.x - 1.5 {
+			c = rgb(0x5A3A22);
+		}
+	} else { // a boat's hull
+		let row = std::floor((l.y + b.y) / 3.0);
+		c = (row as i32 & 1) == 0 ? rgb(0x7A4A2A) : rgb(0x6A4024);
+		if std::fract((l.y + b.y) / 3.0) < 0.3 {
+			c = rgb(0x3A2414);
+		}
+	}
+	let up = kind(cells, w, h, x, y - 1);
+	if up != k && is_open(up) {
+		c = c * 1.35;
+	} else if up != k || kind(cells, w, h, x, y + 1) != k || kind(cells, w, h, x - 1, y) != k || kind(cells, w, h, x + 1, y) != k {
+		c = c * 0.55;
+	}
+	return c;
+}
+
+// The pixel fire palette by temperature (0..1 and past it), with an alpha: none where it is too cool to glow.
+fn flame(t: f32) -> f32x4 {
+	if t < 0.18 {
+		return f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	}
+	let c = rgb(0xFFFBE0);
+	if t < 0.32 {
+		c = rgb(0x6A1A1C);
+	} else if t < 0.46 {
+		c = rgb(0xA82E1C);
+	} else if t < 0.62 {
+		c = rgb(0xE8661E);
+	} else if t < 0.78 {
+		c = rgb(0xFFB43A);
+	} else if t < 0.94 {
+		c = rgb(0xFFE68A);
+	}
+	return f32x4 { c, 1.0 };
+}
+
+// The nearer to c of a palette colour and the best so far (its distance in w), with the eye's weights.
+fn nearer(c: f32x3, best: f32x4, hex: u32) -> f32x4 {
+	let q = rgb(hex);
+	let e = c - q;
+	let d = std::dot(e * e, f32x3 { 0.30, 0.59, 0.11 });
+	return d < best.w ? f32x4 { q, d } : best;
+}
+
+// The nearest palette colour: the water's 25 or the gas scenes' 25. Written out: an array to index is 200 bytes of
+// private memory a pixel where indexes are checked (WebGPU), and took more time than the water's solver.
+fn palette(c: f32x3, gas: b32) -> f32x3 {
+	let b = f32x4 { c, 1e9 };
+	if gas {
+		b = nearer(c, b, 0x04050A);
+		b = nearer(c, b, 0x0A0E1A);
+		b = nearer(c, b, 0x121A2E);
+		b = nearer(c, b, 0x1B2640);
+		b = nearer(c, b, 0x2B3A55);
+		b = nearer(c, b, 0x0E1830);
+		b = nearer(c, b, 0x3A4458);
+		b = nearer(c, b, 0x5A6478);
+		b = nearer(c, b, 0x7A8698);
+		b = nearer(c, b, 0xA8B4C4);
+		b = nearer(c, b, 0xD8DEE8);
+		b = nearer(c, b, 0x3A0E14);
+		b = nearer(c, b, 0x6A1A1C);
+		b = nearer(c, b, 0xA82E1C);
+		b = nearer(c, b, 0xE8661E);
+		b = nearer(c, b, 0xFFB43A);
+		b = nearer(c, b, 0xFFE68A);
+		b = nearer(c, b, 0xFFFBE0);
+		b = nearer(c, b, 0x4A2A22);
+		b = nearer(c, b, 0x7A4A2A);
+		b = nearer(c, b, 0x2E323E);
+		b = nearer(c, b, 0x1673A3);
+		b = nearer(c, b, 0x5FD0EE);
+		b = nearer(c, b, 0xC8F7FF);
+		b = nearer(c, b, 0x1E1A1E);
+	} else {
+		b = nearer(c, b, 0x04050A);
+		b = nearer(c, b, 0x0A0E1A);
+		b = nearer(c, b, 0x121A2E);
+		b = nearer(c, b, 0x1B2640);
+		b = nearer(c, b, 0x2B3A55);
+		b = nearer(c, b, 0x45597A);
+		b = nearer(c, b, 0x0A2F52);
+		b = nearer(c, b, 0x0E4F7A);
+		b = nearer(c, b, 0x1673A3);
+		b = nearer(c, b, 0x2A9CC8);
+		b = nearer(c, b, 0x5FD0EE);
+		b = nearer(c, b, 0xC8F7FF);
+		b = nearer(c, b, 0x2A2433);
+		b = nearer(c, b, 0x4A3A5A);
+		b = nearer(c, b, 0x2F5A52);
+		b = nearer(c, b, 0x5FA08F);
+		b = nearer(c, b, 0x14303A);
+		b = nearer(c, b, 0x6A5A7E);
+		b = nearer(c, b, 0x2A1A10);
+		b = nearer(c, b, 0x5A3A22);
+		b = nearer(c, b, 0x8A5A32);
+		b = nearer(c, b, 0xB07A44);
+		b = nearer(c, b, 0x3A3A44);
+		b = nearer(c, b, 0x6A6E78);
+		b = nearer(c, b, 0x9AA0AA);
+	}
+	return b.xyz;
+}
+
+// Distance from p to the segment a..b.
+fn segment(p: f32x2, a: f32x2, b: f32x2) -> f32 {
+	let ab = b - a;
+	let t = std::saturate(std::dot(p - a, ab) / std::max(std::dot(ab, ab), 0.0001));
+	return std::length(p - (a + ab * t));
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+
+[[stage(.Fragment)]]
+fn effect_fs(i: EffectIn) -> Painted {
+	let w = ek_sprite_shared::param(&i.frame, i.data, 0) as i32;
+	let h = ek_sprite_shared::param(&i.frame, i.data, 1) as i32;
+	let time = ek_sprite_shared::param(&i.frame, i.data, 2);
+	let view = ek_sprite_shared::param(&i.frame, i.data, 3) as u32;
+	let arrows = ek_sprite_shared::param(&i.frame, i.data, 4);
+	let method = ek_sprite_shared::param(&i.frame, i.data, 5);
+	let speed_scale = ek_sprite_shared::param(&i.frame, i.data, 6);
+	let pressure_scale = ek_sprite_shared::param(&i.frame, i.data, 7);
+	let glow_amount = ek_sprite_shared::param(&i.frame, i.data, 8);
+	let bands = ek_sprite_shared::param(&i.frame, i.data, 9);
+	let dot_radius = ek_sprite_shared::param(&i.frame, i.data, 10);
+	let vort_scale = ek_sprite_shared::param(&i.frame, i.data, 11);
+	let snap = ek_sprite_shared::param(&i.frame, i.data, 12);
+	let dens_lo = ek_sprite_shared::param(&i.frame, i.data, 13);
+	let dens_hi = ek_sprite_shared::param(&i.frame, i.data, 14);
+	let bend = ek_sprite_shared::param(&i.frame, i.data, 15);
+	let gas = ek_sprite_shared::param(&i.frame, i.data, 16) > 0.5;
+	let style = ek_sprite_shared::param(&i.frame, i.data, 17) as u32;
+	let temp_scale = ek_sprite_shared::param(&i.frame, i.data, 18);
+	let first = ek_sprite_shared::param(&i.frame, i.data, 19) as u32;
+
+	let pf = std::floor(i.uv * f32x2 { w as f32, h as f32 });
+	let x = std::clamp(pf.x as i32, 0, w - 1);
+	let y = std::clamp(pf.y as i32, 0, h - 1);
+	let here = at(&i.field, w, h, x, y);
+	let aux = i.field[cell_index(w, h, x, y) * 2 + 1];
+	let k = kind(&i.cells, w, h, x, y);
+	let wet = water_px(&i.field, w, h, x, y) && k == 0;
+	let solid_look = !is_open(k);
+	let pos = f32x2 { x as f32 + 0.5, y as f32 + 0.5 };
+	let c = f32x3 { 0.0, 0.0, 0.0 };
+
+	if view == 0 && gas {
+		// Smoke, fire, wind.
+		if k >= BODY {
+			c = body_color(&i.field, &i.cells, first, w, h, x, y, k);
+		} else if solid_look {
+			c = rock(&i.cells, w, h, x, y, k, time);
+			c = c + rgb(0xFF7A2E) * glow_near(&i.field, w, h, x, y, true) * glow_amount * (style == 2 ? 0.55 : 0.0);
+		} else {
+			let temp = aux.x;
+			let shimmer = style == 2 ? std::sin(time * 11.0 + pos.y * 0.9 + pos.x * 0.3) * std::min(temp, 1.0) * 1.2 * bend : 0.0;
+			c = k == SKY && style != 3 ? sky(x, y, h) : background(pos + f32x2 { shimmer, 0.0 }, h as f32, style);
+			if style == 2 {
+				c = c + rgb(0xFF7A2E) * glow_near(&i.field, w, h, x, y, true) * glow_amount * 0.3;
+			}
+			// Smoke, lit from above: what lies over it shades it.
+			let smoke = here.x;
+			let over = at(&i.field, w, h, x, y - 2).x + at(&i.field, w, h, x, y - 4).x;
+			let shade = std::saturate(1.0 - over * 0.2);
+			let tone = style == 3 ? mixc(rgb(0x1673A3), rgb(0xC8F7FF), std::saturate(smoke)) :
+			           (style == 2 ? mixc(rgb(0x1E1A1E), rgb(0x5A6478), shade) : mixc(rgb(0x3A4458), rgb(0xA8B4C4), shade));
+			let a = std::floor(std::saturate(smoke * (style == 3 ? 1.1 : 1.8)) * 4.0 + bayer(x, y)) / 4.0;
+			c = mixc(c, tone, std::min(a, 1.0) * 0.92);
+			if style == 2 {
+				let f = flame(temp / std::max(temp_scale, 0.01) + (bayer(x, y) - 0.5) * 0.14);
+				if f.w > 0.0 {
+					c = f.xyz;
+				}
+				// Embers drifting up out of the flames.
+				if temp > 0.2 && rand2(x, y + (time * 22.0) as i32) > 0.996 - 0.01 * std::min(temp, 1.0) {
+					c = rgb(0xFFD27A);
+				}
+			}
+		}
+		if snap > 0.5 {
+			c = palette(c + (bayer(x, y) - 0.5) * 0.05, true);
+		}
+	} else if view == 0 {
+		// The water look.
+		if k >= BODY {
+			c = body_color(&i.field, &i.cells, first, w, h, x, y, k);
+			c = c + rgb(0x2FD4FF) * glow_near(&i.field, w, h, x, y, false) * glow_amount * 0.12;
+		} else if k != 0 {
+			c = rock(&i.cells, w, h, x, y, k, time);
+			let g = glow_near(&i.field, w, h, x, y, false) * glow_amount;
+			c = c + rgb(0x2FD4FF) * g * (k == 1 ? 0.45 : 0.25);
+		} else if wet {
+			// Depth: wet cells above this one, up to 24, a floating body's cells counted as water (under a body the
+			// water is as deep as beside it: restarting there hung a pale streak under every body); water under rock
+			// (an overhang) has no surface.
+			let depth: i32 = 0;
+			let capped = false;
+			for ; depth < 24; depth += 1 {
+				let up = kind(&i.cells, w, h, x, y - depth - 1);
+				if up < BODY && !water_px(&i.field, w, h, x, y - depth - 1) {
+					capped = !is_open(up);
+					break;
+				}
+			}
+			if capped {
+				depth = depth + 3;
+			}
+			let d = depth as f32;
+			let water = mixc(rgb(0x2A9CC8), rgb(0x0E4F7A), std::saturate((d - 2.0) / 8.0));
+			water = mixc(water, rgb(0x0A2F52), std::saturate((d - 10.0) / 12.0));
+			// The wall behind, bent by the moving water.
+			let wobble = std::sin(pos.y * 0.45 + time * 2.1 + pos.x * 0.05) * bend + here.y * 0.01 * bend;
+			let behind = background(pos + f32x2 { wobble, 0.0 }, h as f32, style);
+			let alpha = 0.6 + 0.3 * std::saturate(d / 14.0);
+			c = mixc(behind, water, alpha);
+			// Bands of light moving through it, strongest near the top.
+			let s = std::sin(pos.x * 0.21 + time * 1.3 + std::sin(pos.y * 0.37 - time * 0.9) * 1.5) *
+			        std::sin(pos.y * 0.15 - time * 0.7 + pos.x * 0.05);
+			if s > 0.45 && depth > 1 {
+				c = mixc(c, rgb(0x3FB6D9), bands * 0.45 * (1.0 - std::saturate(d / 20.0)));
+			}
+			// Foam where it runs fast near the top (deeper, a fixed dither over fast water read as a lattice of holes).
+			let speed = std::length(here.yz);
+			let foam = std::saturate((speed - speed_scale * 0.35) / (speed_scale * 0.6)) * std::saturate(1.0 - (d - 2.0) / 4.0);
+			// Palette colours, not blends towards white: half way to white the palette snaps to the rock's grey.
+			if foam > bayer(x, y) {
+				c = rgb(0xC8F7FF);
+			}
+			// White water: air carried under (cells holding less than full), bubbles drifting up through it.
+			let air = std::saturate((1.0 - here.x) * 2.2);
+			if depth > 1 && air > 0.08 && air > rand2(x, y + (time * 24.0) as i32) {
+				c = air > 0.45 ? rgb(0xC8F7FF) : rgb(0x5FD0EE);
+			}
+			if depth == 1 {
+				c = rgb(0x5FD0EE);
+			}
+			if depth == 0 {
+				c = rgb(0xC8F7FF);
+			}
+		} else {
+			c = background(pos, h as f32, style);
+			let g = glow_near(&i.field, w, h, x, y, false) * glow_amount;
+			c = c + rgb(0x1E8FB8) * g * 0.35;
+			// Spray: thin water as single pixels.
+			if here.x > 0.04 && here.x * 1.8 > bayer(x, y) {
+				c = rgb(0xA8ECFF);
+			}
+			// Air with water round it (three sides or more): a bubble, not a window onto the wall behind.
+			let round = (water_px(&i.field, w, h, x - 1, y) ? 1 : 0) + (water_px(&i.field, w, h, x + 1, y) ? 1 : 0) +
+			            (water_px(&i.field, w, h, x, y - 1) ? 1 : 0) + (water_px(&i.field, w, h, x, y + 1) ? 1 : 0);
+			if round >= 3 {
+				c = rgb(0x5FD0EE);
+			}
+		}
+		if snap > 0.5 {
+			// Dithered into the palette: the light varies a little between neighbours before it is snapped.
+			c = palette(c + (bayer(x, y) - 0.5) * 0.05, false);
+		}
+	} else {
+		// A property of the fluid over a dim cave.
+		if k >= BODY {
+			c = body_color(&i.field, &i.cells, first, w, h, x, y, k) * 0.7;
+		} else if solid_look {
+			c = rock(&i.cells, w, h, x, y, k, time) * 0.8;
+		} else {
+			c = background(pos, h as f32, style) * 0.35;
+		}
+		let shown = k == 0 && (gas || wet || (view == 1 && here.x > 0.02));
+		if view == 5 && gas {
+			if k == 0 {
+				c = inferno(aux.x / std::max(temp_scale * 1.5, 0.01));
+			}
+		} else if view == 5 {
+			if method > 0.5 {
+				// Particles: a dot each, coloured by speed; the smoothed water faintly behind.
+				if k == 0 && here.x > 0.02 {
+					c = mixc(c, rgb(0x14303A), std::saturate(here.x));
+				}
+				if k == 0 && aux.x < dot_radius {
+					c = inferno(0.25 + 0.75 * std::saturate(aux.z / speed_scale));
+				}
+			} else if k == 0 && here.x > 0.002 {
+				// Cells: each one's fill as it is, the grid's squares showing.
+				let checker = ((x + y) & 1) == 0 ? 1.0 : 0.88;
+				c = inferno(0.15 + 0.8 * std::saturate(here.x)) * checker;
+			}
+		} else if shown {
+			if view == 1 {
+				let rho = method > 0.5 ? aux.y : here.x;
+				c = inferno((rho - dens_lo) / std::max(dens_hi - dens_lo, 0.0001));
+			} else if view == 2 {
+				let speed = std::length(here.yz);
+				let a = std::atan(here.z, here.y) / 6.2831853 + 0.5;
+				let v = std::saturate(speed / speed_scale);
+				c = mixc(rgb(0x0A0E1A), hue(a), std::sqrt(v));
+				c = mixc(c, f32x3 { 1.0, 1.0, 1.0 }, std::saturate(speed / speed_scale - 1.0));
+			} else if view == 3 {
+				c = diverging(here.w / pressure_scale);
+			} else {
+				// Vorticity: the curl of the velocity from the neighbours (only those holding water).
+				let l = at(&i.field, w, h, x - 1, y);
+				let r = at(&i.field, w, h, x + 1, y);
+				let t = at(&i.field, w, h, x, y - 1);
+				let b = at(&i.field, w, h, x, y + 1);
+				let vl = l.x >= WET ? l.z : here.z;
+				let vr = r.x >= WET ? r.z : here.z;
+				let ut = t.x >= WET ? t.y : here.y;
+				let ub = b.x >= WET ? b.y : here.y;
+				let curl = gas ? aux.z : 0.5 * (vr - vl) - 0.5 * (ub - ut);
+				c = diverging(curl / vort_scale);
+			}
+		}
+	}
+
+	// Arrows: one a 12-cell block, centred on it along the velocity there, drawn finer than the cells (they are
+	// data, not part of the picture). Anywhere but rock, so arrows reaching over air still show whole.
+	if arrows > 0.5 && k == 0 {
+		let fine = i.uv * f32x2 { w as f32, h as f32 };
+		let bc = std::floor(fine / 12.0) * 12.0 + 6.0;
+		let v = at(&i.field, w, h, bc.x as i32, bc.y as i32);
+		let speed = std::length(v.yz);
+		if (gas || v.x >= 0.3) && speed > speed_scale * 0.02 {
+			let dir = v.yz / speed;
+			let len = std::min(speed / speed_scale, 1.0) * 9.0 + 2.0;
+			let tail = bc - dir * (0.5 * len);
+			let tip = bc + dir * (0.5 * len);
+			let side = f32x2 { -dir.y, dir.x };
+			let line = segment(fine, tail, tip);
+			let head = std::min(segment(fine, tip, tip - dir * 2.2 + side * 1.6), segment(fine, tip, tip - dir * 2.2 - side * 1.6));
+			let d = std::min(line, head);
+			if d < 0.55 {
+				c = mixc(c, f32x3 { 0.0, 0.0, 0.0 }, 0.7);
+			}
+			if d < 0.3 {
+				c = f32x3 { 1.0, 1.0, 1.0 };
+			}
+		}
+	}
+	return { f32x4 { ek_sprite_shared::to_linear(std::saturate(c)), 1.0 } * i.color.w };
+}

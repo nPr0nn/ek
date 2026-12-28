@@ -11,7 +11,7 @@
 //                to measure the CPU side
 //   X            text: each sprite becomes a short label ("ek 12"), shaped,
 //                looked up in the glyph atlas and recorded on every lane; the
-//                first 250k only (~975k glyphs: what a frame's memory holds)
+//                first 250k only (~975k glyphs)
 //   H            hide the panel (benchmarks do: stress_bench.sh)
 //   Esc          quit
 //
@@ -25,7 +25,7 @@
 #define STRESS_PER_TASK 8192u
 #define STRESS_SIZE 16u
 #define STRESS_TEXTURES 64u
-#define STRESS_LABELS 250000u // text mode: ~3.9 glyphs each, ~975k glyphs; a frame holds ~1.2M sprites
+#define STRESS_LABELS 250000u // text mode: ~3.9 glyphs each, ~975k glyphs
 
 typedef struct {
   f32 x, y, vx, vy;

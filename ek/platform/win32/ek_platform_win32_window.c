@@ -675,6 +675,13 @@ bool ek_platform_window_open(ek_platform_t *p, const ek_window_desc_t *desc) {
   p->window.scale = scale;
   u32 width = EK_CLAMP(ek_win32_scaled(desc->width, scale), 1u, EK_WIN32_MAX_SIDE);
   u32 height = EK_CLAMP(ek_win32_scaled(desc->height, scale), 1u, EK_WIN32_MAX_SIDE);
+  if (desc->mode == EK_WINDOW_WINDOWED && !desc->maximized && !desc->hidden) { // too big for the work area: smaller
+    MONITORINFO info = { .cbSize = sizeof(info) };
+    if (GetMonitorInfoW(monitor, &info)) {
+      ek_window_fit_work_area(&width, &height, (u32)(info.rcWork.right - info.rcWork.left),
+                              (u32)(info.rcWork.bottom - info.rcWork.top));
+    }
+  }
   w->min_width = ek_win32_scaled(desc->min_width, scale);
   w->min_height = ek_win32_scaled(desc->min_height, scale);
   w->max_width = ek_win32_scaled(desc->max_width, scale);
@@ -1213,8 +1220,33 @@ bool ek_platform_open_url(ek_platform_t *p, sp_str_t url) {
   return (INT_PTR)r > 32; // ShellExecute's success values are above 32
 }
 
+bool ek_platform_open_path(ek_platform_t *p, sp_str_t path) {
+  if (!p || !path.len) return false;
+  ek_temp_t temp = ek_temp_begin(p->arena);
+  HINSTANCE r = ShellExecuteW(NULL, L"open", ek_win32_wide(p->arena, path), NULL, NULL, SW_SHOWNORMAL);
+  ek_temp_end(temp);
+  return (INT_PTR)r > 32;
+}
+
+bool ek_platform_open_terminal(ek_platform_t *p, sp_str_t dir) {
+  if (!p || !dir.len) return false;
+  ek_temp_t temp = ek_temp_begin(p->arena);
+  wchar_t *wdir = ek_win32_wide(p->arena, dir);
+  HINSTANCE r = ShellExecuteW(NULL, L"open", L"wt.exe", NULL, wdir, SW_SHOWNORMAL);
+  if ((INT_PTR)r <= 32) r = ShellExecuteW(NULL, L"open", L"cmd.exe", NULL, wdir, SW_SHOWNORMAL);
+  ek_temp_end(temp);
+  return (INT_PTR)r > 32;
+}
+
 ek_err_t ek_platform_drop_read(ek_platform_t *p, sp_str_t path, ek_arena_t *arena, sp_mem_slice_t *out) {
   return ek_platform_file_read(p, arena, path, out);
+}
+u64 ek_platform_drop_size(ek_platform_t *p, sp_str_t path) {
+  ek_file_info_t info;
+  ek_temp_t temp = ek_scratch_begin(NULL);
+  ek_err_t err = ek_platform_file_info(p, temp.arena, path, &info);
+  ek_temp_end(temp);
+  return err == EK_OK ? info.size : 0u;
 }
 
 void ek_platform_poll_events(ek_platform_t *p) {

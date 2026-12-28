@@ -1,0 +1,84 @@
+// What a game's 2D shader shares with the engine's sprite program (sprite.bento): `import ek_sprite_shared;`.
+// Include-only. A game shader is a fragment entry named effect_fs in a .bento beside the game's main.c; the engine's
+// vertex program feeds it (cameras, layers, order and batching stay the 2D renderer's), and ek.h's ek_shader_load
+// and EK_SHADER put texture draws through it. Its input is the varyings sprite.bento's vertex_main writes, at these
+// locations (any of them: a program declares what it reads), and these bindings (Bento keeps structs with bindings
+// in the file of their entry point, so each shader declares its own):
+//
+//   import std;
+//   import ek_sprite_shared;
+//
+//   struct EffectIn {
+//   	[[constant(0)]]                     batch: f32x4,           // the engine's (storage(n) is then binding n + 1)
+//   	[[storage(1)]]                      frame: [array; _]u32,   // the frame's memory: the params
+//   	[[texture(0)]]                      tex:   [texture; 2]f32, // the draw's texture (8-slot builds)
+//   	[[sampler(0)]]                      smp:   sampler,
+//   	[[location(0)]]                     uv:    f32x2,           // the sprite's texture coordinates
+//   	[[location(1)]]                     color: f32x4,           // its tint: linear, premultiplied
+//   	[[location(2), interpolate(.Flat)]] slot:  u32,             // its texture (bindless builds)
+//   	[[location(4), interpolate(.Flat)]] data:  u32,             // the params' first u32 in frame memory
+//   	[[location(5), interpolate(.Flat)]] extra: u32,             // the texture's width | height << 16
+//   	[[location(7), interpolate(.Flat)]] em_per_px: f32x4,       // uv per target pixel along its x (xy), y (zw)
+//   }
+//   struct Painted {
+//   	[[color(0)]] color: f32x4,
+//   }
+//
+//   [[stage(.Fragment)]]
+//   fn effect_fs(i: EffectIn) -> Painted {
+//   	let texels = ek_sprite_shared::sample(i.slot, i.tex, i.smp, i.uv);
+//   	let amount = ek_sprite_shared::param(&i.frame, i.data, 0); // the first f32 of the draw's params
+//   	return { texels * i.color * amount };
+//   }
+//
+// (location 3 is the sprite's kind, KIND_CUSTOM here; 6 and 8 are the engine's.) Colours are linear and
+// premultiplied, in and out: texels as the texture holds them (render targets and sRGB images read as linear),
+// i.color the draw's tint, and what the program returns is blended premultiplied into an sRGB target. Programs that
+// import this module get a bindless build too (Vulkan): ek_shader_load picks the one the renderer uses.
+module ek_sprite_shared;
+
+import std;
+import ek_shared;
+
+// The kind of a texture draw in EK_SHADER (ek_render_kind_t's EK_RENDER_KIND_CUSTOM).
+export const KIND_CUSTOM: u32 = 9;
+
+// The draw's texture, ready to sample (either build).
+export fn source(slot: u32, tex: [texture; 2]f32, smp: sampler) -> [sampled; 2]f32 {
+	return ek_shared::sampled(slot, tex, smp);
+}
+
+// The texture at uv, its top level (a sample in control flow that varies per pixel needs an explicit level).
+export fn sample(slot: u32, tex: [texture; 2]f32, smp: sampler, uv: f32x2) -> f32x4 {
+	return source(slot, tex, smp).sample(uv, std::Level { 0.0 });
+}
+
+// The texture's size in texels (from extra).
+export fn size(extra: u32) -> f32x2 {
+	return f32x2 { (extra & 0xFFFF) as f32, (extra >> 16) as f32 };
+}
+
+// The k-th f32 / u32 of the draw's params (EK_SHADER's: data is where they start).
+export fn param(frame: &storage [array; _]u32, data: u32, k: u32) -> f32 {
+	return std::uint_bits_to_float(frame[data + k]);
+}
+
+export fn param_u32(frame: &storage [array; _]u32, data: u32, k: u32) -> u32 {
+	return frame[data + k];
+}
+
+export fn param4(frame: &storage [array; _]u32, data: u32, k: u32) -> f32x4 {
+	return std::uint_bits_to_float(u32x4 { frame[data + k], frame[data + k + 1], frame[data + k + 2], frame[data + k + 3] });
+}
+
+// sRGB <-> linear, for programs that work on what the eye sees (palettes, dithering).
+export fn to_srgb(c: f32x3) -> f32x3 {
+	let x = std::saturate(c);
+	return std::select(x <= f32x3 { 0.0031308, 0.0031308, 0.0031308 }, x * 12.92,
+		1.055 * std::pow(x, f32x3 { 1.0 / 2.4, 1.0 / 2.4, 1.0 / 2.4 }) - 0.055);
+}
+
+export fn to_linear(c: f32x3) -> f32x3 {
+	return std::select(c <= f32x3 { 0.04045, 0.04045, 0.04045 }, c / 12.92,
+		std::pow((c + 0.055) / 1.055, f32x3 { 2.4, 2.4, 2.4 }));
+}

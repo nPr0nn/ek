@@ -20,10 +20,10 @@ struct Batch {
   float4 m1;          // second row
   float2 target_size; // pixels
   uint base;          // the batch's first index in the storage binding (which starts 256-byte aligned)
-  uint classes;       // EK_BINDLESS: the class table's first sprite slot (12 words a slot)
+  uint classes;       // EK_BINDLESS: the class table's first word in frame memory
+  uint blocks;        // the block table's first word
 };
 
-// Must match ek_render_sprite_t (64 bytes: four to a 256-byte block).
 // Must match ek_render_sprite_t (48 bytes). Compact: a parallelogram, corner
 // 0 and the edges to corners 1 and 3 (corner 2 is their sum), uv as unorm16.
 // With WIDE in the kind, data names a second record in the same buffer
@@ -40,7 +40,7 @@ static const uint SLUG_FRAME = 0x200u; // the Slug record is in frame memory (da
 
 EK_UNIFORM(Batch) batch;
 EK_STORAGE(uint) indices;
-EK_FRAME_STORAGE(Sprite) sprites;
+EK_FRAME_STORAGE(uint4) sprites;
 EK_GLOBAL_STORAGE(uint) glyphs; // Slug glyph records (ek/text/ek_slug.c)
 #if defined(EK_BINDLESS)
 EK_BINDLESS_TEXTURE_ARRAY textures[EK_BINDLESS_TEXTURES];
@@ -106,19 +106,56 @@ float3 srgb_to_linear(float3 c) {
   return float3(c.x <= 0.04045 ? lo.x : hi.x, c.y <= 0.04045 ? lo.y : hi.y, c.z <= 0.04045 ? lo.z : hi.z);
 }
 
-// Word w of the class table that starts at sprite slot record (12 words a slot).
-uint class_word(uint record, uint w) {
-  Sprite r = sprites[record + w / 12u];
-  uint k = w % 12u;
-  uint4 v = k < 4u ? r.a : (k < 8u ? r.b : r.c);
-  uint j = k & 3u;
-  return j == 0u ? v.x : (j == 1u ? v.y : (j == 2u ? v.z : v.w));
+// Word w of frame memory.
+uint frame_word(uint w) {
+  return sprites[w >> 2][w & 3u];
+}
+
+// The 48-byte record at slot (a wide sprite's, a shape's, a stroke's points').
+Sprite record(uint slot) {
+  Sprite s;
+  s.a = sprites[slot * 3u];
+  s.b = sprites[slot * 3u + 1u];
+  s.c = sprites[slot * 3u + 2u];
+  return s;
+}
+
+// The sprite an index names (block << 10 | its place there), in the form its block holds (EK_RENDER_FORM_*): in full,
+// or what it has of its own and where a full one is (look) that has the rest.
+Sprite read_sprite(uint slot) {
+  uint block = frame_word(batch.blocks + (slot >> 10));
+  uint form = block >> 30;
+  uint base = block & 0x3FFFFFFFu, i = slot & 1023u;
+  uint at = base + i * (form == 0u ? 1u : form);
+  Sprite s;
+  s.a = sprites[at];
+  if (form < 2u) { // small: place, colour, look; spun: the look turned, its cosine and sine after the block's 1024 places
+    uint look = s.a.w, color = s.a.z;
+    s.a = uint4(s.a.xy, sprites[look].zw);
+    s.b = sprites[look + 1u];
+    s.c = uint4(color, sprites[look + 2u].yzw);
+    if (form == 0u) {
+      uint4 pair = sprites[base + 1024u + (i >> 1)];
+      float2 turn = asfloat((i & 1u) == 0u ? pair.xy : pair.zw);
+      float w = asfloat(s.a.z), h = asfloat(s.b.y);
+      s.a.zw = asuint(turn * w);
+      s.b.xy = asuint(float2(-turn.y, turn.x) * h);
+    }
+  } else if (form == 2u) { // loose: place, edges, colour, look
+    uint4 t = sprites[at + 1u];
+    s.b = uint4(t.xy, sprites[t.w + 1u].zw);
+    s.c = uint4(t.z, sprites[t.w + 2u].yzw);
+  } else {
+    s.b = sprites[at + 1u];
+    s.c = sprites[at + 2u];
+  }
+  return s;
 }
 
 [shader("vertex")]
 VertexOut vertex_main(uint vertex_id : SV_VertexID, uint instance_id : SV_InstanceID) {
   uint index = indices[batch.base + instance_id];
-  Sprite s = sprites[index & 0x1FFFFFu];
+  Sprite s = read_sprite(index & 0x1FFFFFu);
   float2 p0 = asfloat(s.a.xy), p1 = p0 + asfloat(s.a.zw), p3 = p0 + asfloat(s.b.xy);
   float2 p2 = p1 + asfloat(s.b.xy);
   // v / 65536, and 65535 is exactly 1 (ek_render_sprite_pro).
@@ -127,7 +164,7 @@ VertexOut vertex_main(uint vertex_id : SV_VertexID, uint instance_id : SV_Instan
   suv = float4(raw.x == 65535.0 ? 1.0 : suv.x, raw.y == 65535.0 ? 1.0 : suv.y, raw.z == 65535.0 ? 1.0 : suv.z, raw.w == 65535.0 ? 1.0 : suv.w);
   uint kind = s.c.y & 0xFFu, data = s.c.z, extra = s.c.w;
   if ((s.c.y & WIDE) != 0u) {
-    Sprite w = sprites[s.c.z];
+    Sprite w = record(s.c.z);
     p2 = asfloat(w.a.xy);
     suv = float4(asfloat(w.a.zw), asfloat(w.b.xy));
     data = w.b.z;
@@ -146,7 +183,7 @@ VertexOut vertex_main(uint vertex_id : SV_VertexID, uint instance_id : SV_Instan
   o.uv = uv;
   o.color = float4(srgb_to_linear(straight.rgb) * straight.a, straight.a);
 #if defined(EK_BINDLESS)
-  o.slot = class_word(batch.classes, index >> 21); // the class's texture | sampler << 16
+  o.slot = frame_word(batch.classes + (index >> 21)); // the class's texture | sampler << 16
 #else
   o.slot = index >> 29;
 #endif
@@ -175,14 +212,6 @@ VertexOut vertex_main(uint vertex_id : SV_VertexID, uint instance_id : SV_Instan
     }
   }
   return o;
-}
-
-// A word of frame memory, which the shader sees as 48-byte records.
-uint frame_word(uint i) {
-  Sprite r = sprites[i / 12u];
-  uint j = i % 12u;
-  uint4 v = j < 4u ? r.a : (j < 8u ? r.b : r.c);
-  return v[j & 3u];
 }
 
 // Slug records live in the global buffer (glyphs, persistent paths) or in
@@ -399,15 +428,11 @@ float shape_distance(uint type, uint flags, float2 p, Sprite A, Sprite B) {
 }
 
 float2 stroke_point(uint first, uint k) {
-  Sprite r = sprites[first + k / 3u];
-  uint m = k % 3u;
-  return asfloat(m == 0u ? r.a.xy : (m == 1u ? r.b.xy : r.c.xy));
+  return asfloat(sprites[first * 3u + k].xy);
 }
 
 float stroke_length(uint first, uint k) {
-  Sprite r = sprites[first + k / 3u];
-  uint m = k % 3u;
-  return asfloat(m == 0u ? r.a.z : (m == 1u ? r.b.z : r.c.z));
+  return asfloat(sprites[first * 3u + k].z);
 }
 
 float2 stroke_dir(uint pts, uint a, uint b) {
@@ -539,7 +564,7 @@ float4 linear_color(uint c) {
 }
 
 float4 shape_fragment(VertexOut i) {
-  Sprite A = sprites[i.data], B = sprites[i.data + 1u];
+  Sprite A = record(i.data), B = record(i.data + 1u);
   uint type = A.a.x & 0xFFu, flags = A.a.x >> 8;
   float thickness = asfloat(A.a.y), softness = asfloat(A.a.z);
   float2 origin = asfloat(A.b.xy), extent = asfloat(A.b.zw);
@@ -637,14 +662,36 @@ float3 pbr_neutral(float3 color) {
   return lerp(color, float3(new_peak), g);
 }
 
+// A 3D scene's image (KIND_SCENE): its HDR texels tonemapped at the exposure (data's bits), premultiplied.
+float4 scene_color(VertexOut i) {
+  float4 hdr = sample_slot(i.slot, i.uv, 0.0);
+  if (hdr.a <= 0.0) return float4(0.0);
+  float3 c = pbr_neutral(max(hdr.rgb / hdr.a, float3(0.0)) * asfloat(i.data));
+  // The colour grades it; extra (0..255) darkens its edges (the vignette).
+  float edge = saturate((length(i.uv - 0.5) * 1.41421 - 0.3) / 0.7);
+  c *= 1.0 - (float(i.extra & 255u) / 255.0) * edge * edge * (3.0 - 2.0 * edge);
+  return float4(c * i.color.rgb, 1.0) * min(hdr.a, 1.0) * i.color.a;
+}
+
+// The same for batches of scene sprites alone (ek_render_scene_sprite): a small program for the full-screen draw.
+[shader("fragment")]
+float4 scene_main(VertexOut i) : SV_Target {
+  // Reads kind, extra and frame so that slangc keeps them: it drops unused inputs, and validation then says
+  // vertex_main's outputs at those locations have no input. A scene sprite's never add up to this.
+  if (i.kind + i.extra + i.frame == 0xFFFFFFFFu) return float4(0.0);
+  return scene_color(i);
+}
+
+// Batches of textures only (KIND_TEXTURE): the last line of fragment_main, at a width of its own.
+[shader("fragment")]
+float4 texture_main(VertexOut i) : SV_Target {
+  if (i.kind + i.frame == 0xFFFFFFFFu) return float4(0.0); // as in scene_main
+  return sample_slot(i.slot, i.uv, asfloat(i.extra)) * i.color;
+}
+
 [shader("fragment")]
 float4 fragment_main(VertexOut i) : SV_Target {
-  if (i.kind == KIND_SCENE) {
-    float4 hdr = sample_slot(i.slot, i.uv, 0.0);
-    if (hdr.a <= 0.0) return float4(0.0);
-    float3 c = pbr_neutral(max(hdr.rgb / hdr.a, float3(0.0)) * asfloat(i.data));
-    return float4(c, 1.0) * min(hdr.a, 1.0) * i.color;
-  }
+  if (i.kind == KIND_SCENE) return scene_color(i);
   if (i.kind == KIND_SLUG) {
     // Pixels per em along each em axis: the pixel's width there. Its
     // footprint's box (|dx| + |dy|) would blur turned text to half again as
@@ -657,7 +704,7 @@ float4 fragment_main(VertexOut i) : SV_Target {
     if ((i.extra & 1u) != 0u) c = c >= 0.5 ? 1.0 : 0.0; // hard edges
     uint paint = i.extra >> 3;
     float4 color = i.color;
-    if (paint != 0u) color *= paint_color(sprites[paint - 1u], i.uv, i.slot, i.em_per_px);
+    if (paint != 0u) color *= paint_color(record(paint - 1u), i.uv, i.slot, i.em_per_px);
     return color * c;
   }
   if (i.kind == KIND_SHAPE || i.kind == KIND_STROKE) {
@@ -677,7 +724,7 @@ float4 fragment_main(VertexOut i) : SV_Target {
       return acc / wsum;
     }
     // The result inside a rounded rect: record a = radii (tl tr br bl), b.xy = size, c = the uv rect.
-    Sprite rec = sprites[i.extra];
+    Sprite rec = record(i.extra);
     float4 radii = asfloat(rec.a);
     float2 size = asfloat(rec.b.xy);
     float4 uvr = asfloat(rec.c);

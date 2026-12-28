@@ -1,7 +1,7 @@
 #ifndef EK_PHYSICS_H
 #define EK_PHYSICS_H
 
-// Shared public L2 types for 2D (ek/physics/2d/ek_phys2d.h) and 3D (ek/physics/3d/ek_phys3d.h).
+// Shared public L2 types for 2D (ek/physics/2d/ek_phys2d.h).
 // Pure L2: includes ek/base/ only, zero OS or GPU dependencies.
 
 #include "base/ek_base.h"

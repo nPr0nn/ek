@@ -7,8 +7,12 @@
 //   Space pause the animation   R reset the zoom   Esc quit
 #include "ek.h"
 
+// The rows are laid out in a page this big, fitted to the window (any size, any content scale).
+#define PAGE_W 1280.0f
+#define PAGE_H 640.0f
+
 typedef struct {
-  ek_camera2d_t camera;
+  ek_camera2d_t camera; // the wheel's zoom, in page units
   bool aliased;
   bool paused;
   f32 t;
@@ -153,10 +157,13 @@ void ek_game_frame(ek_t *e, void *state) {
   if (ek_key_pressed(e, EK_KEY_SPACE)) s->paused = !s->paused;
   if (ek_key_pressed(e, EK_KEY_R)) s->camera = (ek_camera2d_t){ .zoom = 1.0f };
   if (!s->paused) s->t += ek_frame_dt(e);
+  // The page fitted to the window, then the wheel's zoom inside it.
+  ek_camera2d_t fit = ek_camera2d_fit((ek_vec2_t){ PAGE_W, PAGE_H },
+                                      (ek_vec2_t){ (f32)ek_screen_width(e), (f32)ek_screen_height(e) - 40.0f });
   // Zoom about the mouse: the world point under it stays under it.
   f32 wheel = ek_mouse_wheel(e).y;
   if (wheel != 0.0f) {
-    ek_vec2_t m = ek_mouse_pos(e), before = ek_camera2d_to_world(&s->camera, m);
+    ek_vec2_t m = ek_camera2d_to_world(&fit, ek_mouse_pos(e)), before = ek_camera2d_to_world(&s->camera, m);
     s->camera.zoom = EK_CLAMP(s->camera.zoom * ek_powf(1.25f, wheel), 0.25f, 64.0f);
     s->camera.offset = m;
     s->camera.target = before;
@@ -164,7 +171,9 @@ void ek_game_frame(ek_t *e, void *state) {
 
   ek_draw_begin(e);
   ek_clear(e, EK_COLOR(24, 26, 32, 255));
-  EK_CAMERA(e, &s->camera) {
+  ek_camera2d_t camera = { .offset = ek_camera2d_to_screen(&fit, s->camera.offset), .target = s->camera.target,
+                           .zoom = fit.zoom * (s->camera.zoom != 0.0f ? s->camera.zoom : 1.0f) };
+  EK_CAMERA(e, &camera) {
     EK_ANTIALIAS(e, !s->aliased) {
       row_rects(e, 60, s->t);
       row_round(e, 210, s->t);
